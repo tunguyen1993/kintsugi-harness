@@ -1,6 +1,8 @@
 # Kintsugi Harness (`v3.1.1`)
 
 [![CI](https://github.com/tunguyen1993/kintsugi-harness/actions/workflows/ci-and-arena-verification.yml/badge.svg)](https://github.com/tunguyen1993/kintsugi-harness/actions/workflows/ci-and-arena-verification.yml)
+[![crates.io](https://img.shields.io/crates/v/kintsugi-harness.svg)](https://crates.io/crates/kintsugi-harness)
+[![PyPI](https://img.shields.io/pypi/v/kintsugi-harness.svg)](https://pypi.org/project/kintsugi-harness/)
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/tunguyen1993/kintsugi-harness/badge)](https://securityscorecards.dev/viewer/?uri=github.com/tunguyen1993/kintsugi-harness)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Rust MSRV 1.75.0](https://img.shields.io/badge/Rust_MSRV-1.75.0-DEA584.svg)](Cargo.toml)
@@ -31,11 +33,21 @@ Kintsugi Harness replaces advisory-only prompts with deterministic, zero-depende
 
 ## 2. Quick Start & OpenAI Codex CLI / MCP Integration
 
-### Install
+### Install (5-Second Setup)
 
-#### Option A: Prebuilt Native Binary (Linux x86_64 / ARM64, macOS Apple Silicon — No Rust Required)
+#### Option A: Official Registries (`crates.io` & `PyPI` — Zero Runtime Dependencies)
 
-Every tagged release ships zero-dependency `kintsugi-rs` binaries (`~2.0 MiB`) with `SHA256SUMS.txt` and GitHub SLSA Build Provenance attestations:
+```bash
+# 1. Native Rust CLI & PreToolUse guardrail engine (`kintsugi-rs`, ~2.0 MiB, 0 deps)
+cargo install kintsugi-harness
+
+# 2. Python CLI & stdio MCP server (`kintsugi`, Python 3.9+ stdlib, 0 deps)
+pip install kintsugi-harness
+```
+
+#### Option B: Prebuilt Signed Native Binary (Linux x86_64 / ARM64, macOS Apple Silicon — No Rust Required)
+
+Every tagged release ships zero-dependency `kintsugi-rs` binaries (`~1.0 MiB` compressed) signed with **keyless Sigstore Cosign (`*.sigstore.json`)**, **SLSA Provenance (`*.intoto.jsonl`)**, and `SHA256SUMS.txt`:
 
 ```bash
 # Example for macOS Apple Silicon (replace target with x86_64-unknown-linux-gnu or aarch64-unknown-linux-gnu on Linux)
@@ -45,16 +57,20 @@ curl -fsSLO "https://github.com/tunguyen1993/kintsugi-harness/releases/download/
 curl -fsSLO "https://github.com/tunguyen1993/kintsugi-harness/releases/download/${TAG}/SHA256SUMS.txt"
 grep "kintsugi-rs-${TAG}-${TARGET}.tar.gz" SHA256SUMS.txt | shasum -a 256 -c -
 tar -xzf "kintsugi-rs-${TAG}-${TARGET}.tar.gz" kintsugi-rs && ./kintsugi-rs --version
+
+# Optional: verify keyless Sigstore signature or GitHub SLSA attestation
+# cosign verify-blob --bundle "kintsugi-rs-${TAG}-${TARGET}.tar.gz.sigstore.json" \
+#   --certificate-identity-regexp "https://github.com/tunguyen1993/kintsugi-harness/.*" \
+#   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+#   "kintsugi-rs-${TAG}-${TARGET}.tar.gz"
 ```
 
-#### Option B: Install Python CLI + MCP Server (and Optional Local Rust Build)
+#### Option C: Install from Source
 
 ```bash
 git clone https://github.com/tunguyen1993/kintsugi-harness.git
 cd kintsugi-harness
 pip install -e .
-
-# Optional: build the zero-dependency native Rust CLI (`kintsugi-rs`)
 cargo build --release --all-features
 ```
 
