@@ -310,9 +310,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument(
         "--profile",
         dest="mcp_profile",
-        choices=["default", "nextgen", "coding", "build3", "cognitive", "v3"],
+        choices=["default", "nextgen", "coding", "build3", "cognitive", "v3", "workflow", "full"],
         default="default",
-        help="MCP tool surface profile (default: 9 core tools; nextgen/coding: 19 tools; build3/cognitive: 23 tools; v3: 26 tools)",
+        help="MCP tool surface profile (default: 9; nextgen/coding: 19; build3/cognitive: 23; v3: 26; workflow: 5 zero-CLI business workflow tools; full: 31)",
     )
 
     # stats

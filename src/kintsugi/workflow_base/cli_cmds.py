@@ -12,6 +12,10 @@ from kintsugi.workflow_base.discovery import (
     customize_blueprint,
     discover_workflow_from_folder,
 )
+from kintsugi.workflow_base.intake import (
+    assess_workflow_intake,
+    workflow_onboarding_guide,
+)
 from kintsugi.workflow_base.store import (
     init_workflow,
     list_workflows,
@@ -125,6 +129,31 @@ def register_workflow_parsers(sub: Any) -> None:
     p_pk.add_argument("--out", default=None, help="Optional output .zip path")
     p_pk.add_argument("--root", default="workflows")
 
+    # guide & intake (Zero-CLI conversational agent helpers — fail-closed missing-data check)
+    p_guide = wf_sub.add_parser(
+        "guide",
+        help="Return plain-language onboarding checklist (inputs, output/template, rules, privacy) for any industry",
+    )
+    p_guide.add_argument("--industry", default="general", help="Industry (general, accounting, audit, hr, sales, operations, legal)")
+    p_guide.add_argument("--lang", default="vi", choices=["vi", "en"], help="Response language")
+
+    p_intake = wf_sub.add_parser(
+        "intake",
+        help="Fail-closed missing-data intake audit: stops and asks user whenever inputs, output/template, OCR, or rules are missing",
+    )
+    p_intake.add_argument("name", help="Unique workflow slug")
+    p_intake.add_argument("--folder", default=None, help="Folder of user-dropped files")
+    p_intake.add_argument("--file", action="append", default=[], help="Individual file path (repeatable)")
+    p_intake.add_argument("--output", default=None, help="Optional explicit output/template file")
+    p_intake.add_argument("--primary-input", default=None, help="Optional explicit primary input file")
+    p_intake.add_argument("--title", default="", help="Human-readable workflow title")
+    p_intake.add_argument("--domain", default="general", help="Industry / domain tag")
+    p_intake.add_argument("--scale-money", action="store_true", help="Enable secret local Decimal scaling")
+    p_intake.add_argument("--ignore-media-files", action="store_true", help="Skip media files after explicit user confirmation")
+    p_intake.add_argument("--ignore-aux-files", action="store_true", help="Skip auxiliary docs after explicit user confirmation")
+    p_intake.add_argument("--lang", default="vi", choices=["vi", "en"], help="Response language")
+    p_intake.add_argument("--root", default="workflows")
+
     # discover (Part 2: reverse-engineer workflow blueprint from a folder of historical work)
     p_disc = wf_sub.add_parser(
         "discover",
@@ -161,6 +190,8 @@ def register_workflow_parsers(sub: Any) -> None:
     )
     p_conf.add_argument("name", help="Workflow slug")
     p_conf.add_argument("--approve", action="store_true", help="Explicit owner confirmation to lock & package blueprint")
+    p_conf.add_argument("--expected-sha256", default="", help="Optional blueprint SHA-256 digest to bind approval")
+    p_conf.add_argument("--allow-custom-delta", action="store_true", help="Allow confirming a customized/blank-template blueprint whose replay intentionally differs")
     p_conf.add_argument("--no-package", action="store_true", help="Commit confirmed workflow without generating .zip")
     p_conf.add_argument("--out", default=None, help="Optional output .zip path")
     p_conf.add_argument("--root", default="workflows")
@@ -246,6 +277,23 @@ def handle_workflow_command(args: argparse.Namespace) -> Optional[int]:
             args.name,
             out_zip=Path(args.out) if args.out else None,
         )
+    elif act == "guide":
+        res = workflow_onboarding_guide(industry=args.industry, language=args.lang)
+    elif act == "intake":
+        res = assess_workflow_intake(
+            Path(args.root),
+            args.name,
+            folder=Path(args.folder) if args.folder else None,
+            files=[Path(f) for f in args.file] if args.file else None,
+            title=args.title,
+            domain=args.domain,
+            output_file=Path(args.output) if args.output else None,
+            primary_input_file=Path(args.primary_input) if args.primary_input else None,
+            scale_money=bool(args.scale_money),
+            ignore_media_files=bool(args.ignore_media_files),
+            ignore_aux_files=bool(args.ignore_aux_files),
+            language=args.lang,
+        )
     elif act == "discover":
         res = discover_workflow_from_folder(
             Path(args.root),
@@ -278,6 +326,8 @@ def handle_workflow_command(args: argparse.Namespace) -> Optional[int]:
             Path(args.root),
             args.name,
             approved=bool(args.approve),
+            expected_blueprint_sha256=args.expected_sha256,
+            allow_unverified_backtest=bool(args.allow_custom_delta),
             package=not bool(args.no_package),
             out_zip=Path(args.out) if args.out else None,
         )

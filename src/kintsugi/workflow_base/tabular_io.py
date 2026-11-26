@@ -506,6 +506,13 @@ def _build_sheet_xml(
             ref = f"{_index_to_col_letters(c_idx)}{r_num}"
             raw_val = rec.get(h, "")
             num_s = _is_numeric_str(raw_val)
+            if num_s is None and h in sum_set and str(raw_val or "").strip():
+                from kintsugi.workflow_base.vault import _format_exact_decimal, parse_decimal_strict
+
+                try:
+                    num_s = _format_exact_decimal(parse_decimal_strict(raw_val))
+                except ValueError:
+                    num_s = None
             if num_s is not None:
                 cells.append(f'<c r="{ref}"><v>{num_s}</v></c>')
             else:
@@ -516,6 +523,8 @@ def _build_sheet_xml(
 
     # Live formula Grand Total row (NEVER hardcoded totals!)
     if sum_set and records:
+        from kintsugi.workflow_base.vault import parse_decimal_strict
+
         tot_row = len(records) + 2
         last_data = len(records) + 1
         t_cells: List[str] = []
@@ -528,9 +537,16 @@ def _build_sheet_xml(
                 # Compute exact cached Decimal value alongside the live Excel =SUM(...) formula
                 exact_sum = Decimal("0")
                 for rec in records:
-                    num_s = _is_numeric_str(rec.get(h, ""))
+                    rv = rec.get(h, "")
+                    num_s = _is_numeric_str(rv)
                     if num_s is not None:
                         exact_sum += Decimal(num_s)
+                    elif str(rv or "").strip():
+                        try:
+                            exact_sum += parse_decimal_strict(rv)
+                        except ValueError:
+                            # Non-numeric display cell inside a summed column contributes 0 to Excel SUM()
+                            exact_sum += Decimal("0")
                 t_cells.append(
                     f'<c r="{ref}" s="1"><f>SUM({col_l}2:{col_l}{last_data})</f><v>{exact_sum}</v></c>'
                 )

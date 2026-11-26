@@ -15,6 +15,11 @@ from kintsugi.workflow_base.discovery import (
     discover_workflow_from_folder,
     render_blueprint_report_md,
 )
+from kintsugi.workflow_base.intake import (
+    assess_workflow_intake,
+    render_conversational_workflow_skill_md,
+    workflow_onboarding_guide,
+)
 from kintsugi.workflow_base.engine import (
     apply_classification_and_scars,
     apply_filter_rules,
@@ -56,6 +61,7 @@ __all__ = [
     "SheetInspection",
     "apply_classification_and_scars",
     "apply_filter_rules",
+    "assess_workflow_intake",
     "confirm_and_package_blueprint",
     "customize_blueprint",
     "discover_workflow_from_folder",
@@ -70,6 +76,7 @@ __all__ = [
     "read_records",
     "register_workflow_parsers",
     "render_blueprint_report_md",
+    "render_conversational_workflow_skill_md",
     "render_workflow_skill_md",
     "run_truth_gate",
     "run_workflow",
@@ -78,6 +85,7 @@ __all__ = [
     "teach_template",
     "verify_against_gold",
     "verify_workflow_gold",
+    "workflow_onboarding_guide",
     "workflow_status",
     "write_csv",
     "write_xlsx",

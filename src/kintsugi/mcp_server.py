@@ -649,6 +649,160 @@ def _v3_envelope_tool_definitions() -> list[Dict[str, Any]]:
     ]
 
 
+def _workflow_builder_tool_definitions() -> list[Dict[str, Any]]:
+    """Zero-CLI Conversational Workflow Builder tools for non-technical users across any industry."""
+    return [
+        {
+            "name": "kintsugi_workflow_intake_guide",
+            "description": (
+                "Zero-CLI Conversational Onboarding Guide for ANY industry (accounting, audit, HR, sales, "
+                "operations, legal, general). Call whenever a user asks how to create a new workflow. "
+                "Returns a plain-language checklist requesting: workflow name, sample Input files, past "
+                "completed Output or blank Template, special rules/exceptions, and privacy preferences. "
+                "NEVER ask end-users to run terminal commands."
+            ),
+            "annotations": {
+                "title": "Zero-CLI Workflow Onboarding Guide (Any Industry)",
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "industry": {
+                        "type": "string",
+                        "enum": ["general", "accounting", "audit", "hr", "sales", "operations", "legal"],
+                        "default": "general",
+                    },
+                    "language": {"type": "string", "enum": ["vi", "en"], "default": "vi"},
+                },
+            },
+        },
+        {
+            "name": "kintsugi_workflow_intake_check",
+            "description": (
+                "FAIL-CLOSED Missing-Data Intake & Auto-Discovery Gate. Call whenever a user drops a folder "
+                "or files to build a custom workflow. Inspects all files offline and STOPS immediately "
+                "(`agent_must_stop_and_ask=true`) if ANY required material is missing or ambiguous "
+                "(missing inputs, missing output/template, unextracted images/PDFs, blank template needing "
+                "rules, multiple ambiguous outputs, missing join key, unexplained dropped rows/columns, or "
+                "backtest < 100%). NEVER guesses or auto-processes incomplete data. When complete, returns "
+                "`READY_FOR_USER_CONFIRMATION` + plain-language `human_summary_report` to show the user."
+            ),
+            "annotations": {
+                "title": "Fail-Closed Workflow Intake Check & Reverse-Engineering",
+                "readOnlyHint": False,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": {"type": "string", "description": "Workflow slug (e.g. vat-thang, payroll-monthly, sales-reconcile)"},
+                    "folder": {"type": "string", "description": "Folder containing user-dropped files"},
+                    "files": {"type": "array", "items": {"type": "string"}, "description": "Optional list of individual file paths"},
+                    "output_file": {"type": "string", "description": "Optional explicit historical output or template path"},
+                    "primary_input_file": {"type": "string", "description": "Optional explicit primary input path"},
+                    "title": {"type": "string", "default": ""},
+                    "domain": {"type": "string", "default": "general"},
+                    "scale_money": {"type": "boolean", "default": False},
+                    "ignore_media_files": {"type": "boolean", "default": False, "description": "Set true ONLY after user confirms images/PDFs are reference-only and safe to skip"},
+                    "ignore_aux_files": {"type": "boolean", "default": False, "description": "Set true ONLY after user confirms auxiliary .docx/.txt files can be skipped"},
+                    "language": {"type": "string", "enum": ["vi", "en"], "default": "vi"},
+                    "workflows_root": {"type": "string", "default": "workflows"},
+                },
+            },
+        },
+        {
+            "name": "kintsugi_workflow_customize",
+            "description": (
+                "Apply user-requested customizations (natural-language edits translated to rule/template/privacy "
+                "changes) to a draft workflow blueprint and immediately re-run historical backtest."
+            ),
+            "annotations": {
+                "title": "Customize Draft Workflow Blueprint",
+                "readOnlyHint": False,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": {"type": "string"},
+                    "patch": {"type": "object", "description": "Deep-merged blueprint patch (e.g. privacy_policy, template_contract)"},
+                    "add_filter_rule": {"type": "object"},
+                    "add_mapping_rule": {"type": "object"},
+                    "add_business_scar": {"type": "object"},
+                    "remove_rule_ids": {"type": "array", "items": {"type": "string"}},
+                    "resolve_questions": {"type": "boolean", "default": False},
+                    "workflows_root": {"type": "string", "default": "workflows"},
+                },
+            },
+        },
+        {
+            "name": "kintsugi_workflow_confirm",
+            "description": (
+                "Fail-Closed Confirmation & Packaging Gate. Call with `approved=true` ONLY AFTER the user "
+                "explicitly confirms in chat that the workflow blueprint is complete. Locks rules/template/"
+                "privacy, scrubs local paths, compiles WORKFLOW_SKILL.md, and packages clean `.zip`."
+            ),
+            "annotations": {
+                "title": "Confirm & Package Workflow (Requires Explicit User Approval)",
+                "readOnlyHint": False,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["name", "approved", "expected_blueprint_sha256"],
+                "properties": {
+                    "name": {"type": "string"},
+                    "approved": {"type": "boolean", "description": "MUST be true only after explicit user confirmation in chat"},
+                    "expected_blueprint_sha256": {"type": "string", "description": "REQUIRED SHA-256 digest of the exact draft blueprint the user reviewed"},
+                    "allow_unverified_backtest": {"type": "boolean", "default": False, "description": "Set true ONLY when user explicitly approves a blank-template or customized-rule workflow whose historical replay intentionally differs"},
+                    "package": {"type": "boolean", "default": True},
+                    "out_zip": {"type": "string"},
+                    "workflows_root": {"type": "string", "default": "workflows"},
+                },
+            },
+        },
+        {
+            "name": "kintsugi_workflow_run",
+            "description": (
+                "Execute a confirmed/packaged workflow offline on new period files with 0600 Privacy Vault, "
+                "exact Decimal filters, Business Scars, live Excel =SUM() output, and Truth Gate."
+            ),
+            "annotations": {
+                "title": "Run Packaged Workflow on New Period Data",
+                "readOnlyHint": False,
+                "destructiveHint": False,
+                "idempotentHint": False,
+                "openWorldHint": False,
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["name", "inputs", "out_dir"],
+                "properties": {
+                    "name": {"type": "string"},
+                    "inputs": {"type": "object", "description": "Map of source_name -> file_path"},
+                    "out_dir": {"type": "string"},
+                    "scale_money": {"type": "boolean"},
+                    "ai_classifications_file": {"type": "string"},
+                    "strict_truth_gate": {"type": "boolean", "default": False},
+                    "workflows_root": {"type": "string", "default": "workflows"},
+                },
+            },
+        },
+    ]
+
+
 class KintsugiMCPServer:
     """Line-delimited JSON-RPC 2.0 MCP server over stdio."""
 
@@ -699,8 +853,10 @@ class KintsugiMCPServer:
             self._authority_key_file = Path(authority_key_file).resolve()
 
     def active_tools(self) -> list[Dict[str, Any]]:
+        if self.profile == "workflow":
+            return list(_workflow_builder_tool_definitions())
         tools = list(_tool_definitions())
-        if self.profile in {"nextgen", "coding", "build3", "cognitive", "v3"}:
+        if self.profile in {"nextgen", "coding", "build3", "cognitive", "v3", "full"}:
             from kintsugi.mcp_nextgen import (
                 nextgen_build2_tool_definitions,
                 nextgen_build3_tool_definitions,
@@ -708,10 +864,12 @@ class KintsugiMCPServer:
 
             tools.extend(_nextgen_tool_definitions())
             tools.extend(nextgen_build2_tool_definitions())
-            if self.profile in {"build3", "cognitive", "v3"}:
+            if self.profile in {"build3", "cognitive", "v3", "full"}:
                 tools.extend(nextgen_build3_tool_definitions())
-            if self.profile == "v3":
+            if self.profile in {"v3", "full"}:
                 tools.extend(_v3_envelope_tool_definitions())
+        if self.profile == "full":
+            tools.extend(_workflow_builder_tool_definitions())
         return tools
 
     def handle_request(self, message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -813,46 +971,73 @@ class KintsugiMCPServer:
                 }
 
             if method == "prompts/list":
+                prompts = [
+                    {
+                        "name": "kintsugi-audit-code",
+                        "description": "Audit a code file or snippet against Kintsugi Golden Scars and @LOGIC/2 state-machine invariants.",
+                        "arguments": [
+                            {
+                                "name": "file_path",
+                                "description": "Path to the file to audit",
+                                "required": True,
+                            }
+                        ],
+                    },
+                    {
+                        "name": "kintsugi-evolve-scar",
+                        "description": "Evolve a runtime failure or bug traceback into a self-verified Golden Scar and domain-routed KMI/1 shard.",
+                        "arguments": [
+                            {
+                                "name": "error_summary",
+                                "description": "Concise summary of the runtime failure or security bug",
+                                "required": True,
+                            },
+                            {
+                                "name": "raw_trace",
+                                "description": "Stack trace or offending code snippet",
+                                "required": False,
+                            },
+                        ],
+                    },
+                ]
+                if self.profile in {"workflow", "full"}:
+                    prompts.append(
+                        {
+                            "name": "kintsugi-create-workflow",
+                            "description": "Zero-CLI conversational workflow builder for ANY industry (asks for inputs/output/template, stops fail-closed on missing data, confirms before packaging).",
+                            "arguments": [
+                                {
+                                    "name": "industry",
+                                    "description": "Industry or domain (general, accounting, audit, hr, sales, operations, legal)",
+                                    "required": False,
+                                },
+                                {
+                                    "name": "language",
+                                    "description": "Preferred user language (vi or en)",
+                                    "required": False,
+                                },
+                            ],
+                        }
+                    )
                 return {
                     "jsonrpc": "2.0",
                     "id": msg_id,
-                    "result": {
-                        "prompts": [
-                            {
-                                "name": "kintsugi-audit-code",
-                                "description": "Audit a code file or snippet against Kintsugi Golden Scars and @LOGIC/2 state-machine invariants.",
-                                "arguments": [
-                                    {
-                                        "name": "file_path",
-                                        "description": "Path to the file to audit",
-                                        "required": True,
-                                    }
-                                ],
-                            },
-                            {
-                                "name": "kintsugi-evolve-scar",
-                                "description": "Evolve a runtime failure or bug traceback into a self-verified Golden Scar and domain-routed KMI/1 shard.",
-                                "arguments": [
-                                    {
-                                        "name": "error_summary",
-                                        "description": "Concise summary of the runtime failure or security bug",
-                                        "required": True,
-                                    },
-                                    {
-                                        "name": "raw_trace",
-                                        "description": "Stack trace or offending code snippet",
-                                        "required": False,
-                                    },
-                                ],
-                            },
-                        ]
-                    },
+                    "result": {"prompts": prompts},
                 }
 
             if method == "prompts/get":
                 pname = str(params.get("name") or "kintsugi-audit-code")
                 pargs = params.get("arguments") or {}
-                if pname == "kintsugi-evolve-scar":
+                if pname == "kintsugi-create-workflow":
+                    ind = str(pargs.get("industry") or "general")
+                    lang = str(pargs.get("language") or "vi")
+                    prompt_text = (
+                        f"Call `kintsugi_workflow_intake_guide` with `industry='{ind}'` and `language='{lang}'`. "
+                        "NEVER ask the user to type terminal commands. Ask in plain language for sample Input files, "
+                        "a past Output or blank Template, and any special rules/privacy needs. Once they drop files, "
+                        "call `kintsugi_workflow_intake_check` and STOP immediately if `agent_must_stop_and_ask` is true."
+                    )
+                elif pname == "kintsugi-evolve-scar":
                     err_sum = str(pargs.get("error_summary") or "Runtime failure")
                     trace_txt = str(pargs.get("raw_trace") or "")
                     prompt_text = (
@@ -1169,7 +1354,80 @@ class KintsugiMCPServer:
                 "qa_report": qa_rep,
             }
 
-        if self.profile == "v3" and name == "kintsugi_delivery_telemetry":
+        if self.profile in {"workflow", "full"} and name.startswith("kintsugi_workflow_"):
+            from kintsugi.workflow_base.discovery import (
+                confirm_and_package_blueprint,
+                customize_blueprint,
+            )
+            from kintsugi.workflow_base.intake import (
+                assess_workflow_intake,
+                workflow_onboarding_guide,
+            )
+            from kintsugi.workflow_base.store import run_workflow
+
+            wf_root = Path(str(args.get("workflows_root") or "workflows")).resolve()
+            if name == "kintsugi_workflow_intake_guide":
+                return workflow_onboarding_guide(
+                    industry=str(args.get("industry") or "general"),
+                    language=str(args.get("language") or "vi"),
+                )
+            if name == "kintsugi_workflow_intake_check":
+                raw_files = args.get("files")
+                if raw_files is not None and not isinstance(raw_files, list):
+                    raise ValueError("INVALID_FILES_LIST: expected list of file path strings")
+                return assess_workflow_intake(
+                    wf_root,
+                    str(args["name"]),
+                    folder=Path(str(args["folder"])) if args.get("folder") else None,
+                    files=[Path(str(f)) for f in raw_files] if raw_files else None,
+                    title=str(args.get("title") or ""),
+                    domain=str(args.get("domain") or "general"),
+                    output_file=Path(str(args["output_file"])) if args.get("output_file") else None,
+                    primary_input_file=Path(str(args["primary_input_file"])) if args.get("primary_input_file") else None,
+                    scale_money=bool(args.get("scale_money", False)),
+                    ignore_media_files=bool(args.get("ignore_media_files", False)),
+                    ignore_aux_files=bool(args.get("ignore_aux_files", False)),
+                    language=str(args.get("language") or "vi"),
+                )
+            if name == "kintsugi_workflow_customize":
+                return customize_blueprint(
+                    wf_root,
+                    str(args["name"]),
+                    patch=args.get("patch"),
+                    add_filter_rule=args.get("add_filter_rule"),
+                    add_mapping_rule=args.get("add_mapping_rule"),
+                    add_business_scar=args.get("add_business_scar"),
+                    remove_rule_ids=args.get("remove_rule_ids"),
+                    resolve_questions=bool(args.get("resolve_questions", False)),
+                )
+            if name == "kintsugi_workflow_confirm":
+                return confirm_and_package_blueprint(
+                    wf_root,
+                    str(args["name"]),
+                    approved=bool(args.get("approved", False)),
+                    expected_blueprint_sha256=str(args.get("expected_blueprint_sha256") or ""),
+                    require_digest=True,
+                    allow_unverified_backtest=bool(args.get("allow_unverified_backtest", False)),
+                    package=bool(args.get("package", True)),
+                    out_zip=Path(str(args["out_zip"])) if args.get("out_zip") else None,
+                )
+            if name == "kintsugi_workflow_run":
+                inp_raw = args.get("inputs") or {}
+                if not isinstance(inp_raw, dict) or not inp_raw:
+                    raise ValueError("INVALID_INPUTS: expected non-empty map of source_name -> file_path")
+                return run_workflow(
+                    wf_root,
+                    str(args["name"]),
+                    inputs={str(k): Path(str(v)) for k, v in inp_raw.items()},
+                    out_dir=Path(str(args["out_dir"])),
+                    scale_money=args.get("scale_money") if "scale_money" in args else None,
+                    ai_classifications_file=(
+                        Path(str(args["ai_classifications_file"])) if args.get("ai_classifications_file") else None
+                    ),
+                    strict_truth_gate=bool(args.get("strict_truth_gate", False)),
+                )
+
+        if self.profile in {"v3", "full"} and name == "kintsugi_delivery_telemetry":
             from kintsugi.evolution.delivery_telemetry import (
                 build_telemetry_report as _tel_rep,
                 record_telemetry_event as _rec_tel,
@@ -1204,7 +1462,7 @@ class KintsugiMCPServer:
                 )
             return _tel_rep(store_p)
 
-        if self.profile == "v3" and name in {"kintsugi_read_with_context", "kintsugi_low_tier_lexicon"}:
+        if self.profile in {"v3", "full"} and name in {"kintsugi_read_with_context", "kintsugi_low_tier_lexicon"}:
             import shutil as _shutil
             import subprocess as _sp
 
@@ -1304,7 +1562,7 @@ class KintsugiMCPServer:
                 raise RuntimeError(f"kintsugi-rs lexicon failed: {proc.stderr or proc.stdout}")
             return json.loads(proc.stdout.strip())
 
-        if self.profile in {"nextgen", "coding", "build3", "cognitive", "v3"}:
+        if self.profile in {"nextgen", "coding", "build3", "cognitive", "v3", "full"}:
             if name == "kintsugi_tools_discover":
                 from kintsugi.capability import SecurityContext, ToolRegistry
 
@@ -1369,7 +1627,7 @@ class KintsugiMCPServer:
 
             if name in NEXTGEN_BUILD2_TOOL_NAMES:
                 return dispatch_nextgen_build2_mcp_tool(name, args)
-            if self.profile in {"build3", "cognitive", "v3"} and name in NEXTGEN_BUILD3_TOOL_NAMES:
+            if self.profile in {"build3", "cognitive", "v3", "full"} and name in NEXTGEN_BUILD3_TOOL_NAMES:
                 if self._authority_key_file is not None and args.get("workspace_root") is not None:
                     ws_req = Path(str(args.get("workspace_root") or ".")).resolve()
                     if self._authority_key_file.is_relative_to(ws_req):

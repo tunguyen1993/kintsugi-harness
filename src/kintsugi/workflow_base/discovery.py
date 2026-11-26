@@ -20,7 +20,11 @@ from __future__ import annotations
 
 import copy
 import datetime as _dt
+import hashlib
 import json
+import os
+import tempfile
+import zipfile
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -49,11 +53,16 @@ _SUPPORTED_EXTS = {".csv", ".tsv", ".xlsx", ".xml", ".json", ".jsonl"}
 _OUTPUT_NAME_HINTS = (
     "report", "final", "output", "result", "summary", "ledger", "template",
     "bao_cao", "baocao", "ket_qua", "ketqua", "so_cai", "bang_ke", "hoach_toan",
-    "hach_toan", "kiem_toan", "tong_hop", "pnl", "gold",
+    "hach_toan", "kiem_toan", "tong_hop", "pnl", "gold", "bang_luong", "payroll_final",
+    "kpi", "dashboard", "scorecard", "forecast", "reconciled", "approved", "working_paper",
+    "tracker", "mau_bao_cao", "mau_xuat",
 )
 _INPUT_NAME_HINTS = (
     "invoice", "hoa_don", "hoadon", "bank", "sao_ke", "saoke", "statement",
     "raw", "source", "input", "chung_tu", "receipt", "payroll_raw", "bill",
+    "timesheet", "cham_cong", "attendance", "orders", "don_hang", "leads", "crm",
+    "inventory", "ton_kho", "tickets", "export", "dump", "contracts", "hop_dong",
+    "employees", "nhan_su", "dau_vao", "giao_dich",
 )
 
 
@@ -101,14 +110,18 @@ def _is_date_col(rows: Sequence[Dict[str, str]], col: str) -> bool:
 
 
 def _scan_folder_files(folder: Path) -> List[Path]:
-    root = Path(folder).resolve()
+    raw_root = Path(folder)
+    if raw_root.is_symlink():
+        raise ValueError(f"SYMLINK_REJECTED: {raw_root}")
+    root = raw_root.resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"DISCOVERY_FOLDER_NOT_FOUND: {root}")
     found: List[Path] = []
     for p in sorted(root.rglob("*")):
-        if not p.is_file() or p.is_symlink():
+        rel_parts = p.relative_to(root).parts
+        if any(part.startswith((".", "~$")) for part in rel_parts):
             continue
-        if p.name.startswith((".", "~$")):
+        if p.is_symlink() or not p.is_file():
             continue
         if p.suffix.lower() in _SUPPORTED_EXTS:
             found.append(p)
@@ -433,17 +446,18 @@ def _infer_contrastive_filters(
                     if (_try_decimal(r.get(amt_col)) or Decimal("0")) >= threshold
                 )
                 if kept_high_all_matched:
+                    sec_logical = sec.get("logical_name") or sec["stem"]
                     spec: Dict[str, Any] = {
-                        "id": f"AUTO_MATCH_{sec['stem'].upper()}",
+                        "id": f"AUTO_MATCH_{sec_logical.upper()}",
                         "type": "threshold_requires_match",
                         "amount_column": amt_col,
                         "threshold": str(threshold),
-                        "secondary_source": sec["stem"],
+                        "secondary_source": sec_logical,
                         "secondary_amount_column": sec_amt_col,
                         "tolerance": "0",
                         "enabled": True,
                         "evidence": (
-                            f"All kept rows with {amt_col} >= {threshold} matched '{sec['stem']}.{sec_amt_col}', "
+                            f"All kept rows with {amt_col} >= {threshold} matched '{sec_logical}.{sec_amt_col}', "
                             f"while {len(unmatched_drops)} dropped row(s) lacked matching proof"
                         ),
                     }
@@ -602,13 +616,18 @@ def render_blueprint_report_md(blueprint: Dict[str, Any]) -> str:
         lines.append(f"- **`{r['id']}`** (`{r['type']}`): {r.get('evidence', json.dumps(r, ensure_ascii=False))}")
 
     lines.extend(["", f"## 4. Inferred Classification / Mapping Rules ({len(blueprint.get('mapping_rules') or [])})"])
+    tok_set = set((priv.get("tokenize_columns") or {}).keys())
     for m in blueprint.get("mapping_rules") or []:
-        lines.append(f"- **`{m['id']}`**: `{m.get('when')}` -> `{m.get('set')}`")
+        when_keys = set((m.get("when") or {}).keys())
+        if when_keys & tok_set:
+            lines.append(f"- **`{m['id']}`**: matches local private key `{sorted(when_keys)}` -> `{m.get('set')}` *(stored in local vault, excluded from shareable package)*")
+        else:
+            lines.append(f"- **`{m['id']}`**: `{m.get('when')}` -> `{m.get('set')}`")
 
-    lines.extend(["", "## 5. Auto-Detected Privacy Protection (Local Offline 0600 Vault)"])
+    lines.extend(["", "## 5. Auto-Detected Privacy Protection (Local Reversible Token Vault)"])
     for col, cat in (priv.get("tokenize_columns") or {}).items():
         lines.append(f"- `{col}` -> `[{cat}_NNN]`")
-    lines.append(f"- **Financial Money Scaling (`--scale-money`):** `{priv.get('scale_money_enabled', False)}` on `{priv.get('money_columns', [])}`")
+    lines.append(f"- **Financial Money Scaling:** `{priv.get('scale_money_enabled', False)}` on `{priv.get('money_columns', [])}`")
 
     lines.extend(["", "## 6. Open Questions / Items for Your Confirmation"])
     qs = blueprint.get("open_questions") or []
@@ -616,41 +635,96 @@ def render_blueprint_report_md(blueprint: Dict[str, Any]) -> str:
         for q in qs:
             lines.append(f"- [ ] {q}")
     else:
-        lines.append("- All historical output cells matched 100% with zero unexplained rows. Please confirm if you want any custom adjustments before packaging.")
+        lines.append("- No open questions remaining.")
 
-    lines.extend([
-        "",
-        "## Next Step (Confirm or Customize)",
-        "```bash",
-        f"# Optional: customize rules, column mapping, or privacy policy:",
-        f"kintsugi workflow customize {blueprint['name']} --patch '{{\"privacy_policy\":{{\"scale_money_enabled\":true}}}}'",
-        "",
-        f"# When satisfied, approve and package into a clean reusable workflow:",
-        f"kintsugi workflow confirm {blueprint['name']} --approve",
-        "```",
-        "",
-    ])
+    if str(blueprint.get("status") or "") not in ("CONFIRMED", "CONFIRMED_AND_PACKAGED"):
+        lines.extend([
+            "",
+            "## Next Step (Confirm or Customize)",
+            "Reply in chat to confirm or request adjustments to any rule, column mapping, or privacy setting.",
+            "",
+        ])
+    else:
+        lines.append("")
     return "\n".join(lines)
+
+
+def compute_blueprint_sha256(blueprint: Dict[str, Any]) -> str:
+    """Deterministic SHA-256 digest over canonical blueprint semantics for approval binding."""
+    canonical = {
+        "name": blueprint.get("name"),
+        "title": blueprint.get("title"),
+        "domain": blueprint.get("domain"),
+        "inputs_schema": blueprint.get("inputs_schema"),
+        "privacy_policy": blueprint.get("privacy_policy"),
+        "template_contract": blueprint.get("template_contract"),
+        "filter_rules": blueprint.get("filter_rules"),
+        "mapping_rules": blueprint.get("mapping_rules"),
+        "business_scars": blueprint.get("business_scars"),
+        "truth_gate": blueprint.get("truth_gate"),
+    }
+    raw = json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _is_exact_backtest_pass(backtest: Optional[Dict[str, Any]]) -> bool:
+    """Exact integer verification (no rounded float % shortcuts; zero pending review rows)."""
+    if not isinstance(backtest, dict):
+        return False
+    if int(backtest.get("pending_review_rows", 0)) != 0:
+        return False
+    gold = backtest.get("gold_comparison")
+    if not isinstance(gold, dict):
+        return False
+    return (
+        gold.get("ok") is True
+        and gold.get("status") == "GOLD_MATCH_100"
+        and int(gold.get("cells_checked", 0)) > 0
+        and int(gold.get("cells_matched", -1)) == int(gold.get("cells_checked", 0))
+        and not (gold.get("missing_keys") or [])
+        and not (gold.get("extra_keys") or [])
+        and not (gold.get("mismatches") or [])
+        and not (gold.get("duplicate_actual_keys") or [])
+        and not (gold.get("duplicate_expected_keys") or [])
+    )
 
 
 def discover_workflow_from_folder(
     root: Path,
     name: str,
-    folder: Path,
+    folder: Optional[Path] = None,
     *,
+    explicit_files: Optional[Sequence[Path]] = None,
     title: str = "",
     domain: str = "accounting",
     output_file: Optional[Path] = None,
     primary_input_file: Optional[Path] = None,
     scale_money: bool = False,
 ) -> Dict[str, Any]:
-    """Scan a folder of historical work, reverse-engineer the full workflow blueprint, and backtest it."""
-    files = _scan_folder_files(Path(folder))
+    """Scan a folder (or explicit authorized file list) of historical work, infer blueprint, and backtest it."""
+    if explicit_files is not None:
+        files: List[Path] = []
+        for raw_fp in explicit_files:
+            p = Path(raw_fp)
+            if p.is_symlink():
+                raise ValueError(f"SYMLINK_REJECTED: {p}")
+            rp = p.resolve()
+            if rp.is_file() and rp.suffix.lower() in _SUPPORTED_EXTS:
+                files.append(rp)
+        if not files:
+            raise ValueError("NO_SUPPORTED_DOCUMENTS_FOUND in explicit_files")
+    else:
+        if folder is None:
+            raise ValueError("DISCOVERY_FOLDER_OR_FILES_REQUIRED")
+        files = _scan_folder_files(Path(folder))
     profiles = [_profile_file(p) for p in files]
 
     # Pick historical output/template file
     if output_file:
-        out_p = Path(output_file).resolve()
+        out_raw = Path(output_file)
+        if out_raw.is_symlink():
+            raise ValueError(f"SYMLINK_REJECTED: {out_raw}")
+        out_p = out_raw.resolve()
         out_prof = next((pr for pr in profiles if pr["path"].resolve() == out_p), None) or _profile_file(out_p)
     else:
         if len(profiles) < 2:
@@ -664,7 +738,10 @@ def discover_workflow_from_folder(
 
     # Pick primary input file via highest key overlap with historical output
     if primary_input_file:
-        pi_p = Path(primary_input_file).resolve()
+        pi_raw = Path(primary_input_file)
+        if pi_raw.is_symlink():
+            raise ValueError(f"SYMLINK_REJECTED: {pi_raw}")
+        pi_p = pi_raw.resolve()
         primary_prof = next((pr for pr in input_profs if pr["path"].resolve() == pi_p), None) or _profile_file(pi_p)
         in_key, out_key, overlap, matched_vals = _find_best_join_key(primary_prof, out_prof)
     else:
@@ -680,7 +757,13 @@ def discover_workflow_from_folder(
             f"DISCOVERY_NO_JOIN_KEY: could not align '{primary_prof['name']}' with historical output '{out_prof['name']}'"
         )
 
+    # Assign stable logical source roles (decoupled from period-specific filenames like *_thang_10!)
+    primary_logical = "primary_input"
+    primary_prof["logical_name"] = primary_logical
     secondary_profs = [pr for pr in input_profs if pr["path"].resolve() != primary_prof["path"].resolve()]
+    for s_idx, sp in enumerate(secondary_profs, start=1):
+        sp["logical_name"] = f"secondary_input_{s_idx}"
+
     col_mapping, derived_cols = _infer_column_mapping(primary_prof, out_prof, in_key, out_key)
     filter_rules, filter_notes = _infer_contrastive_filters(
         primary_prof, secondary_profs, in_key, matched_vals, len(out_prof["rows"])
@@ -705,27 +788,55 @@ def discover_workflow_from_folder(
         "sum_columns": out_num_cols,
     }
 
+    # Merge header-hint money columns WITH every column participating in inferred decimal equations
+    # and output sum_columns — strictly verified numeric & disjoint from tokenize_columns!
     privacy = infer_privacy_policy(primary_prof["headers"])
+    tok_keys = set((privacy.get("tokenize_columns") or {}).keys())
+    coupled_money: Set[str] = {
+        c for c in (privacy.get("money_columns") or [])
+        if c not in tok_keys and _is_numeric_col(primary_prof["rows"], c)
+    }
+    for rule in filter_rules:
+        if rule.get("type") == "decimal_equation":
+            for c in rule.get("lhs_sum") or []:
+                cs = str(c)
+                if cs not in tok_keys and _is_numeric_col(primary_prof["rows"], cs):
+                    coupled_money.add(cs)
+            if rule.get("rhs"):
+                rs = str(rule["rhs"])
+                if rs not in tok_keys and _is_numeric_col(primary_prof["rows"], rs):
+                    coupled_money.add(rs)
+        elif rule.get("type") == "threshold_requires_match" and rule.get("amount_column"):
+            ac = str(rule["amount_column"])
+            if ac not in tok_keys and _is_numeric_col(primary_prof["rows"], ac):
+                coupled_money.add(ac)
+    for sc in out_num_cols:
+        mapped_src = col_mapping.get(sc, sc)
+        if mapped_src in primary_prof["headers"] and mapped_src not in tok_keys and _is_numeric_col(primary_prof["rows"], mapped_src):
+            coupled_money.add(mapped_src)
+    privacy["money_columns"] = sorted(coupled_money)
     if scale_money:
         privacy["scale_money_enabled"] = True
 
     inputs_schema = {
         "schema_version": "1.0",
-        "primary_source": primary_prof["stem"],
+        "primary_source": primary_logical,
         "sources": {
-            primary_prof["stem"]: {
+            primary_logical: {
                 "role": "primary",
                 "format": primary_prof["format"],
                 "columns": primary_prof["headers"],
                 "key_column": in_key,
+                "original_sample_filename": primary_prof["name"],
                 "sample_rows_seen": len(primary_prof["rows"]),
             },
             **{
-                sp["stem"]: {
+                sp["logical_name"]: {
                     "role": "secondary",
                     "format": sp["format"],
                     "columns": sp["headers"],
                     "key_column": sp["headers"][0] if sp["headers"] else "",
+                    "original_sample_filename": sp["name"],
                     "sample_rows_seen": len(sp["rows"]),
                 }
                 for sp in secondary_profs
@@ -754,14 +865,15 @@ def discover_workflow_from_folder(
         "domain": domain,
         "status": "AWAITING_USER_CONFIRMATION",
         "discovered_utc": _utc_now(),
-        "primary_source": primary_prof["stem"],
+        "primary_source": primary_logical,
         "primary_key_column": in_key,
         "output_key_column": out_key,
         "key_overlap_ratio": overlap,
+        "backtest_stale": False,
         "discovered_files": {
-            "source_folder": str(Path(folder).resolve()),
+            "source_folder": str(Path(folder).resolve()) if folder is not None else "",
             "primary_input": str(primary_prof["path"]),
-            "secondary_inputs": {sp["stem"]: str(sp["path"]) for sp in secondary_profs},
+            "secondary_inputs": {sp["logical_name"]: str(sp["path"]) for sp in secondary_profs},
             "historical_output": str(out_prof["path"]),
         },
         "inputs_schema": inputs_schema,
@@ -774,10 +886,11 @@ def discover_workflow_from_folder(
         "open_questions": filter_notes + map_questions,
     }
 
-    sec_map = {sp["stem"]: sp["rows"] for sp in secondary_profs}
+    sec_map = {sp["logical_name"]: sp["rows"] for sp in secondary_profs}
     blueprint["backtest"] = _run_blueprint_backtest(
         blueprint, primary_prof["rows"], sec_map, out_prof["rows"], tpl_insp.headers
     )
+    blueprint["blueprint_sha256"] = compute_blueprint_sha256(blueprint)
 
     _write_json(wf_dir / "draft_blueprint.json", blueprint)
     report_md = render_blueprint_report_md(blueprint)
@@ -787,12 +900,15 @@ def discover_workflow_from_folder(
         "ok": True,
         "status": "AWAITING_USER_CONFIRMATION",
         "workflow": wf_dir.name,
+        "blueprint_sha256": blueprint["blueprint_sha256"],
         "blueprint_path": str(wf_dir / "draft_blueprint.json"),
         "report_md_path": str(wf_dir / "BLUEPRINT_REPORT.md"),
         "backtest": blueprint["backtest"],
         "inferred_summary": {
             "primary_input": primary_prof["name"],
+            "primary_source_role": primary_logical,
             "secondary_inputs": [sp["name"] for sp in secondary_profs],
+            "secondary_source_roles": [sp["logical_name"] for sp in secondary_profs],
             "historical_output": out_prof["name"],
             "join_key": f"{in_key} <-> {out_key}",
             "mapped_columns": len(col_mapping),
@@ -800,6 +916,7 @@ def discover_workflow_from_folder(
             "filter_rules_count": len(filter_rules),
             "mapping_rules_count": len(mapping_rules),
             "protected_columns": list(privacy["tokenize_columns"].keys()),
+            "scaled_money_columns": list(privacy["money_columns"]),
         },
         "open_questions": blueprint["open_questions"],
     }
@@ -825,6 +942,42 @@ def _upsert_rule(rules: List[Dict[str, Any]], new_rule: Dict[str, Any]) -> None:
     rules.append(copy.deepcopy(new_rule))
 
 
+_ALLOWED_PATCH_KEYS = {
+    "title",
+    "domain",
+    "privacy_policy",
+    "template_contract",
+    "filter_rules",
+    "mapping_rules",
+    "business_scars",
+    "truth_gate",
+}
+
+
+def _summarize_backtest_no_pii(backtest: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Return integer replay summary counts without echoing raw cell values or sensitive keys."""
+    if not isinstance(backtest, dict):
+        return None
+    gc = backtest.get("gold_comparison") or {}
+    return {
+        "accepted_rows": backtest.get("accepted_rows", 0),
+        "rejected_rows": backtest.get("rejected_rows", 0),
+        "pending_review_rows": backtest.get("pending_review_rows", 0),
+        "gold_comparison": {
+            "ok": bool(gc.get("ok", False)),
+            "status": gc.get("status", "N/A"),
+            "expected_rows": gc.get("expected_rows", 0),
+            "actual_rows": gc.get("actual_rows", 0),
+            "cells_checked": gc.get("cells_checked", 0),
+            "cells_matched": gc.get("cells_matched", 0),
+            "cell_accuracy_pct": gc.get("cell_accuracy_pct", 0.0),
+            "missing_rows_count": len(gc.get("missing_keys") or []),
+            "extra_rows_count": len(gc.get("extra_keys") or []),
+            "mismatched_cells_count": len(gc.get("mismatches") or []),
+        },
+    }
+
+
 def customize_blueprint(
     root: Path,
     name: str,
@@ -836,14 +989,19 @@ def customize_blueprint(
     remove_rule_ids: Optional[Sequence[str]] = None,
     resolve_questions: bool = False,
 ) -> Dict[str, Any]:
-    """Customize any part of a draft blueprint and immediately re-run historical backtest."""
+    """Customize allowlisted sections of a draft blueprint and immediately re-run historical backtest."""
     wf_dir = _resolve_workflow_dir(root, name)
     bp_path = wf_dir / "draft_blueprint.json"
     if not bp_path.exists():
-        raise FileNotFoundError(f"DRAFT_BLUEPRINT_NOT_FOUND: run `kintsugi workflow discover {name}` first")
+        raise FileNotFoundError(f"DRAFT_BLUEPRINT_NOT_FOUND: workflow draft '{name}' has not been initialized yet")
 
     bp = _read_json(bp_path)
     if patch:
+        if not isinstance(patch, dict):
+            raise ValueError("INVALID_PATCH: expected dict")
+        disallowed = sorted(set(patch.keys()) - _ALLOWED_PATCH_KEYS)
+        if disallowed:
+            raise ValueError(f"DISALLOWED_PATCH_KEYS: {disallowed} (allowed: {sorted(_ALLOWED_PATCH_KEYS)})")
         bp = _deep_merge(bp, patch)
     if remove_rule_ids:
         rm_set = {str(x).strip() for x in remove_rule_ids if str(x).strip()}
@@ -860,29 +1018,106 @@ def customize_blueprint(
     bp["status"] = "AWAITING_USER_CONFIRMATION"
     bp["customized_utc"] = _utc_now()
 
-    # Re-run live backtest if historical files are still accessible locally
+    # Re-run live backtest if historical files are still accessible locally; otherwise mark stale (fail-closed!)
     df = bp.get("discovered_files") or {}
     p_in = Path(df.get("primary_input", ""))
     p_out = Path(df.get("historical_output", ""))
-    if p_in.is_file() and p_out.is_file():
+    if p_in.is_file() and p_out.is_file() and not bp.get("blank_template_mode", False):
         _, p_rows, _ = read_records(p_in)
         o_headers, o_rows, _ = read_records(p_out)
-        sec_map = {}
-        for sname, spath in (df.get("secondary_inputs") or {}).items():
-            if Path(spath).is_file():
-                _, srows, _ = read_records(Path(spath))
-                sec_map[sname] = srows
-        bp["backtest"] = _run_blueprint_backtest(bp, p_rows, sec_map, o_rows, o_headers)
+        if o_rows:
+            sec_map = {}
+            for sname, spath in (df.get("secondary_inputs") or {}).items():
+                if Path(spath).is_file():
+                    _, srows, _ = read_records(Path(spath))
+                    sec_map[sname] = srows
+            bp["backtest"] = _run_blueprint_backtest(bp, p_rows, sec_map, o_rows, o_headers)
+            bp["backtest_stale"] = False
+        else:
+            bp["backtest_stale"] = True
+    else:
+        bp["backtest_stale"] = True
 
+    bp["blueprint_sha256"] = compute_blueprint_sha256(bp)
     _write_json(bp_path, bp)
     (wf_dir / "BLUEPRINT_REPORT.md").write_text(render_blueprint_report_md(bp), encoding="utf-8")
     return {
         "ok": True,
         "status": bp["status"],
         "workflow": wf_dir.name,
-        "backtest": bp.get("backtest"),
+        "blueprint_sha256": bp["blueprint_sha256"],
+        "backtest_stale": bool(bp.get("backtest_stale", False)),
+        "backtest": _summarize_backtest_no_pii(bp.get("backtest")),
         "open_questions": bp.get("open_questions"),
     }
+
+
+def _split_shareable_and_private_rules(
+    rules: Sequence[Dict[str, Any]],
+    tokenize_columns: Dict[str, str],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Split rules referencing sensitive/tokenized columns (local vault-only) from generic shareable rules."""
+    tok_set = set(tokenize_columns.keys())
+    shareable: List[Dict[str, Any]] = []
+    private_only: List[Dict[str, Any]] = []
+    for raw_r in rules:
+        clean_r = copy.deepcopy(raw_r)
+        clean_r.pop("evidence", None)
+        when_cols = set((clean_r.get("when") or {}).keys())
+        if when_cols & tok_set:
+            private_only.append(clean_r)
+        else:
+            shareable.append(clean_r)
+    return shareable, private_only
+
+
+def _scrub_blueprint_for_shareable_package(
+    bp: Dict[str, Any],
+    shareable_mappings: List[Dict[str, Any]],
+    private_mappings_count: int,
+) -> Dict[str, Any]:
+    """Strip absolute paths, sample evidence, raw mismatches, and private learned rules before packaging."""
+    clean = copy.deepcopy(bp)
+    df = clean.get("discovered_files") or {}
+    clean["discovered_files"] = {
+        "primary_input": Path(str(df.get("primary_input", ""))).name if df.get("primary_input") else "",
+        "secondary_inputs": {
+            k: Path(str(v)).name for k, v in (df.get("secondary_inputs") or {}).items()
+        },
+        "historical_output": Path(str(df.get("historical_output", ""))).name if df.get("historical_output") else "",
+    }
+    for r in clean.get("filter_rules") or []:
+        r.pop("evidence", None)
+    clean["mapping_rules"] = copy.deepcopy(shareable_mappings)
+    clean["private_learned_mappings_count"] = private_mappings_count
+    bt = clean.get("backtest")
+    if isinstance(bt, dict) and isinstance(bt.get("gold_comparison"), dict):
+        gc = bt["gold_comparison"]
+        gc["mismatches"] = []
+        gc["missing_keys"] = []
+        gc["extra_keys"] = []
+    return clean
+
+
+def _verify_clean_zip(zip_path: Path, forbidden_substrings: Sequence[str]) -> None:
+    """Fail-closed post-package ZIP audit verifying zero private dirs, vault dumps, or local path leaks."""
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            name = info.filename
+            base = Path(name).name
+            if (
+                any(seg in name.split("/") for seg in ("vault", "runs", "gold_samples"))
+                or base.endswith((".vault.json", ".0600.json", ".lock"))
+                or "private_vault" in base
+            ):
+                raise RuntimeError(f"ZIP_HYGIENE_VIOLATION_PRIVATE_ENTRY: {name}")
+            if name.endswith((".json", ".md", ".txt")):
+                body = zf.read(name).decode("utf-8", errors="replace")
+                if '"token_to_raw"' in body or "LOCAL PRIVATE VAULT ONLY" in body:
+                    raise RuntimeError(f"ZIP_HYGIENE_VIOLATION_VAULT_CONTENT in {name}")
+                for bad in forbidden_substrings:
+                    if bad and len(bad) >= 4 and bad in body:
+                        raise RuntimeError(f"ZIP_HYGIENE_VIOLATION_LOCAL_PATH_LEAK in {name}")
 
 
 def confirm_and_package_blueprint(
@@ -890,68 +1125,183 @@ def confirm_and_package_blueprint(
     name: str,
     *,
     approved: bool = False,
+    expected_blueprint_sha256: str = "",
+    require_digest: bool = False,
+    allow_unverified_backtest: bool = False,
     package: bool = True,
     out_zip: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Fail-closed Confirmation Gate: only commits & packages blueprint after explicit user approval."""
+    """Fail-closed Confirmation Gate: binds approval to digest, separates private rules, audits staged ZIP atomically."""
     wf_dir = _resolve_workflow_dir(root, name)
     bp_path = wf_dir / "draft_blueprint.json"
     if not bp_path.exists():
         raise FileNotFoundError(f"DRAFT_BLUEPRINT_NOT_FOUND: {bp_path}")
 
     bp = _read_json(bp_path)
+    current_sha = compute_blueprint_sha256(bp)
+    bp["blueprint_sha256"] = current_sha
+
     if not approved:
         return {
             "ok": False,
             "status": "AWAITING_USER_CONFIRMATION",
             "workflow": wf_dir.name,
-            "message": "Explicit user approval (--approve) is required before locking and packaging the workflow.",
+            "blueprint_sha256": current_sha,
+            "message": "Explicit user approval is required before locking and packaging the workflow.",
             "report_md_path": str(wf_dir / "BLUEPRINT_REPORT.md"),
             "open_questions": bp.get("open_questions") or [],
         }
 
-    # Commit confirmed blueprint into canonical workflow structure
+    if require_digest and not expected_blueprint_sha256.strip():
+        return {
+            "ok": False,
+            "status": "MISSING_BLUEPRINT_DIGEST",
+            "workflow": wf_dir.name,
+            "current_blueprint_sha256": current_sha,
+            "message": "expected_blueprint_sha256 is required to bind approval to the exact draft reviewed by the user.",
+        }
+
+    if expected_blueprint_sha256 and expected_blueprint_sha256.strip() != current_sha:
+        return {
+            "ok": False,
+            "status": "BLUEPRINT_DIGEST_MISMATCH",
+            "workflow": wf_dir.name,
+            "expected_blueprint_sha256": expected_blueprint_sha256,
+            "current_blueprint_sha256": current_sha,
+            "message": "Draft blueprint changed since the user reviewed it; please re-present the latest summary for confirmation.",
+        }
+
+    if bp.get("open_questions"):
+        return {
+            "ok": False,
+            "status": "OPEN_QUESTIONS_UNRESOLVED",
+            "workflow": wf_dir.name,
+            "blueprint_sha256": current_sha,
+            "open_questions": bp.get("open_questions") or [],
+            "message": "Unresolved open questions remain; resolve or customize before locking and packaging.",
+        }
+
+    exact_bt = _is_exact_backtest_pass(bp.get("backtest"))
+    stale_bt = bool(bp.get("backtest_stale", False))
+    if (stale_bt or not exact_bt) and not allow_unverified_backtest:
+        return {
+            "ok": False,
+            "status": "BACKTEST_STALE_REVERIFY_REQUIRED" if stale_bt else "BACKTEST_NOT_EXACT_100",
+            "workflow": wf_dir.name,
+            "blueprint_sha256": current_sha,
+            "backtest_stale": stale_bt,
+            "backtest": _summarize_backtest_no_pii(bp.get("backtest")),
+            "message": (
+                "Historical backtest is stale or not an exact 100% match. Re-verify against historical "
+                "samples or explicitly confirm user-customized rule delta (`allow_unverified_backtest=true`)."
+            ),
+        }
+
+    # Separate private learned mappings & business scars (referencing tokenized vendor/PII columns) into local vault/ ONLY!
+    tok_cols = dict((bp.get("privacy_policy") or {}).get("tokenize_columns") or {})
+    shareable_mappings, private_mappings = _split_shareable_and_private_rules(
+        bp.get("mapping_rules") or [], tok_cols
+    )
+    shareable_scars, private_scars = _split_shareable_and_private_rules(
+        bp.get("business_scars") or [], tok_cols
+    )
+    clean_filters = [
+        {k: v for k, v in r.items() if k != "evidence"} for r in (bp.get("filter_rules") or [])
+    ]
+
+    # Collect all local parent directories to assert ZERO path leaks in shareable ZIP!
+    df = bp.get("discovered_files") or {}
+    forbidden_paths: Set[str] = set()
+    for raw_p in (
+        df.get("source_folder"),
+        df.get("primary_input"),
+        df.get("historical_output"),
+        *(df.get("secondary_inputs") or {}).values(),
+    ):
+        if raw_p:
+            ps = str(raw_p).strip()
+            p_obj = Path(ps)
+            if p_obj.is_absolute():
+                forbidden_paths.add(str(p_obj))
+                if p_obj.parent != p_obj:
+                    forbidden_paths.add(str(p_obj.parent))
+
+    # Commit scrubbed canonical workflow files + local-only private mappings in vault/
     meta = _read_json(wf_dir / "workflow.json", {})
     meta["title"] = bp.get("title", meta.get("title", wf_dir.name))
     meta["domain"] = bp.get("domain", meta.get("domain", "accounting"))
     meta["approved_utc"] = _utc_now()
     meta["updated_utc"] = _utc_now()
+    meta["confirmed_blueprint_sha256"] = current_sha
+    meta["backtest_verified_exact"] = bool(exact_bt and not stale_bt)
     meta["discovery_backtest_accuracy_pct"] = (
         (bp.get("backtest") or {}).get("gold_comparison", {}).get("cell_accuracy_pct")
+        if not stale_bt
+        else None
     )
     _write_json(wf_dir / "workflow.json", meta)
     _write_json(wf_dir / "inputs_schema.json", bp["inputs_schema"])
     _write_json(wf_dir / "privacy_policy.json", bp["privacy_policy"])
     _write_json(wf_dir / "templates" / "template_contract.json", bp["template_contract"])
-    _write_json(wf_dir / "rules" / "filter_rules.json", bp.get("filter_rules") or [])
-    _write_json(wf_dir / "rules" / "mapping_rules.json", bp.get("mapping_rules") or [])
-    _write_json(wf_dir / "rules" / "business_scars.json", bp.get("business_scars") or [])
+    _write_json(wf_dir / "rules" / "filter_rules.json", clean_filters)
+    _write_json(wf_dir / "rules" / "mapping_rules.json", shareable_mappings)
+    _write_json(wf_dir / "rules" / "business_scars.json", shareable_scars)
     _write_json(wf_dir / "checks" / "truth_gate.json", bp["truth_gate"])
 
+    if private_mappings:
+        priv_map_path = wf_dir / "vault" / "private_mapping_rules.json"
+        _write_json(priv_map_path, private_mappings)
+        if os.name == "posix":
+            os.chmod(priv_map_path, 0o600)
+    if private_scars:
+        priv_scar_path = wf_dir / "vault" / "private_business_scars.json"
+        _write_json(priv_scar_path, private_scars)
+        if os.name == "posix":
+            os.chmod(priv_scar_path, 0o600)
+
     _mark_step(wf_dir, "01_ingest_and_shield", "configured", "confirmed_from_discovery")
-    _mark_step(wf_dir, "02_filter_and_validate", "configured", f"rules={len(bp.get('filter_rules') or [])}")
-    _mark_step(wf_dir, "03_reconcile_and_classify", "configured", f"mappings={len(bp.get('mapping_rules') or [])}")
+    _mark_step(wf_dir, "02_filter_and_validate", "configured", f"rules={len(clean_filters)}")
+    _mark_step(wf_dir, "03_reconcile_and_classify", "configured", f"mappings={len(shareable_mappings)}, private={len(private_mappings)}")
     _mark_step(wf_dir, "04_fill_template", "configured", f"cols={len(bp['template_contract'].get('headers') or [])}")
     _mark_step(wf_dir, "05_truth_gate_and_restore", "configured", "confirmed_truth_gate")
 
-    bp["status"] = "CONFIRMED_AND_PACKAGED" if package else "CONFIRMED"
-    bp["confirmed_utc"] = _utc_now()
-    # Scrub absolute local paths from draft_blueprint before packaging!
-    bp_clean = copy.deepcopy(bp)
-    bp_clean["discovered_files"] = {
-        "primary_input": Path(bp["discovered_files"]["primary_input"]).name,
-        "secondary_inputs": {k: Path(v).name for k, v in (bp["discovered_files"].get("secondary_inputs") or {}).items()},
-        "historical_output": Path(bp["discovered_files"]["historical_output"]).name,
-    }
+    bp_clean = _scrub_blueprint_for_shareable_package(bp, shareable_mappings, len(private_mappings))
+    bp_clean["business_scars"] = copy.deepcopy(shareable_scars)
+    bp_clean["private_business_scars_count"] = len(private_scars)
+    bp_clean["confirmed_utc"] = _utc_now()
+    bp_clean["status"] = "CONFIRMED"
     _write_json(bp_path, bp_clean)
     (wf_dir / "BLUEPRINT_REPORT.md").write_text(render_blueprint_report_md(bp_clean), encoding="utf-8")
     render_workflow_skill_md(wf_dir)
 
-    pkg_res = package_workflow(root, wf_dir.name, out_zip=out_zip) if package else None
+    pkg_res = None
+    final_status = "CONFIRMED"
+    if package:
+        # Stage ZIP to temp file, verify hygiene fail-closed, unlink on error, atomic replace on PASS!
+        final_zip = Path(out_zip) if out_zip else (wf_dir.parent / f"{wf_dir.name}.kintsugi-workflow.zip")
+        final_zip.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_zip_str = tempfile.mkstemp(prefix=".wf_stage_", suffix=".zip", dir=str(final_zip.parent))
+        os.close(fd)
+        tmp_zip = Path(tmp_zip_str)
+        try:
+            pkg_res = package_workflow(root, wf_dir.name, out_zip=tmp_zip)
+            _verify_clean_zip(tmp_zip, sorted(forbidden_paths))
+            os.replace(tmp_zip, final_zip)
+            pkg_res["zip_path"] = str(final_zip)
+        except Exception:
+            if tmp_zip.exists():
+                tmp_zip.unlink()
+            raise
+        # Keep draft_blueprint.json UNMODIFIED after packaging so manifest.json SHA-256 stays 100% valid!
+        final_status = "CONFIRMED_AND_PACKAGED"
+
     return {
         "ok": True,
-        "status": bp["status"],
+        "status": final_status,
         "workflow": wf_dir.name,
+        "blueprint_sha256": current_sha,
+        "backtest_verified_exact": bool(exact_bt and not stale_bt),
+        "private_mappings_kept_local": len(private_mappings),
         "workflow_dir": str(wf_dir),
         "skill_md": str(wf_dir / "WORKFLOW_SKILL.md"),
         "package": pkg_res,

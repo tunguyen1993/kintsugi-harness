@@ -178,12 +178,14 @@ def apply_filter_rules(
                     continue
                 matched_sec = None
                 if ref_col and sec_ref_col:
+                    # When explicit reference columns are configured, require BOTH ref & amount match
+                    # (never silently cross-match an unrelated transfer just because the amount coincides!).
                     rv = str(row.get(ref_col, "") or "").strip().lower()
                     for cand in by_ref.get(rv, []):
                         if abs(parse_decimal_strict(cand.get(sec_amt_col, "0")) - amt) <= tol:
                             matched_sec = cand
                             break
-                if matched_sec is None:
+                else:
                     for cand_amt, cands in by_amt.items():
                         if abs(cand_amt - amt) <= tol and cands:
                             matched_sec = cands[0]
@@ -439,8 +441,29 @@ def verify_against_gold(
 ) -> Dict[str, Any]:
     """Compare actual workflow output cell-by-cell against user's hand-crafted Gold Output."""
     num_set = set(numeric_columns)
-    act_by_key = {str(r.get(key_column, "")).strip(): r for r in actual_rows if str(r.get(key_column, "")).strip()}
-    exp_by_key = {str(r.get(key_column, "")).strip(): r for r in expected_rows if str(r.get(key_column, "")).strip()}
+    act_by_key: Dict[str, Dict[str, Any]] = {}
+    exp_by_key: Dict[str, Dict[str, Any]] = {}
+    dup_actual: List[str] = []
+    dup_expected: List[str] = []
+    empty_actual = 0
+    empty_expected = 0
+
+    for r in actual_rows:
+        kv = str(r.get(key_column, "")).strip()
+        if not kv:
+            empty_actual += 1
+        elif kv in act_by_key:
+            dup_actual.append(kv)
+        else:
+            act_by_key[kv] = r
+    for r in expected_rows:
+        kv = str(r.get(key_column, "")).strip()
+        if not kv:
+            empty_expected += 1
+        elif kv in exp_by_key:
+            dup_expected.append(kv)
+        else:
+            exp_by_key[kv] = r
 
     missing_keys = sorted(set(exp_by_key) - set(act_by_key))
     extra_keys = sorted(set(act_by_key) - set(exp_by_key))
@@ -473,15 +496,26 @@ def verify_against_gold(
             else:
                 mismatches.append({"key": key, "column": col, "actual": av, "expected": ev})
 
-    exact_match = (not missing_keys) and (not extra_keys) and (not mismatches)
+    exact_match = (
+        (not missing_keys)
+        and (not extra_keys)
+        and (not mismatches)
+        and (not dup_actual)
+        and (not dup_expected)
+        and empty_actual == 0
+        and empty_expected == 0
+    )
     accuracy_pct = round((cells_matched / cells_checked * 100.0), 2) if cells_checked else (100.0 if exact_match else 0.0)
     return {
         "ok": exact_match,
         "status": "GOLD_MATCH_100" if exact_match else "GOLD_MISMATCH",
-        "expected_rows": len(exp_by_key),
-        "actual_rows": len(act_by_key),
+        "expected_rows": len(expected_rows),
+        "actual_rows": len(actual_rows),
         "missing_keys": missing_keys,
         "extra_keys": extra_keys,
+        "duplicate_actual_keys": sorted(set(dup_actual)),
+        "duplicate_expected_keys": sorted(set(dup_expected)),
+        "empty_key_rows": {"actual": empty_actual, "expected": empty_expected},
         "cells_checked": cells_checked,
         "cells_matched": cells_matched,
         "cell_accuracy_pct": accuracy_pct,

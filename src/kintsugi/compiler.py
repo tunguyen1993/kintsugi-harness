@@ -85,6 +85,7 @@ class SkillCompiler:
                 '@DUAL_COUNCIL/1[offline_local="100% offline deterministic AST/Rust/Ollama verification" | byok_frontier="User-supplied official API keys (OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter)" | never_solo="@NEVER_SOLO_GATE/1(cross-verify critical paths)"]',
                 '@HARNESS_HOT_RELOAD/1[hook="SessionStart/PreInvocation SHA-256 Digest Check" | idle_token_overhead=0 | domains="docs/domains/01..06_*.kml" | pr_guard="@OSS_PR_LIFECYCLE_GUARD/1(KS-EMP-062)"]',
                 '@COMPACT/1[trigger="pressure>=70%_soft|>=85%_hard" | cmd="kintsugi compact --inject-agents" | mcp="kintsugi_compact_context" | preserve="@USER_INTENTS,@HARD_ANCHORS,@ERRORS_AND_FIXES" | out=".kintsugi/context_checkpoints/latest_checkpoint.{md,kml}"]',
+                '@WORKFLOW_BUILDER/1[zero_cli="NEVER_ASK_END_USER_TO_RUN_CMD" | on_how_to_create="kintsugi_workflow_intake_guide" | on_files_dropped="kintsugi_workflow_intake_check(FAIL_CLOSED: STOP_AND_ASK_IF_MISSING_INPUT_OUTPUT_OCR_OR_RULES)" | on_edit="kintsugi_workflow_customize" | on_explicit_user_approval_only="kintsugi_workflow_confirm(approved=true)" | skill=".claude/skills/kintsugi-workflow-builder/SKILL.md"]',
                 "```",
                 "",
                 "### 5-Pillar Autopoietic Evolution Creed (`@CREED/1` Machine-Native IR)",
@@ -249,6 +250,19 @@ class SkillCompiler:
             guide_cmd.parent.mkdir(parents=True, exist_ok=True)
             guide_cmd.write_text(self.render_multi_model_guide_skill(), encoding="utf-8")
             written.append(guide_cmd)
+
+            from kintsugi.workflow_base.intake import render_conversational_workflow_skill_md
+
+            wf_skill_md = render_conversational_workflow_skill_md()
+            wf_skill = root / ".claude" / "skills" / "kintsugi-workflow-builder" / "SKILL.md"
+            wf_skill.parent.mkdir(parents=True, exist_ok=True)
+            wf_skill.write_text(wf_skill_md, encoding="utf-8")
+            written.append(wf_skill)
+
+            wf_cmd = root / ".claude" / "commands" / "kintsugi-workflow-builder.md"
+            wf_cmd.parent.mkdir(parents=True, exist_ok=True)
+            wf_cmd.write_text(wf_skill_md, encoding="utf-8")
+            written.append(wf_cmd)
 
             by_cat: Dict[str, List[GoldenScar]] = defaultdict(list)
             for scar in self.scars:

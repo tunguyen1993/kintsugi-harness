@@ -17,9 +17,18 @@ import json
 import os
 import re
 import secrets
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import stat
+import tempfile
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    _fcntl = None  # type: ignore[assignment]
+
+_VAULT_DEC_PREC = 38
 
 
 class PrivacyLeakError(RuntimeError):
@@ -46,11 +55,29 @@ _SENSITIVE_COL_HINTS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("ADDR", ("address", "dia_chi")),
 )
 
-_MONEY_COL_HINTS = (
+_MONEY_EXACT_TOKENS = {
     "amount", "subtotal", "total", "vat", "tax_amount", "net", "gross", "debit", "credit",
-    "balance", "salary", "payroll", "price", "revenue", "cost", "so_tien", "thanh_tien",
-    "tien_hang", "tien_thue", "tong_tien", "cong_no", "luong", "doanh_thu", "chi_phi", "gia_tri",
+    "balance", "salary", "payroll", "wage", "bonus", "price", "revenue", "cost", "fee",
+    "shipping", "discount", "commission", "so_tien", "thanh_tien", "tien_hang", "tien_thue",
+    "tong_tien", "tong_thu", "tong_chi", "cong_no", "luong", "thuc_linh", "phi_ship",
+    "phi_van_chuyen", "chiet_khau", "hoa_hong", "doanh_thu", "chi_phi", "gia_tri",
+    "net_pay", "gross_pay", "net_salary", "gross_salary", "transfer_amount", "so_tien_ck",
+}
+_MONEY_NON_AMOUNT_SUFFIXES = (
+    "address", "addr", "method", "mode", "carrier", "provider", "center", "centre",
+    "code", "status", "note", "notes", "reason", "date", "time", "name", "type", "id",
 )
+_MONEY_PRIORITY_SUFFIXES = ("salary", "payroll", "wage", "bonus", "luong", "thuc_linh", "amount", "total", "cost", "fee", "price", "pay")
+
+
+def _format_exact_decimal(d: Decimal) -> str:
+    """Format an exact finite Decimal without scientific notation or trailing insignificant zeros."""
+    if d == 0:
+        return "0"
+    s = format(d, "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return s or "0"
 
 
 def parse_decimal_strict(raw: Any) -> Decimal:
@@ -101,20 +128,39 @@ def parse_decimal_strict(raw: Any) -> Decimal:
     return -d if neg else d
 
 
+def _looks_like_money_header(hl: str) -> bool:
+    tokens = [t for t in hl.split("_") if t]
+    if not tokens:
+        return False
+    # Never treat text/metadata headers like shipping_address, shipping_method, cost_center, feedback as money!
+    if tokens[-1] in _MONEY_NON_AMOUNT_SUFFIXES:
+        return False
+    if hl in _MONEY_EXACT_TOKENS:
+        return True
+    if hl.startswith("phi_") and tokens[-1] not in _MONEY_NON_AMOUNT_SUFFIXES:
+        return True
+    return any(t in _MONEY_EXACT_TOKENS for t in tokens)
+
+
 def infer_privacy_policy(headers: Sequence[str]) -> Dict[str, Any]:
-    """Suggest a safe default privacy policy from detected column headers."""
+    """Suggest a safe default privacy policy from detected column headers (strictly disjoint tokenize vs money)."""
     tokenize_columns: Dict[str, str] = {}
     money_columns: List[str] = []
     for h in headers:
         hl = h.strip().lower().replace("-", "_").replace(" ", "_")
+        tokens = [t for t in hl.split("_") if t]
+        is_money = _looks_like_money_header(hl)
+        # Salary/payroll/amount columns like `employee_salary` are monetary, NOT person-name strings!
+        prefer_money = is_money and bool(tokens) and tokens[-1] in _MONEY_PRIORITY_SUFFIXES
         matched_cat = ""
-        for cat, hints in _SENSITIVE_COL_HINTS:
-            if any(hint in hl for hint in hints):
-                matched_cat = cat
-                break
+        if not prefer_money:
+            for cat, hints in _SENSITIVE_COL_HINTS:
+                if any(hint in hl for hint in hints):
+                    matched_cat = cat
+                    break
         if matched_cat:
             tokenize_columns[h] = matched_cat
-        if any(hint in hl for hint in _MONEY_COL_HINTS) and matched_cat not in ("TAX_ID", "BANK_ACCT", "INV"):
+        elif is_money:
             money_columns.append(h)
 
     return {
@@ -132,21 +178,39 @@ def infer_privacy_policy(headers: Sequence[str]) -> Dict[str, Any]:
 def _write_json_0600(path: Path, payload: Dict[str, Any]) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    if p.is_symlink():
+    if p.parent.is_symlink() or p.is_symlink():
         raise PrivacyLeakError(f"SYMLINK_VAULT_REJECTED: {p}")
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(tmp), flags, 0o600)
+    lock_path = p.with_name(f".{p.name}.lock")
+    lock_fd = None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2, ensure_ascii=False, sort_keys=True)
-            fh.write("\n")
-    except Exception:
-        if tmp.exists():
-            tmp.unlink()
-        raise
-    os.replace(tmp, p)
-    os.chmod(p, 0o600)
+        if _fcntl is not None:
+            if lock_path.is_symlink():
+                raise PrivacyLeakError(f"SYMLINK_VAULT_REJECTED: {lock_path}")
+            lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            os.chmod(lock_path, 0o600)
+            _fcntl.flock(lock_fd, _fcntl.LOCK_EX)
+        fd, tmp_name = tempfile.mkstemp(prefix=".vault_", suffix=".tmp", dir=str(p.parent))
+        tmp = Path(tmp_name)
+        try:
+            os.chmod(tmp, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2, ensure_ascii=False, sort_keys=True)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+        except Exception:
+            if tmp.exists():
+                tmp.unlink()
+            raise
+        os.replace(tmp, p)
+        os.chmod(p, 0o600)
+    finally:
+        if lock_fd is not None:
+            try:
+                if _fcntl is not None:
+                    _fcntl.flock(lock_fd, _fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
 
 
 class DocumentPrivacyVault:
@@ -184,11 +248,12 @@ class DocumentPrivacyVault:
             def _repl(m: re.Match[str], _cat: str = cat) -> str:
                 return self._mint_token(_cat, m.group(0))
             out = rx.sub(_repl, out)
-        # Also replace any previously vaulted long raw identifiers (e.g. vendor names in free-text memo!)
+        # Case-insensitive replacement for all vaulted raw identifiers (catches lowercase vendor names in memos!)
         if self.raw_to_token:
             for raw_val in sorted(self.raw_to_token.keys(), key=len, reverse=True):
-                if len(raw_val) >= 4 and raw_val in out:
-                    out = out.replace(raw_val, self.raw_to_token[raw_val])
+                if len(raw_val) >= 4:
+                    tok = self.raw_to_token[raw_val]
+                    out = re.sub(re.escape(raw_val), lambda _m, _t=tok: _t, out, flags=re.IGNORECASE)
         return out
 
     def shield_records(
@@ -202,7 +267,8 @@ class DocumentPrivacyVault:
         tok_cols: Dict[str, str] = dict(policy.get("tokenize_columns") or {})
         inline_on = bool(policy.get("scan_inline_pii", True))
         inline_cats = list(policy.get("inline_categories") or ["EMAIL", "PHONE", "TAX_ID", "NAT_ID", "BANK_ACCT"])
-        money_cols = list(policy.get("money_columns") or [])
+        # Strictly exclude any tokenized column from money_columns so tokens are never parsed as Decimal!
+        money_cols = [c for c in (policy.get("money_columns") or []) if c not in tok_cols]
         use_scale = bool(policy.get("scale_money_enabled", False)) if scale_money is None else bool(scale_money)
 
         if use_scale and money_cols:
@@ -210,7 +276,7 @@ class DocumentPrivacyVault:
                 # Cryptographically random scale factor in [1.1301, 2.8999] with 4 exact decimal places
                 rand_bp = secrets.randbelow(17699) + 11301
                 self.scale_factor = Decimal(rand_bp) / Decimal("10000")
-            self.scaled_columns = sorted(set(self.scaled_columns) | set(money_cols))
+            self.scaled_columns = sorted((set(self.scaled_columns) | set(money_cols)) - set(tok_cols))
 
         # Pass 1: register all explicit sensitive column values first so free-text memos also catch them!
         for rec in records:
@@ -220,35 +286,39 @@ class DocumentPrivacyVault:
                     self._mint_token(cat, val)
 
         shielded: List[Dict[str, str]] = []
-        for rec in records:
-            out_row: Dict[str, str] = {}
-            for k, v in rec.items():
-                s = "" if v is None else str(v).strip()
-                if k.startswith("_"):
-                    out_row[k] = s
-                    continue
-                if k in tok_cols and s:
-                    out_row[k] = self._mint_token(tok_cols[k], s)
-                elif use_scale and k in money_cols and s and self.scale_factor is not None:
-                    d_val = parse_decimal_strict(s)
-                    scaled = (d_val * self.scale_factor).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-                    out_row[k] = str(scaled)
-                elif inline_on and s:
-                    out_row[k] = self._shield_inline(s, inline_cats)
-                else:
-                    out_row[k] = s
-            shielded.append(out_row)
+        with localcontext() as ctx:
+            ctx.prec = _VAULT_DEC_PREC
+            for rec in records:
+                out_row: Dict[str, str] = {}
+                for k, v in rec.items():
+                    s = "" if v is None else str(v).strip()
+                    if k.startswith("_"):
+                        out_row[k] = s
+                        continue
+                    if k in tok_cols and s:
+                        out_row[k] = self._mint_token(tok_cols[k], s)
+                    elif use_scale and k in money_cols and s and self.scale_factor is not None:
+                        # Multiply with prec=38 WITHOUT premature rounding so a*K + b*K == (a+b)*K holds EXACTLY!
+                        d_val = parse_decimal_strict(s)
+                        out_row[k] = _format_exact_decimal(d_val * self.scale_factor)
+                    elif inline_on and s:
+                        out_row[k] = self._shield_inline(s, inline_cats)
+                    else:
+                        out_row[k] = s
+                shielded.append(out_row)
 
-        # Mandatory Fail-Closed Leak Audit: ensure NO vaulted raw secret (>=4 chars) leaked anywhere!
-        if bool(policy.get("fail_closed_leak_check", True)):
+        # Mandatory Fail-Closed Leak Audit (case-insensitive across ALL non-internal fields!)
+        leak_audit_enabled = bool(policy.get("fail_closed_leak_check", True))
+        if leak_audit_enabled:
             leaked: List[Tuple[int, str, str]] = []
-            sensitive_raws = [rv for rv in self.raw_to_token if len(rv) >= 4]
+            sensitive_pairs = [(rv, rv.lower()) for rv in self.raw_to_token if len(rv) >= 4]
             for r_idx, row in enumerate(shielded):
                 for col, val in row.items():
                     if col.startswith("_") or not val:
                         continue
-                    for rv in sensitive_raws:
-                        if rv in val:
+                    val_l = val.lower()
+                    for rv, rv_l in sensitive_pairs:
+                        if rv_l in val_l:
                             leaked.append((r_idx + 1, col, self.raw_to_token[rv]))
                             break
             if leaked:
@@ -266,7 +336,7 @@ class DocumentPrivacyVault:
             "categories": dict(self.counters),
             "money_scaled": bool(use_scale and self.scale_factor is not None),
             "scaled_columns": list(self.scaled_columns),
-            "leak_check": "PASS_ZERO_LEAK",
+            "leak_check": "PASS_ZERO_LEAK" if leak_audit_enabled else "SKIPPED_BY_POLICY",
         }
 
     def restore_text(self, text: str) -> str:
@@ -317,9 +387,22 @@ class DocumentPrivacyVault:
 
     def load(self, path: Path) -> None:
         p = Path(path)
-        if p.is_symlink():
-            raise PrivacyLeakError(f"SYMLINK_VAULT_REJECTED: {p}")
-        data = json.loads(p.read_text(encoding="utf-8"))
+        if p.parent.is_symlink():
+            raise PrivacyLeakError(f"SYMLINK_VAULT_REJECTED: {p.parent}")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(p), flags)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise PrivacyLeakError(f"SYMLINK_VAULT_REJECTED: {p}") from exc
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise PrivacyLeakError(f"NOT_REGULAR_VAULT_FILE: {p}")
+            if os.name == "posix" and (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+                raise PrivacyLeakError(f"INSECURE_VAULT_PERMISSIONS: {p} must be 0600")
+            data = json.loads(fh.read())
         self.counters = {str(k): int(v) for k, v in (data.get("counters") or {}).items()}
         self.token_to_raw = {str(k): str(v) for k, v in (data.get("token_to_raw") or {}).items()}
         self.raw_to_token = {v: k for k, v in self.token_to_raw.items()}

@@ -1,10 +1,34 @@
-# Kintsugi Workflow Base — Auto-Discover & Teach-by-Step Business Harness
+# Kintsugi Workflow Base — Zero-CLI Conversational Business & Accounting Harness
 
-Build reusable, named, privacy-protected workflows (`workflows/<workflow-name>/`) for **accounting, auditing, finance, HR, and CEO reporting** with zero third-party dependencies.
+Build reusable, named, privacy-protected workflows (`workflows/<workflow-name>/`) for **ANY industry** (**accounting, audit, HR/payroll, sales/e-commerce, operations/logistics, legal, and CEO reporting**) with zero third-party dependencies.
 
-Two ways to create a custom workflow:
-- **Mode A — Auto-Discover from Past Work (Fastest, Part 2):** Drop a folder of past raw inputs + a previously completed report (`.xlsx`/`.csv`). Kintsugi reverse-engineers the template, column mapping, deterministic filters, classification rules & privacy policy offline, runs a live **Backtest Replay** against your past output, presents `BLUEPRINT_REPORT.md` for your confirmation/customization, and packages it only after explicit `--approve`.
-- **Mode B — Teach Step-by-Step (Part 1):** Explicitly teach input schemas, filter rules, mapping rules, Business Scars, and output template step by step.
+Three ways to use it — starting with the **Zero-CLI Conversational Mode** built specifically for non-technical end-users:
+- **Zero-CLI Chat Mode (Recommended for End-Users via MCP `--profile workflow` or `--profile full`):** End-users **NEVER** type terminal commands. When they ask *"how do I create a new workflow?"*, the AI agent asks in plain language for Inputs, past Output / blank Template, special rules, and privacy preferences. When they drop a folder or files, the agent runs a strict **Fail-Closed Missing-Data Intake Check** (`kintsugi_workflow_intake_check`) — stopping immediately to ask whenever inputs, templates, OCR/image extraction, join keys, or rules are missing/ambiguous. Once complete, it shows a plain-language summary + Backtest `%` and packages only after explicit user confirmation in chat.
+- **Mode A — Auto-Discover from Past Work (`discover` -> `customize` -> `confirm --approve`):** Underlying CLI/API engine used by agents or power users.
+- **Mode B — Teach Step-by-Step (`init` -> `teach-input` -> `teach-filter` -> `teach-mapping` -> `teach-template` -> `package`):** Explicit step-by-step workflow authoring.
+
+### Zero-CLI MCP Setup for Non-Technical Users (Claude Desktop / Cursor / Codex / Antigravity)
+
+Configure once in your MCP client (`claude_desktop_config.json`, `.mcp.json`, or `~/.codex/config.toml`) using `--profile workflow` (5 clean business workflow tools) or `--profile full` (all 31 coding + workflow tools):
+
+```json
+{
+  "mcpServers": {
+    "kintsugi-workflows": {
+      "command": "kintsugi",
+      "args": ["mcp", "--profile", "workflow"]
+    }
+  }
+}
+```
+
+From then on, non-technical users simply chat naturally:
+1. *"Tạo quy trình mới cho phòng nhân sự / kế toán / bán hàng thì cần chuẩn bị gì?"* -> Agent invokes `kintsugi_workflow_intake_guide` and asks for Input + Output/Template + Rules + Privacy in plain language.
+2. *"Đây là thư mục file tháng trước của tôi: `./thang_10/`"* -> Agent invokes `kintsugi_workflow_intake_check`. If anything is missing (e.g. missing output template, unextracted invoice photo/PDF, blank template without rules, unexplained dropped rows), the agent **STOPS and asks** — never guesses!
+3. *"Đúng rồi, bỏ lọc tháng 10 đi rồi xác nhận đóng gói giúp tôi."* -> Agent calls `kintsugi_workflow_customize` + `kintsugi_workflow_confirm(approved=true)`.
+4. Next month: *"Chạy quy trình này cho bộ file tháng 11 nhé."* -> Agent calls `kintsugi_workflow_run` and returns the verified `.xlsx` report with live `=SUM(...)` formulas and zero PII leaks.
+
+---
 
 Every workflow runs with:
 

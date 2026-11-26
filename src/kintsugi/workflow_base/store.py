@@ -166,7 +166,7 @@ def init_workflow(
     # Protect local sensitive artifacts from accidental git commits!
     (wf_dir / ".gitignore").write_text(
         "# Never commit local privacy vaults, real client runs, or private gold samples\n"
-        "vault/\nruns/\ngold_samples/\n*.vault.json\n",
+        "vault/\nruns/\ngold_samples/\n*.vault.json\n*.0600.json\n*private_vault*\n*.lock\n",
         encoding="utf-8",
     )
 
@@ -396,12 +396,26 @@ def run_workflow(
     if not (wf_dir / "workflow.json").exists():
         raise FileNotFoundError(f"WORKFLOW_NOT_FOUND: {wf_dir}")
 
+    # Fail-closed guard: refuse running an unconfirmed discovery/intake draft!
+    draft_bp = _read_json(wf_dir / "draft_blueprint.json")
+    if isinstance(draft_bp, dict) and str(draft_bp.get("status") or "") not in ("CONFIRMED", "CONFIRMED_AND_PACKAGED"):
+        raise RuntimeError(
+            f"WORKFLOW_NOT_CONFIRMED_YET: '{wf_dir.name}' is still in status '{draft_bp.get('status')}' — explicit user confirmation is required before execution"
+        )
+
     schema = _read_json(wf_dir / "inputs_schema.json", {})
     privacy = _read_json(wf_dir / "privacy_policy.json", infer_privacy_policy([]))
     tpl = _read_json(wf_dir / "templates" / "template_contract.json", {})
     filter_rules = _read_json(wf_dir / "rules" / "filter_rules.json", [])
-    mapping_rules = _read_json(wf_dir / "rules" / "mapping_rules.json", [])
-    scars = _read_json(wf_dir / "rules" / "business_scars.json", [])
+    mapping_rules = list(_read_json(wf_dir / "rules" / "mapping_rules.json", []))
+    # Load local-only private learned mappings (stored in vault/, excluded from shareable .zip!)
+    private_mappings = _read_json(wf_dir / "vault" / "private_mapping_rules.json", [])
+    if isinstance(private_mappings, list) and private_mappings:
+        mapping_rules.extend(private_mappings)
+    scars = list(_read_json(wf_dir / "rules" / "business_scars.json", []))
+    private_scars = _read_json(wf_dir / "vault" / "private_business_scars.json", [])
+    if isinstance(private_scars, list) and private_scars:
+        scars.extend(private_scars)
     truth_cfg = _read_json(wf_dir / "checks" / "truth_gate.json", {})
     if strict_truth_gate:
         truth_cfg = dict(truth_cfg, allow_pending_review=False)
@@ -411,12 +425,32 @@ def run_workflow(
     vault_path = out_path / "private_vault.0600.json"
 
     primary_name = schema.get("primary_source") or next(iter(inputs.keys()))
-    if primary_name not in inputs:
+    resolved_inputs: Dict[str, Path] = dict(inputs)
+    if primary_name not in resolved_inputs:
+        # Allow stable logical aliases ('primary', 'primary_input') or original sample stem
+        # so next month's run never requires remembering last month's filename!
+        src_meta = (schema.get("sources") or {}).get(primary_name) or {}
+        orig_stem = Path(str(src_meta.get("original_sample_filename") or "")).stem
+        for alias in ("primary", "primary_input", orig_stem):
+            if alias and alias in resolved_inputs:
+                resolved_inputs[primary_name] = resolved_inputs.pop(alias)
+                break
+        if primary_name not in resolved_inputs and len(resolved_inputs) == 1 and len(schema.get("sources") or {}) <= 1:
+            sole_key = next(iter(resolved_inputs.keys()))
+            resolved_inputs[primary_name] = resolved_inputs.pop(sole_key)
+    # Also resolve secondary source aliases cleanly by original sample stem if needed
+    for sname, smeta in (schema.get("sources") or {}).items():
+        if sname == primary_name or sname in resolved_inputs:
+            continue
+        orig_stem = Path(str((smeta or {}).get("original_sample_filename") or "")).stem
+        if orig_stem and orig_stem in resolved_inputs:
+            resolved_inputs[sname] = resolved_inputs.pop(orig_stem)
+    if primary_name not in resolved_inputs:
         raise ValueError(f"MISSING_PRIMARY_INPUT: expected source '{primary_name}', got {list(inputs.keys())}")
 
     # Step 1: Ingest all sources + Local Reversible Privacy Vault (0600 + Fail-Closed Leak Check)
     raw_sources: Dict[str, List[Dict[str, str]]] = {}
-    for sname, spath in inputs.items():
+    for sname, spath in resolved_inputs.items():
         _, srows, _ = read_records(Path(spath))
         raw_sources[sname] = srows
 
@@ -427,7 +461,17 @@ def run_workflow(
     shielded_secondary: Dict[str, List[Dict[str, str]]] = {}
     for sname, srows in raw_sources.items():
         if sname != primary_name:
-            sh_sec, _ = vault.shield_records(srows, privacy, scale_money=scale_money)
+            sec_headers = [k for k in (srows[0].keys() if srows else []) if not k.startswith("_")]
+            sec_inferred = infer_privacy_policy(sec_headers)
+            sec_policy = dict(privacy)
+            merged_tok = dict(sec_inferred.get("tokenize_columns") or {})
+            merged_tok.update(privacy.get("tokenize_columns") or {})
+            sec_policy["tokenize_columns"] = merged_tok
+            sec_policy["money_columns"] = sorted(
+                (set(sec_inferred.get("money_columns") or []) | set(privacy.get("money_columns") or []))
+                - set(merged_tok.keys())
+            )
+            sh_sec, _ = vault.shield_records(srows, sec_policy, scale_money=scale_money)
             shielded_secondary[sname] = sh_sec
 
     # Persist shielded primary CSV so users can inspect or upload safely to any LLM!
@@ -466,10 +510,14 @@ def run_workflow(
         target_columns=target_cols,
     )
 
-    # Export AI review queue STRICTLY SHIELDED (zero real PII/tax IDs!)
+    # Export AI review queue STRICTLY SHIELDED (strip raw audit_flags containing unscaled amounts/keys!)
     review_queue_shielded: List[Dict[str, str]] = []
     if review_queue_raw:
-        review_queue_shielded, _ = vault.shield_records(review_queue_raw, privacy, scale_money=scale_money)
+        sanitized_queue = [
+            {k: v for k, v in rec.items() if k != "audit_flags"}
+            for rec in review_queue_raw
+        ]
+        review_queue_shielded, _ = vault.shield_records(sanitized_queue, privacy, scale_money=scale_money)
     _write_json(out_path / "step3_ai_review_queue_shielded.json", review_queue_shielded)
 
     # Step 4: Project to Locked Template + Emit CSV & Multi-Sheet XLSX (with live Excel =SUM formulas + Audit_Trail!)
@@ -535,7 +583,12 @@ def package_workflow(root: Path, name: str, *, out_zip: Optional[Path] = None) -
         rel_parts = p.relative_to(wf_dir).parts
         if any(part in _PRIVATE_DIRS for part in rel_parts):
             continue
-        if p.name == "manifest.json" or p.name.endswith(".vault.json") or p.name.endswith(".zip"):
+        if (
+            p.name == "manifest.json"
+            or p.name.endswith((".vault.json", ".0600.json", ".zip", ".lock"))
+            or "private_vault" in p.name
+            or p.name.startswith(".")
+        ):
             continue
         rel_str = "/".join(rel_parts)
         manifest_files[rel_str] = hashlib.sha256(p.read_bytes()).hexdigest()

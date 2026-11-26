@@ -671,7 +671,26 @@ def test_part2_auto_discover_customize_confirm_and_reuse_next_month(tmp_path: Pa
     assert cust["status"] == "AWAITING_USER_CONFIRMATION"
 
     # 4. Explicit Owner Approval -> commits rules/template/privacy, scrubs local paths, packages clean .zip
-    conf = confirm_and_package_blueprint(wf_root, "vat-auto-custom", approved=True, package=True)
+    # (Removing Oct-only AUTO_DATE_RANGE intentionally changes Oct replay -> must fail-closed without allow_unverified_backtest=True!)
+    blocked_delta = confirm_and_package_blueprint(wf_root, "vat-auto-custom", approved=True, package=True)
+    assert blocked_delta["ok"] is False
+    assert blocked_delta["status"] == "BACKTEST_NOT_EXACT_100"
+
+    # Digest mismatch MUST also block fail-closed!
+    blocked_sha = confirm_and_package_blueprint(
+        wf_root, "vat-auto-custom", approved=True, expected_blueprint_sha256="0" * 64, allow_unverified_backtest=True
+    )
+    assert blocked_sha["ok"] is False
+    assert blocked_sha["status"] == "BLUEPRINT_DIGEST_MISMATCH"
+
+    conf = confirm_and_package_blueprint(
+        wf_root,
+        "vat-auto-custom",
+        approved=True,
+        expected_blueprint_sha256=cust["blueprint_sha256"],
+        allow_unverified_backtest=True,
+        package=True,
+    )
     assert conf["ok"] is True
     assert conf["status"] == "CONFIRMED_AND_PACKAGED"
     zip_path = Path(conf["package"]["zip_path"])
@@ -686,7 +705,7 @@ def test_part2_auto_discover_customize_confirm_and_reuse_next_month(tmp_path: Pa
         assert str(tmp_path) not in bp_in_zip
         assert "source_folder" not in bp_in_zip
 
-    # 5. Reuse the confirmed custom workflow directly on NEW November data!
+    # 5. Reuse the confirmed custom workflow directly on NEW November data using stable logical roles!
     nov_dir = tmp_path / "nov_inputs"
     nov_dir.mkdir()
     nov_inv = nov_dir / "hoa_don_thang_11.csv"
@@ -709,7 +728,7 @@ def test_part2_auto_discover_customize_confirm_and_reuse_next_month(tmp_path: Pa
     nov_run = run_workflow(
         wf_root,
         "vat-auto-custom",
-        inputs={"hoa_don_thang_10": nov_inv, "sao_ke_ngan_hang": nov_bank},
+        inputs={"primary_input": nov_inv, "secondary_input_1": nov_bank},
         out_dir=tmp_path / "run_nov",
         strict_truth_gate=True,
     )
@@ -758,12 +777,271 @@ def test_cli_part2_discover_customize_confirm_subprocess(tmp_path: Path) -> None
     assert p3.returncode == 1
     assert json.loads(p3.stdout)["status"] == "AWAITING_USER_CONFIRMATION"
 
-    # Confirm WITH --approve packages cleanly
+    # Confirm WITH --approve + --allow-custom-delta packages cleanly
     p4 = subprocess.run(
-        [sys.executable, "-m", "kintsugi.cli", "workflow", "confirm", "vat-cli-p2", "--approve", "--root", str(wf_root)],
+        [sys.executable, "-m", "kintsugi.cli", "workflow", "confirm", "vat-cli-p2", "--approve", "--allow-custom-delta", "--root", str(wf_root)],
         capture_output=True, text=True, env=env, check=True,
     )
     d4 = json.loads(p4.stdout)
     assert d4["ok"] is True
     assert d4["status"] == "CONFIRMED_AND_PACKAGED"
     assert Path(d4["package"]["zip_path"]).is_file()
+
+
+def test_zero_cli_mcp_workflow_profile_fail_closed_intake_and_exact_scaling(tmp_path: Path) -> None:
+    """Verify Zero-CLI MCP `profile=workflow`, fail-closed missing-data gates, resume flows, and exact K scaling."""
+    from decimal import Decimal
+    from kintsugi.mcp_server import KintsugiMCPServer
+
+    scars = tmp_path / "scars.json"
+    srv = KintsugiMCPServer(scars, profile="workflow")
+    wf_root = tmp_path / "private_workflows"
+
+    # Profile surface check (backward compat preserved + workflow=5, full=31)
+    assert len(srv.active_tools()) == 5
+    assert len(KintsugiMCPServer(scars, profile="full").active_tools()) == 31
+    assert len(KintsugiMCPServer(scars, profile="default").active_tools()) == 9
+    prompts = [p["name"] for p in srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "prompts/list"})["result"]["prompts"]]
+    assert "kintsugi-create-workflow" in prompts
+
+    def mcp_call(tool: str, args: dict) -> dict:
+        resp = srv.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": args}})
+        assert not resp["result"]["isError"], resp
+        return json.loads(resp["result"]["content"][0]["text"])
+
+    # 1. Onboarding guide for ANY industry (no CLI commands in user-facing text!)
+    for ind in ("accounting", "hr", "sales", "operations", "legal", "general"):
+        g = mcp_call("kintsugi_workflow_intake_guide", {"industry": ind, "language": "vi"})
+        assert g["ok"] is True
+        assert g["zero_cli_policy"] is True
+        assert "kintsugi workflow" not in g["user_facing_message"].lower()
+        assert "mã hóa" not in g["user_facing_message"].lower()  # Honest pseudonymization copy!
+
+    # 2A. Only inputs -> STOP fail-closed (MISSING_OUTPUT_TEMPLATE)
+    d2a = tmp_path / "only_inputs"
+    d2a.mkdir()
+    write_csv(d2a / "don_hang.csv", ["ma_don", "tong_tien"], [{"ma_don": "O1", "tong_tien": "100"}])
+    write_csv(d2a / "sao_ke.csv", ["ma_gd", "so_tien"], [{"ma_gd": "B1", "so_tien": "100"}])
+    r2a = mcp_call("kintsugi_workflow_intake_check", {"name": "s-2a", "folder": str(d2a), "domain": "sales", "workflows_root": str(wf_root)})
+    assert r2a["ok"] is False and r2a["agent_must_stop_and_ask"] is True
+    assert "MISSING_OUTPUT_TEMPLATE" in r2a["missing_codes"]
+
+    # 2B. Only output template -> STOP fail-closed (MISSING_INPUT_DATA)
+    d2b = tmp_path / "only_tpl"
+    d2b.mkdir()
+    write_xlsx(d2b / "mau_bao_cao_final.xlsx", [("Out", ["id", "total"], [], ["total"])])
+    r2b = mcp_call("kintsugi_workflow_intake_check", {"name": "s-2b", "folder": str(d2b), "domain": "hr", "workflows_root": str(wf_root)})
+    assert r2b["ok"] is False and "MISSING_INPUT_DATA" in r2b["missing_codes"]
+
+    # 2C. Photo/PDF alongside tables -> STOP, then resume cleanly after user confirms ignore_media_files=True!
+    d2c = tmp_path / "with_photo"
+    d2c.mkdir()
+    (d2c / "hoa_don_scan.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+    write_csv(d2c / "don_hang_oct.csv", ["ma_don", "ngay", "khach", "trang_thai", "tien_hang", "phi_ship", "tong_thu"], [
+        {"ma_don": "O1", "ngay": "2026-10-05", "khach": "An", "trang_thai": "OK", "tien_hang": "100", "phi_ship": "10", "tong_thu": "110"},
+        {"ma_don": "O2", "ngay": "2026-10-06", "khach": "Binh", "trang_thai": "HUY", "tien_hang": "200", "phi_ship": "10", "tong_thu": "210"},
+    ])
+    write_xlsx(d2c / "bao_cao_doanh_thu_final.xlsx", [("Rev", ["order_id", "subtotal", "shipping", "gross_total"], [
+        {"order_id": "O1", "subtotal": "100", "shipping": "10", "gross_total": "110"},
+    ], ["subtotal", "shipping", "gross_total"])])
+    r2c_stop = mcp_call("kintsugi_workflow_intake_check", {"name": "s-2c", "folder": str(d2c), "domain": "sales", "workflows_root": str(wf_root)})
+    assert r2c_stop["ok"] is False and "UNSTRUCTURED_MEDIA_REQUIRES_EXTRACTION" in r2c_stop["missing_codes"]
+
+    r2c_resume = mcp_call("kintsugi_workflow_intake_check", {
+        "name": "s-2c", "folder": str(d2c), "domain": "sales", "ignore_media_files": True, "scale_money": True, "workflows_root": str(wf_root)
+    })
+    assert r2c_resume["ok"] is True and r2c_resume["status"] == "READY_FOR_USER_CONFIRMATION"
+    assert r2c_resume["backtest_summary"]["exact_match"] is True
+    assert "AUTO_EXCLUDE" not in r2c_resume["human_summary_report"]
+
+    # Confirm exact 100% backtest with digest binding (no allow_unverified_backtest needed!)
+    c2c = mcp_call("kintsugi_workflow_confirm", {
+        "name": "s-2c", "approved": True, "expected_blueprint_sha256": r2c_resume["blueprint_sha256"], "workflows_root": str(wf_root)
+    })
+    assert c2c["ok"] is True and c2c["status"] == "CONFIRMED_AND_PACKAGED"
+
+    # 2D. Blank template -> STOP + draft skeleton created -> user supplies mapping/rule -> customize + confirm works!
+    d2d = tmp_path / "blank_tpl"
+    d2d.mkdir()
+    write_csv(d2d / "cham_cong_raw.csv", ["ma_nv", "ho_ten", "trang_thai", "luong"], [
+        {"ma_nv": "E01", "ho_ten": "Tran B", "trang_thai": "DANG_LAM", "luong": "15000000"},
+    ])
+    write_xlsx(d2d / "mau_bang_luong_template.xlsx", [("Luong", ["emp_id", "full_name", "salary"], [], ["salary"])])
+    r2d = mcp_call("kintsugi_workflow_intake_check", {"name": "hr-blank", "folder": str(d2d), "domain": "hr", "workflows_root": str(wf_root)})
+    assert r2d["ok"] is False and "EMPTY_TEMPLATE_RULES_REQUIRED" in r2d["missing_codes"]
+    assert r2d["workflow_draft_created"] is True
+    cust2d = mcp_call("kintsugi_workflow_customize", {
+        "name": "hr-blank",
+        "patch": {"template_contract": {"column_mapping": {"emp_id": "ma_nv", "full_name": "ho_ten", "salary": "luong"}}},
+        "add_filter_rule": {"id": "F_ACTIVE", "type": "exclude_values", "column": "trang_thai", "values": ["NGHI_VIEC"]},
+        "resolve_questions": True,
+        "workflows_root": str(wf_root),
+    })
+    assert cust2d["ok"] is True
+    conf2d = mcp_call("kintsugi_workflow_confirm", {
+        "name": "hr-blank", "approved": True, "expected_blueprint_sha256": cust2d["blueprint_sha256"],
+        "allow_unverified_backtest": True, "workflows_root": str(wf_root),
+    })
+    assert conf2d["ok"] is True and conf2d["status"] == "CONFIRMED_AND_PACKAGED"
+
+    # 2E. Explicit file-list boundary: unrelated file in same directory MUST NOT be ingested!
+    d2e = tmp_path / "explicit_only"
+    d2e.mkdir()
+    f_in = write_csv(d2e / "don_hang.csv", ["ma_don", "tien_hang", "phi_ship", "tong_thu"], [
+        {"ma_don": "X1", "tien_hang": "100", "phi_ship": "20", "tong_thu": "120"},
+    ])
+    f_out = write_xlsx(d2e / "bao_cao_final.xlsx", [("Out", ["order_id", "subtotal", "shipping", "gross_total"], [
+        {"order_id": "X1", "subtotal": "100", "shipping": "20", "gross_total": "120"},
+    ], ["subtotal", "shipping", "gross_total"])])
+    # Drop an unrelated photo in the same folder that was NOT passed in files=[...]
+    (d2e / "unrelated_photo.jpg").write_bytes(b"\xff\xd8\xff\xe0")
+    r2e = mcp_call("kintsugi_workflow_intake_check", {
+        "name": "explicit-files-only", "files": [str(f_in), str(f_out)], "domain": "sales", "scale_money": True, "workflows_root": str(wf_root)
+    })
+    assert r2e["ok"] is True and r2e["status"] == "READY_FOR_USER_CONFIRMATION"
+
+    # 3. Exact Decimal Scaling Conservation Proof (0.01 + 0.01 == 0.02 AND tien_hang + phi_ship == tong_thu!)
+    v = DocumentPrivacyVault(tmp_path / "exact_k.vault.json")
+    rows_k = [
+        {"a": "0.01", "b": "0.01", "c": "0.02"},
+        {"a": "900000", "b": "35000", "c": "935000"},
+    ]
+    sh_k, rep_k = v.shield_records(rows_k, {"tokenize_columns": {}, "money_columns": ["a", "b", "c"], "scale_money_enabled": True})
+    assert rep_k["leak_check"] == "PASS_ZERO_LEAK"
+    for r in sh_k:
+        assert Decimal(r["a"]) + Decimal(r["b"]) == Decimal(r["c"])
+    restored_k = DocumentPrivacyVault(tmp_path / "exact_k.vault.json").restore_records(sh_k)
+    assert restored_k == rows_k
+
+    # Honest leak_check when disabled
+    _, rep_skip = DocumentPrivacyVault().shield_records([{"x": "1"}], {"tokenize_columns": {}, "fail_closed_leak_check": False})
+    assert rep_skip["leak_check"] == "SKIPPED_BY_POLICY"
+
+
+def test_round3_p0_p1_security_privacy_integrity_and_math_regressions(tmp_path: Path) -> None:
+    """Prove all Round-2/3 P0 & P1 audit findings stay permanently closed."""
+    import hashlib
+    from decimal import Decimal
+    from kintsugi.mcp_server import KintsugiMCPServer
+    from kintsugi.workflow_base import assess_workflow_intake, verify_against_gold
+
+    # 1. infer_privacy_policy: employee_salary / shipping_address / shipping_method / cost_center / feedback never collide or crash!
+    v = DocumentPrivacyVault(tmp_path / "hr_sales.vault.json")
+    rows = [{
+        "employee_name": "Nguyen An",
+        "employee_salary": "25000000",
+        "shipping_address": "123 Le Loi",
+        "shipping_method": "GHTK",
+        "cost_center": "CC-01",
+        "feedback": "Good",
+        "memo": "Chuyen khoan cho nguyen an thang 11",  # lowercase PII!
+    }]
+    from kintsugi.workflow_base import infer_privacy_policy
+    pol = infer_privacy_policy(list(rows[0].keys()))
+    assert "employee_salary" in pol["money_columns"] and "employee_salary" not in pol["tokenize_columns"]
+    assert "shipping_address" in pol["tokenize_columns"] and "shipping_address" not in pol["money_columns"]
+    assert "shipping_method" not in pol["money_columns"]
+    assert "cost_center" not in pol["money_columns"]
+    assert "feedback" not in pol["money_columns"]
+    sh, rep = v.shield_records(rows, pol, scale_money=True)
+    assert rep["leak_check"] == "PASS_ZERO_LEAK"
+    # Case-insensitive vendor/person replacement in memo!
+    assert "nguyen an" not in sh[0]["memo"].lower()
+    restored = DocumentPrivacyVault(tmp_path / "hr_sales.vault.json").restore_records(sh)
+    assert restored[0]["employee_salary"] == "25000000"
+    assert restored[0]["employee_name"] == "Nguyen An"
+
+    # 2. Comma-formatted currency in write_xlsx writes real numeric cells & non-zero =SUM()!
+    comma_xlsx = write_xlsx(
+        tmp_path / "comma_sum.xlsx",
+        [("Sheet1", ["id", "total"], [{"id": "1", "total": "10,000,000"}, {"id": "2", "total": "2,500,000"}], ["total"])],
+    )
+    with zipfile.ZipFile(comma_xlsx, "r") as zf:
+        sheet_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+    assert "<v>10000000</v>" in sheet_xml
+    assert "<f>SUM(B2:B3)</f><v>12500000</v>" in sheet_xml
+
+    # 3. verify_against_gold catches duplicate keys (never falsely returns GOLD_MATCH_100!)
+    dup_res = verify_against_gold(
+        [{"id": "A1", "amt": "10"}, {"id": "A1", "amt": "10"}],
+        [{"id": "A1", "amt": "10"}],
+        key_column="id",
+    )
+    assert dup_res["ok"] is False
+    assert dup_res["status"] == "GOLD_MISMATCH"
+    assert dup_res["duplicate_actual_keys"] == ["A1"]
+
+    # 4. Symlink on primary_input_file + non-existent files + corrupt .xlsx + .git hidden dir
+    wf_root = tmp_path / "wf_r3"
+    real_in = write_csv(tmp_path / "real_in.csv", ["id", "amt"], [{"id": "1", "amt": "10"}])
+    sym_in = tmp_path / "sym_in.csv"
+    sym_in.symlink_to(real_in)
+    r_sym = assess_workflow_intake(wf_root, "r3-sym", files=[real_in], primary_input_file=sym_in)
+    assert r_sym["ok"] is False and "SYMLINK_INPUT_REJECTED" in r_sym["missing_codes"]
+
+    r_miss = assess_workflow_intake(wf_root, "r3-miss", files=[tmp_path / "does_not_exist.csv"])
+    assert r_miss["ok"] is False and "MISSING_SPECIFIED_FILES" in r_miss["missing_codes"]
+
+    corrupt_dir = tmp_path / "corrupt_dir"
+    corrupt_dir.mkdir()
+    (corrupt_dir / "encrypted.xlsx").write_bytes(b"NOT_A_ZIP_OLE2_ENCRYPTED")
+    r_bad = assess_workflow_intake(wf_root, "r3-bad", folder=corrupt_dir)
+    assert r_bad["ok"] is False and "UNREADABLE_STRUCTURED_FILE" in r_bad["missing_codes"]
+
+    # 5. MCP confirm MUST reject missing digest, private learned mappings excluded from ZIP, manifest SHA-256 valid, private_vault.0600.json excluded, unconfirmed workflow blocked!
+    hist = _create_historical_oct_folder(tmp_path / "hist_r3")
+    srv = KintsugiMCPServer(tmp_path / "scars.json", profile="workflow")
+    r_in = json.loads(srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "kintsugi_workflow_intake_check",
+        "arguments": {"name": "vat-r3", "folder": str(hist), "domain": "accounting", "scale_money": True, "workflows_root": str(wf_root)},
+    }})["result"]["content"][0]["text"])
+    assert r_in["ok"] is True
+
+    # Running unconfirmed draft MUST fail closed!
+    with pytest.raises(RuntimeError, match="WORKFLOW_NOT_CONFIRMED_YET"):
+        run_workflow(wf_root, "vat-r3", inputs={"primary_input": hist / "hoa_don_thang_10.xml"}, out_dir=tmp_path / "unconf_out")
+
+    # Disallowed patch key MUST fail closed!
+    with pytest.raises(ValueError, match="DISALLOWED_PATCH_KEYS"):
+        customize_blueprint(wf_root, "vat-r3", patch={"discovered_files": {"primary_input": "/etc/passwd"}})
+
+    # MCP confirm WITHOUT expected_blueprint_sha256 MUST fail closed!
+    r_nodig = json.loads(srv.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "kintsugi_workflow_confirm",
+        "arguments": {"name": "vat-r3", "approved": True, "expected_blueprint_sha256": "", "workflows_root": str(wf_root)},
+    }})["result"]["content"][0]["text"])
+    assert r_nodig["ok"] is False and r_nodig["status"] == "MISSING_BLUEPRINT_DIGEST"
+
+    # Drop a stray private_vault.0600.json into workflow dir to prove packager excludes it!
+    (wf_root / "vat-r3" / "private_vault.0600.json").write_text('{"token_to_raw":{"[V_1]":"Secret"}}\n', encoding="utf-8")
+
+    # Confirm WITH valid digest!
+    r_conf = json.loads(srv.handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+        "name": "kintsugi_workflow_confirm",
+        "arguments": {"name": "vat-r3", "approved": True, "expected_blueprint_sha256": r_in["blueprint_sha256"], "workflows_root": str(wf_root)},
+    }})["result"]["content"][0]["text"])
+    assert r_conf["ok"] is True and r_conf["status"] == "CONFIRMED_AND_PACKAGED"
+    assert r_conf["private_mappings_kept_local"] == 3  # 3 vendor-specific mappings kept in local vault/!
+
+    # Verify ZIP excludes private_vault.0600.json, excludes vendor names from rules/mapping_rules.json, and manifest.json SHA-256 matches draft_blueprint.json on disk!
+    zip_p = Path(r_conf["package"]["zip_path"])
+    with zipfile.ZipFile(zip_p, "r") as zf:
+        znames = zf.namelist()
+        assert not any("private_vault" in n or "vault/" in n for n in znames)
+        shareable_maps = json.loads(zf.read("vat-r3/rules/mapping_rules.json").decode("utf-8"))
+        assert shareable_maps == []
+        bp_zip_txt = zf.read("vat-r3/draft_blueprint.json").decode("utf-8")
+        assert "Cong Ty Cloud Viet" not in bp_zip_txt
+    manifest_disk = json.loads((wf_root / "vat-r3" / "manifest.json").read_text(encoding="utf-8"))
+    disk_bp_sha = hashlib.sha256((wf_root / "vat-r3" / "draft_blueprint.json").read_bytes()).hexdigest()
+    assert manifest_disk["files"]["draft_blueprint.json"] == disk_bp_sha
+
+    # Verify local run STILL loads private_mapping_rules.json from vault/ and classifies 100% accurately!
+    local_run = run_workflow(
+        wf_root,
+        "vat-r3",
+        inputs={"primary_input": hist / "hoa_don_thang_10.xml", "secondary_input_1": hist / "sao_ke_ngan_hang.csv"},
+        out_dir=tmp_path / "run_r3_ok",
+        strict_truth_gate=True,
+    )
+    assert local_run["ok"] is True and local_run["accepted_rows"] == 3 and local_run["ai_review_queue_count"] == 0
