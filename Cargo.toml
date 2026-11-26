@@ -10,7 +10,7 @@ repository = "https://github.com/tunguyen1993/kintsugi-harness"
 homepage = "https://github.com/tunguyen1993/kintsugi-harness"
 keywords = ["ai-agents", "codex", "mcp", "static-analysis", "guardrails"]
 categories = ["command-line-utilities", "development-tools"]
-include = ["Cargo.toml", "rust/**", ".kintsugi/scars.kml", "LICENSE*", "README.md"]
+include = ["Cargo.toml", "Cargo.lock", "rust/**", ".kintsugi/scars.kml", "/LICENSE", "/README.md"]
 
 [features]
 default = ["audit", "rule-ir", "logforge", "sarif"]

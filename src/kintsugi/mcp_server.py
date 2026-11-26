@@ -1209,17 +1209,27 @@ class KintsugiMCPServer:
             import subprocess as _sp
 
             env_bin = os.environ.get("KINTSUGI_RS_BIN", "").strip()
+            bin_name = "kintsugi-rs.exe" if os.name == "nt" else "kintsugi-rs"
             which_bin = _shutil.which("kintsugi-rs")
+            home_dir = Path.home()
             kbin_candidates = [
                 *( [Path(env_bin)] if env_bin else [] ),
-                Path(__file__).resolve().parents[2] / "target" / "release" / "kintsugi-rs",
-                Path(__file__).resolve().parents[2] / "target" / "debug" / "kintsugi-rs",
-                Path.cwd() / ".kintsugi" / "bin" / "kintsugi-rs",
+                Path(__file__).resolve().parents[2] / "target" / "release" / bin_name,
+                Path(__file__).resolve().parents[2] / "target" / "debug" / bin_name,
+                Path.cwd() / ".kintsugi" / "bin" / bin_name,
                 *( [Path(which_bin)] if which_bin else [] ),
+                home_dir / ".cargo" / "bin" / bin_name,
+                home_dir / ".local" / "bin" / bin_name,
+                Path("/opt/homebrew/bin") / bin_name,
+                Path("/usr/local/bin") / bin_name,
             ]
             kbin = next((p for p in kbin_candidates if p.is_file()), None)
             if kbin is None:
-                raise FileNotFoundError("kintsugi-rs release binary not found for v3 ContextEnvelope tool")
+                raise FileNotFoundError(
+                    "kintsugi-rs binary not found for v3 ContextEnvelope tool. "
+                    "Install via `cargo install kintsugi-harness`, download a prebuilt binary from GitHub Releases, "
+                    "or set KINTSUGI_RS_BIN."
+                )
 
             if name == "kintsugi_read_with_context":
                 if "file_path" not in args or args["file_path"] is None:

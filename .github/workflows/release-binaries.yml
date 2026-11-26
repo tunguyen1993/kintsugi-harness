@@ -103,20 +103,34 @@ jobs:
           cd release-assets
           sha256sum kintsugi-rs-*.tar.gz | tee SHA256SUMS.txt
 
+      - name: Install Cosign for keyless OIDC artifact signing
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign release archives & SHA256SUMS.txt with keyless Sigstore Cosign
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in release-assets/kintsugi-rs-*.tar.gz release-assets/SHA256SUMS.txt; do
+            cosign sign-blob --yes --bundle "${f}.sigstore.json" "${f}"
+          done
+          ls -lh release-assets/
+
       - name: Attest SLSA Build Provenance for binaries and checksums
+        id: attest
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             release-assets/kintsugi-rs-*.tar.gz
             release-assets/SHA256SUMS.txt
 
-      - name: Upload signed assets to GitHub Release
+      - name: Upload signed assets, Sigstore bundles & SLSA provenance to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
           EVENT_NAME: ${{ github.event_name }}
           REPO_SLUG: ${{ github.repository }}
+          BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
         shell: bash
         run: |
           set -euo pipefail
@@ -129,7 +143,16 @@ jobs:
             echo "Invalid release tag format: ${TAG_NAME}" >&2
             exit 1
           fi
+          if [ -n "${BUNDLE_PATH}" ] && [ -f "${BUNDLE_PATH}" ]; then
+            cp "${BUNDLE_PATH}" "release-assets/kintsugi-rs-${TAG_NAME}.intoto.jsonl"
+          fi
           if ! gh release view "${TAG_NAME}" --repo "${REPO_SLUG}" >/dev/null 2>&1; then
             gh release create "${TAG_NAME}" --repo "${REPO_SLUG}" --title "Kintsugi Harness ${TAG_NAME}" --generate-notes
           fi
-          gh release upload "${TAG_NAME}" release-assets/kintsugi-rs-*.tar.gz release-assets/SHA256SUMS.txt --repo "${REPO_SLUG}" --clobber
+          gh release upload "${TAG_NAME}" \
+            release-assets/kintsugi-rs-*.tar.gz \
+            release-assets/kintsugi-rs-*.tar.gz.sigstore.json \
+            release-assets/SHA256SUMS.txt \
+            release-assets/SHA256SUMS.txt.sigstore.json \
+            release-assets/kintsugi-rs-*.intoto.jsonl \
+            --repo "${REPO_SLUG}" --clobber

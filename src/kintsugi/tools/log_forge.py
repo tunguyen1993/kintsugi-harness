@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import re
+import shutil
 import subprocess
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
@@ -538,9 +540,20 @@ class LogForgeNativeBridge:
         if explicit is not None:
             p = Path(explicit)
             return p if p.is_file() else None
+        env_bin = os.environ.get("KINTSUGI_RS_BIN", "").strip()
+        bin_name = "kintsugi-rs.exe" if os.name == "nt" else "kintsugi-rs"
         repo_root = Path(__file__).resolve().parents[3]
-        for rel in ("target/release/kintsugi-rs", "target/debug/kintsugi-rs"):
-            cand = repo_root / rel
+        which_bin = shutil.which("kintsugi-rs")
+        home_dir = Path.home()
+        candidates = [
+            *( [Path(env_bin)] if env_bin else [] ),
+            repo_root / "target" / "release" / bin_name,
+            repo_root / "target" / "debug" / bin_name,
+            *( [Path(which_bin)] if which_bin else [] ),
+            home_dir / ".cargo" / "bin" / bin_name,
+            home_dir / ".local" / "bin" / bin_name,
+        ]
+        for cand in candidates:
             if cand.is_file():
                 return cand
         return None
