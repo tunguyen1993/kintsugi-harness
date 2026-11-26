@@ -9,6 +9,12 @@ Zero external dependencies (Python 3.9+ stdlib only):
 """
 
 from kintsugi.workflow_base.cli_cmds import handle_workflow_command, register_workflow_parsers
+from kintsugi.workflow_base.discovery import (
+    confirm_and_package_blueprint,
+    customize_blueprint,
+    discover_workflow_from_folder,
+    render_blueprint_report_md,
+)
 from kintsugi.workflow_base.engine import (
     apply_classification_and_scars,
     apply_filter_rules,
@@ -50,6 +56,9 @@ __all__ = [
     "SheetInspection",
     "apply_classification_and_scars",
     "apply_filter_rules",
+    "confirm_and_package_blueprint",
+    "customize_blueprint",
+    "discover_workflow_from_folder",
     "handle_workflow_command",
     "infer_privacy_policy",
     "init_workflow",
@@ -60,6 +69,7 @@ __all__ = [
     "project_to_template",
     "read_records",
     "register_workflow_parsers",
+    "render_blueprint_report_md",
     "render_workflow_skill_md",
     "run_truth_gate",
     "run_workflow",

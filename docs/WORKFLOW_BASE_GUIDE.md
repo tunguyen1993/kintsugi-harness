@@ -1,8 +1,12 @@
-# Kintsugi Workflow Base — Teach-by-Step Business & Accounting Harness
+# Kintsugi Workflow Base — Auto-Discover & Teach-by-Step Business Harness
 
 Build reusable, named, privacy-protected workflows (`workflows/<workflow-name>/`) for **accounting, auditing, finance, HR, and CEO reporting** with zero third-party dependencies.
 
-Each workflow is taught step-by-step from real samples and rules, packaged into a self-contained Skill + SHA-256 manifest, and executed with:
+Two ways to create a custom workflow:
+- **Mode A — Auto-Discover from Past Work (Fastest, Part 2):** Drop a folder of past raw inputs + a previously completed report (`.xlsx`/`.csv`). Kintsugi reverse-engineers the template, column mapping, deterministic filters, classification rules & privacy policy offline, runs a live **Backtest Replay** against your past output, presents `BLUEPRINT_REPORT.md` for your confirmation/customization, and packages it only after explicit `--approve`.
+- **Mode B — Teach Step-by-Step (Part 1):** Explicitly teach input schemas, filter rules, mapping rules, Business Scars, and output template step by step.
+
+Every workflow runs with:
 
 1. **Offline Reversible Data Privacy Vault (`0600`):** 1-to-1 tokenization of vendor names, tax IDs (MST/EIN/VAT), bank accounts, phone numbers, emails, and national IDs, plus optional secret local `Decimal` money scaling (`--scale-money`) and fail-closed leak checking.
 2. **Deterministic Exact-`Decimal` Filtering & Reconciliation:** Period bounds, status exclusion, deduplication, exact VAT/subtotal equations (`subtotal + vat == total`), and bank-transfer proof matching for high-value invoices.
@@ -12,7 +16,46 @@ Each workflow is taught step-by-step from real samples and rules, packaged into 
 
 ---
 
-## Step-by-Step Recipe (Teach Once -> Package -> Reuse Forever)
+## Mode A — Auto-Discover from Historical Folder (`discover` -> `customize` -> `confirm --approve`)
+
+Drop your past inputs (e.g. `hoa_don_thang_10.xml`, `sao_ke_ngan_hang.csv`) AND your past finished output report (e.g. `bao_cao_vat_thang_10_final.xlsx`) into one folder — even if input and output column names are completely different:
+
+```bash
+# 1. Auto-discover template, column map, filter/mapping rules, privacy policy & live Backtest
+kintsugi workflow discover vat-thang-custom \
+  --folder ./past_work_oct/ \
+  --title "Monthly VAT & Bank Reconciliation" \
+  --scale-money \
+  --root ./my_private_workflows
+
+# -> Read the generated confirmation report:
+#    ./my_private_workflows/vat-thang-custom/BLUEPRINT_REPORT.md
+#    (shows Backtest accuracy %, inferred rules, protected columns & open questions)
+
+# 2. Optional: Customize any rule, column mapping, privacy option, or remove an inferred rule
+#    (immediately re-runs the historical backtest and refreshes BLUEPRINT_REPORT.md)
+kintsugi workflow customize vat-thang-custom \
+  --root ./my_private_workflows \
+  --add-scar '{"id":"SCAR-001","when":{"ten_ncc":{"contains":"Vina"}},"set":{"account_code":"1531"}}' \
+  --remove-rule AUTO_DATE_RANGE \
+  --resolve-questions
+
+# 3. Fail-Closed Approval Gate: workflow is NOT locked or packaged until you explicitly pass --approve
+kintsugi workflow confirm vat-thang-custom \
+  --approve \
+  --root ./my_private_workflows
+
+# 4. Next month: run the packaged workflow directly on new data!
+kintsugi workflow run vat-thang-custom \
+  --root ./my_private_workflows \
+  --input hoa_don_thang_10=./nov_inputs/hoa_don_thang_11.xml \
+  --input sao_ke_ngan_hang=./nov_inputs/sao_ke_thang_11.csv \
+  --out ./runs/nov_2026 --scale-money
+```
+
+---
+
+## Mode B — Step-by-Step Recipe (Teach Once -> Package -> Reuse Forever)
 
 ```bash
 # 1. Create a new named workflow (each business task gets its own unique slug)

@@ -7,6 +7,11 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from kintsugi.workflow_base.discovery import (
+    confirm_and_package_blueprint,
+    customize_blueprint,
+    discover_workflow_from_folder,
+)
 from kintsugi.workflow_base.store import (
     init_workflow,
     list_workflows,
@@ -120,6 +125,46 @@ def register_workflow_parsers(sub: Any) -> None:
     p_pk.add_argument("--out", default=None, help="Optional output .zip path")
     p_pk.add_argument("--root", default="workflows")
 
+    # discover (Part 2: reverse-engineer workflow blueprint from a folder of historical work)
+    p_disc = wf_sub.add_parser(
+        "discover",
+        help="Auto-infer template, column map, filter/mapping rules & privacy policy from historical work folder",
+    )
+    p_disc.add_argument("name", help="Unique workflow slug to create/update")
+    p_disc.add_argument("--folder", required=True, help="Folder containing past input files & completed output report")
+    p_disc.add_argument("--output", default=None, help="Optional explicit historical output/template file path")
+    p_disc.add_argument("--primary-input", default=None, help="Optional explicit primary input file path")
+    p_disc.add_argument("--title", default="", help="Human-readable workflow title")
+    p_disc.add_argument("--domain", default="accounting", help="Domain tag")
+    p_disc.add_argument("--scale-money", action="store_true", help="Enable secret local Decimal scaling in privacy policy")
+    p_disc.add_argument("--root", default="workflows")
+
+    # customize (Part 2: edit any part of draft blueprint before user approval)
+    p_cust = wf_sub.add_parser(
+        "customize",
+        help="Customize draft blueprint (privacy, rules, template mapping) & re-run historical backtest",
+    )
+    p_cust.add_argument("name", help="Workflow slug")
+    p_cust.add_argument("--patch", default=None, help="Inline JSON patch dict merged into draft_blueprint.json")
+    p_cust.add_argument("--patch-file", default=None, help="Path to JSON patch file")
+    p_cust.add_argument("--add-filter", default=None, help="Optional JSON filter rule to add/update by id")
+    p_cust.add_argument("--add-mapping", default=None, help="Optional JSON mapping rule to add/update by id")
+    p_cust.add_argument("--add-scar", default=None, help="Optional JSON business scar to add/update by id")
+    p_cust.add_argument("--remove-rule", action="append", default=[], help="Remove an inferred filter/mapping/scar rule by id (repeatable)")
+    p_cust.add_argument("--resolve-questions", action="store_true", help="Mark open questions as resolved after customization")
+    p_cust.add_argument("--root", default="workflows")
+
+    # confirm (Part 2: explicit user approval gate -> commit & package workflow)
+    p_conf = wf_sub.add_parser(
+        "confirm",
+        help="Confirm reviewed blueprint (--approve) and package into a clean reusable workflow",
+    )
+    p_conf.add_argument("name", help="Workflow slug")
+    p_conf.add_argument("--approve", action="store_true", help="Explicit owner confirmation to lock & package blueprint")
+    p_conf.add_argument("--no-package", action="store_true", help="Commit confirmed workflow without generating .zip")
+    p_conf.add_argument("--out", default=None, help="Optional output .zip path")
+    p_conf.add_argument("--root", default="workflows")
+
     # vault-shield & vault-restore (standalone offline privacy tools)
     p_vs = wf_sub.add_parser("vault-shield", help="Standalone offline document shield (tokenize PII/Tax IDs/Bank Accts -> 0600 vault)")
     p_vs.add_argument("--file", required=True, help="Input document (.csv, .tsv, .xlsx, .xml, .json)")
@@ -199,6 +244,41 @@ def handle_workflow_command(args: argparse.Namespace) -> Optional[int]:
         res = package_workflow(
             Path(args.root),
             args.name,
+            out_zip=Path(args.out) if args.out else None,
+        )
+    elif act == "discover":
+        res = discover_workflow_from_folder(
+            Path(args.root),
+            args.name,
+            Path(args.folder),
+            title=args.title,
+            domain=args.domain,
+            output_file=Path(args.output) if args.output else None,
+            primary_input_file=Path(args.primary_input) if args.primary_input else None,
+            scale_money=bool(args.scale_money),
+        )
+    elif act == "customize":
+        patch_obj = None
+        if args.patch_file:
+            patch_obj = json.loads(Path(args.patch_file).read_text(encoding="utf-8"))
+        elif args.patch:
+            patch_obj = json.loads(args.patch)
+        res = customize_blueprint(
+            Path(args.root),
+            args.name,
+            patch=patch_obj,
+            add_filter_rule=json.loads(args.add_filter) if args.add_filter else None,
+            add_mapping_rule=json.loads(args.add_mapping) if args.add_mapping else None,
+            add_business_scar=json.loads(args.add_scar) if args.add_scar else None,
+            remove_rule_ids=args.remove_rule or None,
+            resolve_questions=bool(args.resolve_questions),
+        )
+    elif act == "confirm":
+        res = confirm_and_package_blueprint(
+            Path(args.root),
+            args.name,
+            approved=bool(args.approve),
+            package=not bool(args.no_package),
             out_zip=Path(args.out) if args.out else None,
         )
     elif act == "vault-shield":

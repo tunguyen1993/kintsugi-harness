@@ -92,18 +92,19 @@
     "src/kintsugi/tools/repo_scout.py": "80cdb9d801fa00c7919569083b99afe3f68f096e86e85032de31942b2813bc28",
     "src/kintsugi/tools/tool_wire.py": "58818b0e923f3533272e892c5d5c4d2a113cdefee35fca241b6478180137d675",
     "src/kintsugi/tools/trace_doctor.py": "49556a906150a29e3561940263ae034271cfbe06f024696b36eb30b8bfe08f6e",
-    "src/kintsugi/workflow_base/__init__.py": "6f393574f9f9f4ca8beb62025f60dcf2171b6548c3e6fd77c8c5e145b87665c1",
-    "src/kintsugi/workflow_base/cli_cmds.py": "5993d574539076e1bb0204df3526a54242417f685e8b4bd38a6025aa19a299a1",
+    "src/kintsugi/workflow_base/__init__.py": "0f8a88c4153d6bddad95a389ecf446e147c277b38ba550e7617c7535f13bcf8d",
+    "src/kintsugi/workflow_base/cli_cmds.py": "e0c49e8910baa4eda37effb3042f6b4bc03f0d73206f462178e9c6cab581aad0",
+    "src/kintsugi/workflow_base/discovery.py": "690194b4a344bcc05cea6321e8b3ceffb91de3c15a66fbc1a92627bd474d02a4",
     "src/kintsugi/workflow_base/engine.py": "b8c911a56f5d26b2e9daf7ed6bbd218a603f5347723b6d5e641e4351f7619daa",
     "src/kintsugi/workflow_base/store.py": "d58693c1c4c0e99946554484c8601cbd2cb1dee370dfad81381d8bfc7cf10739",
     "src/kintsugi/workflow_base/tabular_io.py": "428a9df30fefc512e1151227257d0ffe7a7dc29c7bc8c0a89e38cca83f03a392",
-    "src/kintsugi/workflow_base/vault.py": "b7c91c5c8fdc60c309f0bb36fd4d04fa6e86ad76ec3853d09a29e926d77c159f",
+    "src/kintsugi/workflow_base/vault.py": "1abcfab40e8ca2c1402e3cfb1f5ec731fa9aafe97d36485d4aaa26cfb98a5a46",
     "truth_gate.py": "5b92035d0cb3f327032e6578c06068abe85773817c5d7c0ef31dca7e76d9a98d"
   },
   "generated_utc": "2026-11-26T03:57:21Z",
   "pitfalls_count": 80,
   "repo": "https://github.com/tunguyen1993/kintsugi-harness",
   "schema": "KintsugiCloudSandboxManifest/1",
-  "total_files": 96,
+  "total_files": 97,
   "version": "3.1.1"
 }

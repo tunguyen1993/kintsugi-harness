@@ -36,11 +36,11 @@ _INLINE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
 
 _SENSITIVE_COL_HINTS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("TAX_ID", ("tax_id", "mst", "ma_so_thue", "vat_id", "ein", "tin")),
-    ("BANK_ACCT", ("bank_account", "account_no", "stk", "so_tai_khoan", "iban", "card_no")),
+    ("BANK_ACCT", ("bank_account", "account_no", "stk", "so_tk", "so_tai_khoan", "iban", "card_no")),
     ("NAT_ID", ("cccd", "cmnd", "national_id", "ssn", "passport", "id_number")),
     ("EMAIL", ("email", "mail")),
     ("PHONE", ("phone", "tel", "mobile", "sdt", "dien_thoai")),
-    ("VENDOR", ("vendor", "supplier", "partner", "company", "customer", "client", "nha_cung_cap", "khach_hang", "don_vi", "ten_cong_ty")),
+    ("VENDOR", ("vendor", "supplier", "partner", "company", "customer", "client", "nha_cung_cap", "ten_ncc", "ncc", "khach_hang", "don_vi", "ten_cong_ty")),
     ("PERSON", ("employee", "staff", "person", "full_name", "ho_ten", "nhan_vien", "nguoi_ban", "nguoi_mua")),
     ("INV", ("invoice_no", "so_hoa_don", "so_hd", "doc_no", "voucher_no", "so_chung_tu", "contract_no")),
     ("ADDR", ("address", "dia_chi")),
@@ -49,7 +49,7 @@ _SENSITIVE_COL_HINTS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
 _MONEY_COL_HINTS = (
     "amount", "subtotal", "total", "vat", "tax_amount", "net", "gross", "debit", "credit",
     "balance", "salary", "payroll", "price", "revenue", "cost", "so_tien", "thanh_tien",
-    "tien_thue", "tong_tien", "cong_no", "luong",
+    "tien_hang", "tien_thue", "tong_tien", "cong_no", "luong", "doanh_thu", "chi_phi", "gia_tri",
 )
 
 

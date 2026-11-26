@@ -15,6 +15,9 @@ import pytest
 from kintsugi.workflow_base import (
     DocumentPrivacyVault,
     DocumentSecurityError,
+    confirm_and_package_blueprint,
+    customize_blueprint,
+    discover_workflow_from_folder,
     init_workflow,
     inspect_template,
     list_workflows,
@@ -461,3 +464,306 @@ def test_cli_workflow_end_to_end(tmp_path: Path) -> None:
     assert data["ok"] is True
     assert data["workflow"] == "ceo-weekly-pnl"
     assert (wf_root / "ceo-weekly-pnl" / "WORKFLOW_SKILL.md").is_file()
+
+
+def _create_historical_oct_folder(folder: Path) -> Path:
+    """Create realistic Vietnamese raw inputs + English finished report with completely different column names."""
+    folder.mkdir(parents=True, exist_ok=True)
+
+    # 1. Raw e-invoices XML (Vietnamese column names: so_hd, ngay_hd, ten_ncc, mst, stk, trang_thai, tien_hang, tien_thue, tong_tien)
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<HoaDonBatch>
+  <HoaDon>
+    <so_hd>HD-2026-101</so_hd>
+    <ngay_hd>2026-10-04</ngay_hd>
+    <ten_ncc>Cong Ty Cloud Viet</ten_ncc>
+    <mst>0101234567</mst>
+    <stk>19036888999111</stk>
+    <noi_dung>Dich vu server thang 10</noi_dung>
+    <trang_thai>HOP_LE</trang_thai>
+    <tien_hang>10000000</tien_hang>
+    <tien_thue>1000000</tien_thue>
+    <tong_tien>11000000</tong_tien>
+  </HoaDon>
+  <HoaDon>
+    <so_hd>HD-2026-102</so_hd>
+    <ngay_hd>2026-10-11</ngay_hd>
+    <ten_ncc>Cong Ty Thiet Bi Vina</ten_ncc>
+    <mst>0309876543</mst>
+    <stk>19036111222333</stk>
+    <noi_dung>Mua may in van phong</noi_dung>
+    <trang_thai>HOP_LE</trang_thai>
+    <tien_hang>25000000</tien_hang>
+    <tien_thue>2500000</tien_thue>
+    <tong_tien>27500000</tong_tien>
+  </HoaDon>
+  <HoaDon>
+    <so_hd>HD-2026-103</so_hd>
+    <ngay_hd>2026-10-16</ngay_hd>
+    <ten_ncc>Cong Ty Tu Van Delta</ten_ncc>
+    <mst>0105556667</mst>
+    <stk>19036555666777</stk>
+    <noi_dung>Dich vu tu van phap ly</noi_dung>
+    <trang_thai>HOP_LE</trang_thai>
+    <tien_hang>6000000</tien_hang>
+    <tien_thue>600000</tien_thue>
+    <tong_tien>6600000</tong_tien>
+  </HoaDon>
+  <HoaDon>
+    <so_hd>HD-2026-104</so_hd>
+    <ngay_hd>2026-09-25</ngay_hd>
+    <ten_ncc>Cong Ty Ky Truoc</ten_ncc>
+    <mst>0101112223</mst>
+    <stk>19036000111222</stk>
+    <noi_dung>Hoa don thang 9 khac ky</noi_dung>
+    <trang_thai>HOP_LE</trang_thai>
+    <tien_hang>2000000</tien_hang>
+    <tien_thue>200000</tien_thue>
+    <tong_tien>2200000</tong_tien>
+  </HoaDon>
+  <HoaDon>
+    <so_hd>HD-2026-105</so_hd>
+    <ngay_hd>2026-10-12</ngay_hd>
+    <ten_ncc>Cong Ty Huy Don</ten_ncc>
+    <mst>0102223334</mst>
+    <stk>19036000333444</stk>
+    <noi_dung>Hoa don da huy</noi_dung>
+    <trang_thai>HUY</trang_thai>
+    <tien_hang>3000000</tien_hang>
+    <tien_thue>300000</tien_thue>
+    <tong_tien>3300000</tong_tien>
+  </HoaDon>
+  <HoaDon>
+    <so_hd>HD-2026-101</so_hd>
+    <ngay_hd>2026-10-04</ngay_hd>
+    <ten_ncc>Cong Ty Cloud Viet</ten_ncc>
+    <mst>0101234567</mst>
+    <stk>19036888999111</stk>
+    <noi_dung>Ban trung hoa don 101</noi_dung>
+    <trang_thai>HOP_LE</trang_thai>
+    <tien_hang>10000000</tien_hang>
+    <tien_thue>1000000</tien_thue>
+    <tong_tien>11000000</tong_tien>
+  </HoaDon>
+  <HoaDon>
+    <so_hd>HD-2026-106</so_hd>
+    <ngay_hd>2026-10-18</ngay_hd>
+    <ten_ncc>Cong Ty Sai Thue</ten_ncc>
+    <mst>0104445556</mst>
+    <stk>19036444555666</stk>
+    <noi_dung>Lech 100 VND tong tien</noi_dung>
+    <trang_thai>HOP_LE</trang_thai>
+    <tien_hang>4000000</tien_hang>
+    <tien_thue>400000</tien_thue>
+    <tong_tien>4400100</tong_tien>
+  </HoaDon>
+  <HoaDon>
+    <so_hd>HD-2026-107</so_hd>
+    <ngay_hd>2026-10-20</ngay_hd>
+    <ten_ncc>Cong Ty Tien Mat Lon</ten_ncc>
+    <mst>0107778889</mst>
+    <stk>19036777888999</stk>
+    <noi_dung>Tren 20 trieu khong chuyen khoan</noi_dung>
+    <trang_thai>HOP_LE</trang_thai>
+    <tien_hang>22000000</tien_hang>
+    <tien_thue>2200000</tien_thue>
+    <tong_tien>24200000</tong_tien>
+  </HoaDon>
+</HoaDonBatch>
+"""
+    (folder / "hoa_don_thang_10.xml").write_text(xml, encoding="utf-8")
+
+    # 2. Secondary bank statement CSV proving HD-2026-102 (>= 20M) was paid via bank transfer
+    write_csv(
+        folder / "sao_ke_ngan_hang.csv",
+        ["ma_gd", "ngay_gd", "tham_chieu", "doi_tac", "so_tien_ck"],
+        [
+            {
+                "ma_gd": "CK-001",
+                "ngay_gd": "2026-10-12",
+                "tham_chieu": "HD-2026-102",
+                "doi_tac": "Cong Ty Thiet Bi Vina",
+                "so_tien_ck": "27500000",
+            }
+        ],
+    )
+
+    # 3. Previously completed output report (.xlsx) with ENGLISH headers & live =SUM() formulas!
+    out_headers = ["invoice_no", "issue_date", "vendor_name", "tax_id", "account_code", "subtotal", "vat", "total"]
+    out_rows = [
+        {"invoice_no": "HD-2026-101", "issue_date": "2026-10-04", "vendor_name": "Cong Ty Cloud Viet", "tax_id": "0101234567", "account_code": "6427", "subtotal": "10000000", "vat": "1000000", "total": "11000000"},
+        {"invoice_no": "HD-2026-102", "issue_date": "2026-10-11", "vendor_name": "Cong Ty Thiet Bi Vina", "tax_id": "0309876543", "account_code": "1531", "subtotal": "25000000", "vat": "2500000", "total": "27500000"},
+        {"invoice_no": "HD-2026-103", "issue_date": "2026-10-16", "vendor_name": "Cong Ty Tu Van Delta", "tax_id": "0105556667", "account_code": "6428", "subtotal": "6000000", "vat": "600000", "total": "6600000"},
+    ]
+    write_xlsx(
+        folder / "bao_cao_vat_thang_10_final.xlsx",
+        [("VAT_Report", out_headers, out_rows, ["subtotal", "vat", "total"])],
+    )
+    return folder
+
+
+def test_part2_auto_discover_customize_confirm_and_reuse_next_month(tmp_path: Path) -> None:
+    """Drop historical folder -> auto-infer rules/template/privacy -> 100% backtest -> customize -> approve -> reuse on Nov."""
+    wf_root = tmp_path / "workflows"
+    hist_folder = _create_historical_oct_folder(tmp_path / "historical_oct")
+
+    # 1. Zero manual rule teaching: point discover at historical folder
+    disc = discover_workflow_from_folder(
+        wf_root,
+        "vat-auto-custom",
+        hist_folder,
+        title="Auto-Discovered Monthly VAT Report",
+        domain="accounting",
+    )
+    assert disc["ok"] is True
+    assert disc["status"] == "AWAITING_USER_CONFIRMATION"
+    summary = disc["inferred_summary"]
+    assert summary["primary_input"] == "hoa_don_thang_10.xml"
+    assert summary["secondary_inputs"] == ["sao_ke_ngan_hang.csv"]
+    assert summary["historical_output"] == "bao_cao_vat_thang_10_final.xlsx"
+    assert summary["join_key"] == "so_hd <-> invoice_no"
+    # 7 direct columns mapped despite Vietnamese->English rename, 1 derived (account_code)
+    assert summary["mapped_columns"] == 7
+    assert summary["derived_columns"] == ["account_code"]
+    # All 5 filter rule types auto-inferred from kept vs dropped rows!
+    bp = json.loads(Path(disc["blueprint_path"]).read_text(encoding="utf-8"))
+    inferred_types = {r["type"] for r in bp["filter_rules"]}
+    assert inferred_types == {
+        "deduplicate",
+        "exclude_values",
+        "date_range",
+        "decimal_equation",
+        "threshold_requires_match",
+    }
+    # account_code MUST NOT be summed in sum_columns!
+    assert bp["template_contract"]["sum_columns"] == ["subtotal", "vat", "total"]
+    # Vietnamese sensitive columns auto-protected!
+    assert {"so_hd", "ten_ncc", "mst", "stk"} <= set(summary["protected_columns"])
+    # Backtest replay achieves exact 100.0% match against historical output!
+    assert disc["backtest"]["gold_comparison"]["status"] == "GOLD_MATCH_100"
+    assert disc["backtest"]["gold_comparison"]["cell_accuracy_pct"] == 100.0
+    assert Path(disc["report_md_path"]).is_file()
+    report_txt = Path(disc["report_md_path"]).read_text(encoding="utf-8")
+    assert "100.0%" in report_txt
+    assert "AWAITING_USER_CONFIRMATION" in report_txt
+
+    # 2. Fail-closed Confirmation Gate: refusing approval leaves blueprint unlocked
+    unapproved = confirm_and_package_blueprint(wf_root, "vat-auto-custom", approved=False)
+    assert unapproved["ok"] is False
+    assert unapproved["status"] == "AWAITING_USER_CONFIRMATION"
+
+    # 3. User customizes blueprint: enable money scaling, drop Oct-only date_range for multi-month reuse, add Business Scar
+    cust = customize_blueprint(
+        wf_root,
+        "vat-auto-custom",
+        patch={"privacy_policy": {"scale_money_enabled": True}},
+        remove_rule_ids=["AUTO_DATE_RANGE"],
+        add_business_scar={
+            "id": "SCAR-CLOUD-999",
+            "when": {"ten_ncc": {"contains": "Cloud Viet"}},
+            "set": {"account_code": "6427"},
+            "reason": "Confirmed by chief accountant",
+        },
+        resolve_questions=True,
+    )
+    assert cust["ok"] is True
+    assert cust["open_questions"] == []
+    assert cust["status"] == "AWAITING_USER_CONFIRMATION"
+
+    # 4. Explicit Owner Approval -> commits rules/template/privacy, scrubs local paths, packages clean .zip
+    conf = confirm_and_package_blueprint(wf_root, "vat-auto-custom", approved=True, package=True)
+    assert conf["ok"] is True
+    assert conf["status"] == "CONFIRMED_AND_PACKAGED"
+    zip_path = Path(conf["package"]["zip_path"])
+    assert zip_path.is_file()
+
+    # Verify clean zip has ZERO absolute local paths & ZERO private folders
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = zf.namelist()
+        assert any(n.endswith("WORKFLOW_SKILL.md") for n in names)
+        assert any(n.endswith("manifest.json") for n in names)
+        bp_in_zip = zf.read("vat-auto-custom/draft_blueprint.json").decode("utf-8")
+        assert str(tmp_path) not in bp_in_zip
+        assert "source_folder" not in bp_in_zip
+
+    # 5. Reuse the confirmed custom workflow directly on NEW November data!
+    nov_dir = tmp_path / "nov_inputs"
+    nov_dir.mkdir()
+    nov_inv = nov_dir / "hoa_don_thang_11.csv"
+    write_csv(
+        nov_inv,
+        ["so_hd", "ngay_hd", "ten_ncc", "mst", "stk", "noi_dung", "trang_thai", "tien_hang", "tien_thue", "tong_tien"],
+        [
+            {"so_hd": "HD-2026-201", "ngay_hd": "2026-11-05", "ten_ncc": "Cong Ty Cloud Viet", "mst": "0101234567", "stk": "19036888999111", "noi_dung": "Server T11", "trang_thai": "HOP_LE", "tien_hang": "12000000", "tien_thue": "1200000", "tong_tien": "13200000"},
+            {"so_hd": "HD-2026-202", "ngay_hd": "2026-11-08", "ten_ncc": "Cong Ty Huy Don", "mst": "0102223334", "stk": "19036000333444", "noi_dung": "Bi huy T11", "trang_thai": "HUY", "tien_hang": "5000000", "tien_thue": "500000", "tong_tien": "5500000"},
+            {"so_hd": "HD-2026-203", "ngay_hd": "2026-11-10", "ten_ncc": "Cong Ty Thiet Bi Vina", "mst": "0309876543", "stk": "19036111222333", "noi_dung": "May in T11", "trang_thai": "HOP_LE", "tien_hang": "20000000", "tien_thue": "2000000", "tong_tien": "22000000"},
+        ],
+    )
+    nov_bank = nov_dir / "sao_ke_thang_11.csv"
+    write_csv(
+        nov_bank,
+        ["ma_gd", "ngay_gd", "tham_chieu", "doi_tac", "so_tien_ck"],
+        [{"ma_gd": "CK-1101", "ngay_gd": "2026-11-11", "tham_chieu": "HD-2026-203", "doi_tac": "Cong Ty Thiet Bi Vina", "so_tien_ck": "22000000"}],
+    )
+
+    nov_run = run_workflow(
+        wf_root,
+        "vat-auto-custom",
+        inputs={"hoa_don_thang_10": nov_inv, "sao_ke_ngan_hang": nov_bank},
+        out_dir=tmp_path / "run_nov",
+        strict_truth_gate=True,
+    )
+    assert nov_run["ok"] is True
+    assert nov_run["truth_gate"]["status"] == "PASS_TRUTH_GATE"
+    assert nov_run["accepted_rows"] == 2
+    assert nov_run["rejected_rows"] == 1
+    assert nov_run["truth_gate"]["grand_totals"] == {
+        "subtotal": "32000000",
+        "vat": "3200000",
+        "total": "35200000",
+    }
+    # Verify real PII/tax IDs & real money amounts did NOT leak into shielded CSV
+    sh_nov = Path(nov_run["artifacts"]["shielded_for_ai_csv"]).read_text(encoding="utf-8")
+    for raw in ("Cong Ty Cloud Viet", "0101234567", "19036888999111", "13200000", "22000000"):
+        assert raw not in sh_nov
+
+
+def test_cli_part2_discover_customize_confirm_subprocess(tmp_path: Path) -> None:
+    """Verify full CLI workflow: discover -> customize -> confirm (blocked without --approve) -> confirm --approve."""
+    repo_root = Path(__file__).resolve().parents[1]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root / "src")
+    wf_root = tmp_path / "cli_p2_workflows"
+    hist_folder = _create_historical_oct_folder(tmp_path / "cli_hist")
+
+    p1 = subprocess.run(
+        [sys.executable, "-m", "kintsugi.cli", "workflow", "discover", "vat-cli-p2", "--folder", str(hist_folder), "--scale-money", "--root", str(wf_root)],
+        capture_output=True, text=True, env=env, check=True,
+    )
+    d1 = json.loads(p1.stdout)
+    assert d1["ok"] is True
+    assert d1["backtest"]["gold_comparison"]["cell_accuracy_pct"] == 100.0
+
+    p2 = subprocess.run(
+        [sys.executable, "-m", "kintsugi.cli", "workflow", "customize", "vat-cli-p2", "--remove-rule", "AUTO_DATE_RANGE", "--resolve-questions", "--root", str(wf_root)],
+        capture_output=True, text=True, env=env, check=True,
+    )
+    assert json.loads(p2.stdout)["ok"] is True
+
+    # Confirm without --approve MUST exit non-zero (fail-closed)
+    p3 = subprocess.run(
+        [sys.executable, "-m", "kintsugi.cli", "workflow", "confirm", "vat-cli-p2", "--root", str(wf_root)],
+        capture_output=True, text=True, env=env,
+    )
+    assert p3.returncode == 1
+    assert json.loads(p3.stdout)["status"] == "AWAITING_USER_CONFIRMATION"
+
+    # Confirm WITH --approve packages cleanly
+    p4 = subprocess.run(
+        [sys.executable, "-m", "kintsugi.cli", "workflow", "confirm", "vat-cli-p2", "--approve", "--root", str(wf_root)],
+        capture_output=True, text=True, env=env, check=True,
+    )
+    d4 = json.loads(p4.stdout)
+    assert d4["ok"] is True
+    assert d4["status"] == "CONFIRMED_AND_PACKAGED"
+    assert Path(d4["package"]["zip_path"]).is_file()
