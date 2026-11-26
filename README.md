@@ -11,6 +11,8 @@
 
 Designed for **OpenAI Codex CLI**, **Claude Code**, **Cursor**, **Windsurf**, **Cline**, and **Zed**.
 
+![Kintsugi Harness v3.1.1 Real Terminal Output](assets/demo-terminal.svg)
+
 ---
 
 ## 1. What Kintsugi Harness Is
@@ -31,13 +33,29 @@ Kintsugi Harness replaces advisory-only prompts with deterministic, zero-depende
 
 ### Install
 
+#### Option A: Prebuilt Native Binary (Linux x86_64 / ARM64, macOS Apple Silicon — No Rust Required)
+
+Every tagged release ships zero-dependency `kintsugi-rs` binaries (`~2.0 MiB`) with `SHA256SUMS.txt` and GitHub SLSA Build Provenance attestations:
+
+```bash
+# Example for macOS Apple Silicon (replace target with x86_64-unknown-linux-gnu or aarch64-unknown-linux-gnu on Linux)
+TAG="v3.1.1"
+TARGET="aarch64-apple-darwin"
+curl -fsSLO "https://github.com/tunguyen1993/kintsugi-harness/releases/download/${TAG}/kintsugi-rs-${TAG}-${TARGET}.tar.gz"
+curl -fsSLO "https://github.com/tunguyen1993/kintsugi-harness/releases/download/${TAG}/SHA256SUMS.txt"
+grep "kintsugi-rs-${TAG}-${TARGET}.tar.gz" SHA256SUMS.txt | shasum -a 256 -c -
+tar -xzf "kintsugi-rs-${TAG}-${TARGET}.tar.gz" kintsugi-rs && ./kintsugi-rs --version
+```
+
+#### Option B: Install Python CLI + MCP Server (and Optional Local Rust Build)
+
 ```bash
 git clone https://github.com/tunguyen1993/kintsugi-harness.git
 cd kintsugi-harness
 pip install -e .
 
 # Optional: build the zero-dependency native Rust CLI (`kintsugi-rs`)
-cargo build --release
+cargo build --release --all-features
 ```
 
 ### Core CLI Commands
@@ -218,7 +236,31 @@ Rules are partitioned across 6 engineering domains (`security`, `backend`, `data
 
 ## 5. Reproducible Benchmarks & Verification
 
-All benchmark artifacts are committed in [`benchmarks/`](benchmarks/) with explicit scoping caveats:
+All benchmark scripts and measured outputs are committed in [`benchmarks/`](benchmarks/) with pinned commit SHAs and explicit scoping caveats.
+
+### Real-World OSS Head-to-Head Benchmark ([`benchmarks/real_world_oss_benchmark_v3.json`](benchmarks/real_world_oss_benchmark_v3.json))
+
+Measured end-to-end subprocess wall-clock latency (median of 5 runs after 1 warmup) and child Peak RSS (`os.wait4`) on Apple Silicon (`arm64`, macOS) comparing **`kintsugi-rs 3.1.1`** (`2.02 MiB` static binary, `0` runtime deps) against **`ruff 0.17.6`** (`21.22 MiB`, `--select S --no-cache`) and **`bandit 1.9.4`** (`52.77 MiB` venv, `-r -q -ll`):
+
+| Target Repo (Pinned Commit) | Files / LOC | `kintsugi-rs scan` (`HIGH+`) | `kintsugi-rs s3-audit` | `ruff --select S` | `bandit -ll` | Speedup vs Bandit |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`psf/requests`** (`src/requests`, `3c7baaa0`) | 19 `.py` / 6.4k | **27.9 ms** · 4.5 MiB · `0` hits | **31.4 ms** · `PASS_S3_LOCKED` (1/1 PROVEN) | 13.1 ms · 29.8 MiB · `16` hits (`16` `S101`) | 291.3 ms · 39.4 MiB · `0` hits | **10.5×** |
+| **`pallets/flask`** (`src/flask`, `49943b5a`) | 24 `.py` / 9.6k | **54.9 ms** · 4.7 MiB · `3` hits | **39.6 ms** · 11 seams | 12.6 ms · 29.4 MiB · `10` hits (`5` non-`S101`) | 332.1 ms · 40.7 MiB · `4` hits | **6.1×** |
+| **`tiangolo/fastapi`** (`fastapi/`, `05e6df7e`) | 54 `.py` / 23.8k | **183.2 ms** · 6.3 MiB · `0` hits | **110.2 ms** · `PASS_S3_LOCKED` | 16.2 ms · 35.3 MiB · `71` hits (`71` `S101`) | 742.3 ms · 56.3 MiB · `0` hits | **4.1×** |
+| **`tiangolo/fastapi`** (full repo, `05e6df7e`) | 1,233 `.py` / 136k | **232.2 ms** · **9.5 MiB** · `3` hits (docs JS only; `0` Py FPs) | 1,387.8 ms · 59 seams | 49.8 ms · 57.7 MiB · `7,445` hits (`7,341` `S101`) | 4,751.2 ms · 75.3 MiB · `3` hits | **20.5×** |
+| **`adeyosemanputra/pygoat`** (OWASP vuln app, `2aa4cc14`) | 116 `.py` / 8.1k | **13.7 ms** · **5.0 MiB** · **`20` real vulns** (`KS-002/003/007/020/S3-01`) | **86.7 ms** · `FAIL_S0_EXPOSED` (6 unguarded) | 16.6 ms · 28.3 MiB · `100` hits | 429.3 ms · 39.0 MiB · `55` hits | **31.5×** |
+
+- **Footprint & RAM:** `kintsugi-rs` is **`10.5×` smaller** on disk than `ruff` (`2.02 MiB` vs `21.22 MiB`) and uses **`5.7×–7.9×` less Peak RSS** than `ruff`/`bandit` (`4.5–9.5 MiB` vs `28–75 MiB`).
+- **AI-Agent Threat Coverage:** On OWASP PyGoat, `kintsugi-rs` catches classic OWASP sinks (`subprocess(..., shell=True)`, `eval`/`pickle.loads`, SQLi f-strings, `yaml.load`, weak `random.randint` OTP) **plus** `KS-S3-01` stealth prompt-injection instructions in repository docs (`dependency_attack_lab/README.md`) and Trojan Source Bidi overrides—classes outside Python-only AST linters.
+- *Scope note:* `ruff --select S` covers Python flake8-bandit rules (including `S101` `assert` checks) and is fastest on huge pure-Python trees (`49.8 ms` on 1,233 files); `kintsugi-rs` adds multi-language pre-tool hook enforcement (`8.14 µs/scan` avg), prompt-injection/Bidi detection, and the 7-domain `s3-audit` obligation prover in one zero-dependency binary.
+
+Reproduce this exact benchmark locally:
+
+```bash
+python3 benchmarks/real_world_oss_benchmark.py --clone --bench-dir /tmp/kintsugi_real_bench --out /tmp/real_bench.json
+```
+
+### Additional Verification Suites
 
 - **Low-Tier Pitfall Lexicon Blind A/B Evaluation ([`benchmarks/low_tier_lexicon_ab_results_v3.json`](benchmarks/low_tier_lexicon_ab_results_v3.json)):**
   - *Scope:* Synthetic/held-out blind zero-hint evaluation suite testing recurring budget-LLM failure modes (not an official SWE-bench leaderboard submission).

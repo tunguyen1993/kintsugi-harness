@@ -1,0 +1,69 @@
+name: SAST Code Scanning (CodeQL & Kintsugi SARIF)
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  schedule:
+    - cron: '17 3 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  codeql-analyze:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [ "python", "actions" ]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        with:
+          languages: ${{ matrix.language }}
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        with:
+          category: "/language:${{ matrix.language }}"
+
+  kintsugi-sarif-dogfood:
+    name: Kintsugi Native Rust SARIF Dogfood
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build kintsugi-rs and emit SARIF 2.1.0 report
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin kintsugi-rs --all-features
+          ./target/release/kintsugi-rs scan src/ cloud-sandbox/ --min-severity HIGH --format sarif > kintsugi-dogfood.sarif || true
+          python3 -c "import json; d=json.load(open('kintsugi-dogfood.sarif')); assert d['version']=='2.1.0'; print('SARIF results:', len(d['runs'][0]['results']))"
+
+      - name: Upload Kintsugi SARIF to GitHub Code Scanning
+        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        with:
+          sarif_file: kintsugi-dogfood.sarif
+          category: "kintsugi-rs-sast"

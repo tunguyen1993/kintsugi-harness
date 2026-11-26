@@ -1,0 +1,391 @@
+{
+  "schema_version": "1.0",
+  "benchmark_name": "kintsugi_real_world_oss_head_to_head",
+  "generated_utc": "2026-11-26T12:10:45Z",
+  "environment": {
+    "os": "Darwin",
+    "arch": "arm64",
+    "python_version": "3.9.6",
+    "cpu_count": 12,
+    "runs_per_target": 5,
+    "warmup_runs": 1
+  },
+  "caveats": [
+    "Tools have different rule scopes: kintsugi-rs runs 36 built-in multi-language AI-agent security rules (incl. prompt injection & Trojan Source Bidi) plus a 7-domain typed obligation prover (s3-audit); ruff --select S runs flake8-bandit Python AST checks (including S101 assert checks); bandit -ll runs Python AST security checks at medium/high severity.",
+    "All latencies are measured end-to-end subprocess wall-clock times (median of 5 runs after 1 warmup) with child Peak RSS measured via POSIX os.wait4."
+  ],
+  "tools": {
+    "kintsugi_rs": {
+      "version": "kintsugi-rs 3.1.1",
+      "binary_size_mib": 2.02,
+      "runtime_dependencies": 0,
+      "invocation": "kintsugi-rs scan <target> --min-severity HIGH --format json"
+    },
+    "kintsugi_s3_audit": {
+      "version": "kintsugi-rs 3.1.1",
+      "invocation": "kintsugi-rs s3-audit <target> --format json"
+    },
+    "ruff": {
+      "version": "ruff 0.17.6",
+      "binary_size_mib": 21.22,
+      "invocation": "ruff check --select S --output-format json --no-cache <target>"
+    },
+    "bandit": {
+      "version": "bandit 1.9.4",
+      "venv_size_mib": 52.77,
+      "invocation": "bandit -r -q -ll -f json <target>"
+    }
+  },
+  "targets": [
+    {
+      "id": "flask_src",
+      "repo": "pallets/flask",
+      "commit": "49943b5a94413a530761350f04e896f76e8d620e",
+      "pinned_commit": "49943b5a94413a530761350f04e896f76e8d620e",
+      "subpath": "src/flask",
+      "kind": "production_oss",
+      "source_stats": {
+        "py_files": 24,
+        "py_lines": 9566,
+        "py_bytes": 350348
+      },
+      "tools": {
+        "kintsugi_rs_scan": {
+          "median_ms": 54.91,
+          "min_ms": 54.41,
+          "p95_ms": 56.12,
+          "peak_rss_mib": 4.73,
+          "scanned_files": 25,
+          "findings_count": 3,
+          "by_rule": {
+            "KS-003": 2,
+            "KS-005": 1
+          }
+        },
+        "kintsugi_rs_s3_audit": {
+          "median_ms": 39.64,
+          "min_ms": 39.2,
+          "p95_ms": 39.68,
+          "peak_rss_mib": 3.94,
+          "verdict": "FAIL_S0_EXPOSED",
+          "strict_verdict": "FAIL_S0_EXPOSED",
+          "files_scanned": 25,
+          "functions_scanned": 389,
+          "seams_total": 11,
+          "s3_proven": 0,
+          "s3_unproven": 10,
+          "s0_unguarded": 1
+        },
+        "ruff_select_S": {
+          "median_ms": 12.58,
+          "min_ms": 12.31,
+          "p95_ms": 12.72,
+          "peak_rss_mib": 29.38,
+          "findings_count": 10,
+          "non_s101_count": 5,
+          "top_rules": {
+            "S101": 5,
+            "S307": 1,
+            "S110": 1,
+            "S102": 1,
+            "S704": 1,
+            "S324": 1
+          }
+        },
+        "bandit_ll": {
+          "median_ms": 332.11,
+          "min_ms": 330.82,
+          "p95_ms": 336.34,
+          "peak_rss_mib": 40.72,
+          "findings_count": 4,
+          "by_rule": {
+            "B102": 1,
+            "B307": 1,
+            "B324": 1,
+            "B704": 1
+          }
+        }
+      },
+      "speedup_kintsugi_vs_bandit_x": 6.05
+    },
+    {
+      "id": "requests_src",
+      "repo": "psf/requests",
+      "commit": "3c7baaa05ab4aa49cc819ce3a819d260de19c157",
+      "pinned_commit": "3c7baaa05ab4aa49cc819ce3a819d260de19c157",
+      "subpath": "src/requests",
+      "kind": "production_oss",
+      "source_stats": {
+        "py_files": 19,
+        "py_lines": 6394,
+        "py_bytes": 216088
+      },
+      "tools": {
+        "kintsugi_rs_scan": {
+          "median_ms": 27.87,
+          "min_ms": 26.98,
+          "p95_ms": 28.76,
+          "peak_rss_mib": 4.45,
+          "scanned_files": 19,
+          "findings_count": 0,
+          "by_rule": {}
+        },
+        "kintsugi_rs_s3_audit": {
+          "median_ms": 31.38,
+          "min_ms": 31.17,
+          "p95_ms": 32.33,
+          "peak_rss_mib": 3.7,
+          "verdict": "PASS_S3_LOCKED",
+          "strict_verdict": "PASS_S3_PROVEN",
+          "files_scanned": 19,
+          "functions_scanned": 269,
+          "seams_total": 1,
+          "s3_proven": 1,
+          "s3_unproven": 0,
+          "s0_unguarded": 0
+        },
+        "ruff_select_S": {
+          "median_ms": 13.07,
+          "min_ms": 11.77,
+          "p95_ms": 13.45,
+          "peak_rss_mib": 29.83,
+          "findings_count": 16,
+          "non_s101_count": 0,
+          "top_rules": {
+            "S101": 16
+          }
+        },
+        "bandit_ll": {
+          "median_ms": 291.3,
+          "min_ms": 286.23,
+          "p95_ms": 308.96,
+          "peak_rss_mib": 39.44,
+          "findings_count": 0,
+          "by_rule": {}
+        }
+      },
+      "speedup_kintsugi_vs_bandit_x": 10.45
+    },
+    {
+      "id": "fastapi_core",
+      "repo": "tiangolo/fastapi",
+      "commit": "05e6df7e906c3decba377c37548019973f40bf15",
+      "pinned_commit": "05e6df7e906c3decba377c37548019973f40bf15",
+      "subpath": "fastapi",
+      "kind": "production_oss",
+      "source_stats": {
+        "py_files": 54,
+        "py_lines": 23803,
+        "py_bytes": 878393
+      },
+      "tools": {
+        "kintsugi_rs_scan": {
+          "median_ms": 183.2,
+          "min_ms": 180.96,
+          "p95_ms": 187.03,
+          "peak_rss_mib": 6.25,
+          "scanned_files": 63,
+          "findings_count": 0,
+          "by_rule": {}
+        },
+        "kintsugi_rs_s3_audit": {
+          "median_ms": 110.18,
+          "min_ms": 109.0,
+          "p95_ms": 111.31,
+          "peak_rss_mib": 5.41,
+          "verdict": "PASS_S3_LOCKED",
+          "strict_verdict": "PASS_S3_PROVEN",
+          "files_scanned": 63,
+          "functions_scanned": 457,
+          "seams_total": 0,
+          "s3_proven": 0,
+          "s3_unproven": 0,
+          "s0_unguarded": 0
+        },
+        "ruff_select_S": {
+          "median_ms": 16.21,
+          "min_ms": 15.62,
+          "p95_ms": 18.06,
+          "peak_rss_mib": 35.33,
+          "findings_count": 71,
+          "non_s101_count": 0,
+          "top_rules": {
+            "S101": 71
+          }
+        },
+        "bandit_ll": {
+          "median_ms": 742.33,
+          "min_ms": 740.31,
+          "p95_ms": 745.1,
+          "peak_rss_mib": 56.3,
+          "findings_count": 0,
+          "by_rule": {}
+        }
+      },
+      "speedup_kintsugi_vs_bandit_x": 4.05
+    },
+    {
+      "id": "fastapi_full",
+      "repo": "tiangolo/fastapi",
+      "commit": "05e6df7e906c3decba377c37548019973f40bf15",
+      "pinned_commit": "05e6df7e906c3decba377c37548019973f40bf15",
+      "subpath": ".",
+      "kind": "production_oss_large",
+      "source_stats": {
+        "py_files": 1233,
+        "py_lines": 136181,
+        "py_bytes": 4775077
+      },
+      "tools": {
+        "kintsugi_rs_scan": {
+          "median_ms": 232.19,
+          "min_ms": 229.6,
+          "p95_ms": 244.06,
+          "peak_rss_mib": 9.5,
+          "scanned_files": 3016,
+          "findings_count": 3,
+          "by_rule": {
+            "KS-012": 3
+          }
+        },
+        "kintsugi_rs_s3_audit": {
+          "median_ms": 1387.78,
+          "min_ms": 1373.26,
+          "p95_ms": 1411.85,
+          "peak_rss_mib": 11.97,
+          "verdict": "FAIL_S0_EXPOSED",
+          "strict_verdict": "FAIL_S0_EXPOSED",
+          "files_scanned": 3016,
+          "functions_scanned": 6430,
+          "seams_total": 59,
+          "s3_proven": 4,
+          "s3_unproven": 49,
+          "s0_unguarded": 6
+        },
+        "ruff_select_S": {
+          "median_ms": 49.76,
+          "min_ms": 46.62,
+          "p95_ms": 61.96,
+          "peak_rss_mib": 57.7,
+          "findings_count": 7445,
+          "non_s101_count": 104,
+          "top_rules": {
+            "S101": 7341,
+            "S607": 32,
+            "S106": 25,
+            "S105": 16,
+            "S603": 15,
+            "S107": 7,
+            "S110": 5,
+            "S104": 2,
+            "S311": 1,
+            "S108": 1
+          }
+        },
+        "bandit_ll": {
+          "median_ms": 4751.18,
+          "min_ms": 4717.49,
+          "p95_ms": 4884.39,
+          "peak_rss_mib": 75.34,
+          "findings_count": 3,
+          "by_rule": {
+            "B104": 2,
+            "B108": 1
+          }
+        }
+      },
+      "speedup_kintsugi_vs_bandit_x": 20.46
+    },
+    {
+      "id": "owasp_pygoat",
+      "repo": "adeyosemanputra/pygoat",
+      "commit": "2aa4cc14f251e4a780e94e200aed6b36a5b15c21",
+      "pinned_commit": "2aa4cc14f251e4a780e94e200aed6b36a5b15c21",
+      "subpath": ".",
+      "kind": "owasp_vulnerable_app",
+      "source_stats": {
+        "py_files": 116,
+        "py_lines": 8118,
+        "py_bytes": 271601
+      },
+      "tools": {
+        "kintsugi_rs_scan": {
+          "median_ms": 13.65,
+          "min_ms": 13.17,
+          "p95_ms": 14.23,
+          "peak_rss_mib": 4.95,
+          "scanned_files": 214,
+          "findings_count": 20,
+          "by_rule": {
+            "KS-002": 2,
+            "KS-003": 3,
+            "KS-005": 9,
+            "KS-006": 1,
+            "KS-007": 1,
+            "KS-008": 1,
+            "KS-014": 1,
+            "KS-020": 1,
+            "KS-S3-01": 1
+          }
+        },
+        "kintsugi_rs_s3_audit": {
+          "median_ms": 86.74,
+          "min_ms": 74.77,
+          "p95_ms": 136.3,
+          "peak_rss_mib": 4.44,
+          "verdict": "FAIL_S0_EXPOSED",
+          "strict_verdict": "FAIL_S0_EXPOSED",
+          "files_scanned": 214,
+          "functions_scanned": 376,
+          "seams_total": 23,
+          "s3_proven": 6,
+          "s3_unproven": 11,
+          "s0_unguarded": 6
+        },
+        "ruff_select_S": {
+          "median_ms": 16.59,
+          "min_ms": 15.79,
+          "p95_ms": 17.43,
+          "peak_rss_mib": 28.28,
+          "findings_count": 100,
+          "non_s101_count": 100,
+          "top_rules": {
+            "S105": 27,
+            "S104": 24,
+            "S201": 19,
+            "S106": 9,
+            "S311": 4,
+            "S110": 3,
+            "S324": 3,
+            "S301": 2,
+            "S112": 1,
+            "S506": 1,
+            "S602": 1,
+            "S307": 1
+          }
+        },
+        "bandit_ll": {
+          "median_ms": 429.33,
+          "min_ms": 427.96,
+          "p95_ms": 449.32,
+          "peak_rss_mib": 39.0,
+          "findings_count": 55,
+          "by_rule": {
+            "B104": 24,
+            "B113": 1,
+            "B201": 19,
+            "B301": 2,
+            "B307": 1,
+            "B317": 1,
+            "B319": 1,
+            "B324": 3,
+            "B506": 1,
+            "B602": 1,
+            "B608": 1
+          }
+        }
+      },
+      "speedup_kintsugi_vs_bandit_x": 31.45
+    }
+  ]
+}

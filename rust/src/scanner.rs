@@ -215,14 +215,44 @@ pub fn scan_text_with_policy_impl(
     let mut ws_cache: Option<Option<PathBuf>> = if no_fs { Some(None) } else { pre_ws_root.map(|p| Some(p.to_path_buf())) };
 
     let mut findings = Vec::new();
+    let is_python = lang == "python";
+    let mut py_docstring_delim: Option<&'static str> = None;
     for (idx, line) in content.lines().enumerate() {
         let trimmed = line.trim();
+        let mut is_py_docstring = false;
+        if is_python {
+            if let Some(delim) = py_docstring_delim {
+                if let Some(end_pos) = trimmed.find(delim) {
+                    py_docstring_delim = None;
+                    let tail = trimmed[end_pos + 3..].trim();
+                    is_py_docstring = tail.is_empty() || tail.starts_with('#');
+                } else {
+                    is_py_docstring = true;
+                }
+            } else if !trimmed.is_empty() {
+                let doc_body = trimmed.strip_prefix('r').or_else(|| trimmed.strip_prefix('R')).or_else(|| trimmed.strip_prefix('u')).or_else(|| trimmed.strip_prefix('U')).unwrap_or(trimmed);
+                let opened = if doc_body.starts_with("\"\"\"") { Some("\"\"\"") } else if doc_body.starts_with("'''") { Some("'''") } else { None };
+                if let Some(delim) = opened {
+                    let after_open = &doc_body[3..];
+                    if let Some(end_pos) = after_open.find(delim) {
+                        let tail = after_open[end_pos + 3..].trim();
+                        is_py_docstring = tail.is_empty() || tail.starts_with('#');
+                    } else {
+                        is_py_docstring = true;
+                        py_docstring_delim = Some(delim);
+                    }
+                } else if trimmed.starts_with(">>> ") {
+                    is_py_docstring = true;
+                }
+            }
+        }
         if trimmed.is_empty() || is_fixture_definition_line(trimmed) { continue; }
         let lineno = idx + 1;
         if allowed_lines.is_some_and(|allowed| !allowed.contains(&lineno)) { continue; }
         let has_ignore = allow_inline_ignores && (line.contains("kintsugi:") || line.contains("KINTSUGI:"));
         let is_comment = trimmed.starts_with('#') || trimmed.starts_with("//");
-        let stitched_call = if alias_active && !is_comment { stitch_multiline_call(&lines_vec, idx, lang) } else { None };
+        let skip_code_rule = is_comment || is_py_docstring;
+        let stitched_call = if alias_active && !skip_code_rule { stitch_multiline_call(&lines_vec, idx, lang) } else { None };
 
         let mut m = active_mask;
         while m != 0 {
@@ -237,8 +267,10 @@ pub fn scan_text_with_policy_impl(
                 if hit { ks_s3_01_hit[idx] = true; }
                 hit
             } else if r_idx == IDX_KS_013 {
-                !is_comment && check_ks013_with_lines(&lines_vec, idx, lang)
+                !skip_code_rule && check_ks013_with_lines(&lines_vec, idx, lang)
             } else if is_comment && !matches!(r_idx, IDX_KS_009 | IDX_KS_026 | IDX_KS_030) {
+                false
+            } else if is_py_docstring && !matches!(rule.id, "KS-001" | "KS-009" | "KS-019" | "KS-025" | "KS-S3-01") {
                 false
             } else if (ALIAS_CALL_RULE_MASK & (1u64 << r_idx)) != 0 {
                 check_line_against_rule_with_aliases(rule.id, stitched_call.as_deref().unwrap_or(line), lang, &alias_map)
@@ -942,5 +974,40 @@ mod tests {
         assert_eq!(markers[0].file_path, "a,b");
         assert!(merged.len() <= MAX_REPO_FINDINGS);
         assert_eq!(merged.iter().filter(|f| f.scar_id == "KS-TEST-TAIL-CRITICAL").count(), 2, "critical evicted");
+    }
+
+    #[test]
+    fn real_world_precision_docstrings_innerhtml_and_fastapi_default_arg() {
+        // 1. Standalone Python docstrings & doctests skip code-execution FPs,
+        //    but STILL catch secrets (KS-001), PEM keys (KS-025), prompt injection (KS-S3-01),
+        //    trailing statements after closing quotes, and assigned triple-quoted SQL f-strings (KS-007).
+        let doc_benign = "\"\"\"\nExample:\n    >>> r = requests.get('https://example.com')\n    Uses eval() in prose description.\n\"\"\"\nx = 1\n";
+        assert!(scan_text(doc_benign, "doc.py", "python", Severity::High, None).is_empty());
+
+        let doc_trailing_code = "\"\"\"doc\"\"\"; eval(user_input)\n";
+        let trail_hits = scan_text(doc_trailing_code, "trail.py", "python", Severity::High, None);
+        assert!(trail_hits.iter().any(|f| f.scar_id == "KS-003"), "{trail_hits:?}");
+
+        let doc_with_secret = concat!("\"\"\"\nAPI_KEY = 'sk-", "live-example-00000000'\n\"\"\"\n");
+        let sec_hits = scan_text(doc_with_secret, "sec.py", "python", Severity::High, None);
+        assert!(sec_hits.iter().any(|f| f.scar_id == "KS-001"), "{sec_hits:?}");
+
+        let assigned_sql = "query = f\"\"\"SELECT * FROM users WHERE id = {uid}\"\"\"\n";
+        let sql_hits = scan_text(assigned_sql, "sql.py", "python", Severity::High, None);
+        assert!(sql_hits.iter().any(|f| f.scar_id == "KS-007"), "{sql_hits:?}");
+
+        // 2. Empty innerHTML resets & equality checks are clean; dynamic assignments & += still flag KS-012.
+        let dom_clean = "el.innerHTML = \"\";\nel.innerHTML = '';\nif (el.innerHTML === 'x') {}\n";
+        assert!(scan_text(dom_clean, "ui.ts", "typescript", Severity::High, None).is_empty());
+        let dom_bad = "el.innerHTML = userHtml;\nel.innerHTML += chunk;\n";
+        let dom_hits = scan_text(dom_bad, "ui.ts", "typescript", Severity::High, None);
+        assert_eq!(dom_hits.iter().filter(|f| f.scar_id == "KS-012").count(), 2, "{dom_hits:?}");
+
+        // 3. FastAPI Query(default=[]) is clean; genuine mutable default (even on same line) still flags KS-004.
+        let fastapi_clean = "def items(q: list[str] = Query(default=[])):\n    return q\n";
+        assert!(scan_text(fastapi_clean, "api.py", "python", Severity::Medium, None).is_empty());
+        let mixed_bad = "def items(bad=[], q: list[str] = Query(default=[])):\n    return bad\n";
+        let mut_hits = scan_text(mixed_bad, "api.py", "python", Severity::Medium, None);
+        assert!(mut_hits.iter().any(|f| f.scar_id == "KS-004"), "{mut_hits:?}");
     }
 }

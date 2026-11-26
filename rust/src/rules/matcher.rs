@@ -765,7 +765,18 @@ pub fn check_line_against_rule_lang_with_ctx_and_aliases_at_line(
             let n = normalized_call();
             has_standalone_call(&n, "eval(") || has_standalone_call(&n, "exec(") || ["pickle.loads(", "pickle.load(", "marshal.loads("].iter().any(|c| has_unquoted_call(&n, c))
         }
-        "KS-004" => trimmed.starts_with("def ") && ["=[]", "= []", "={}", "= {}"].iter().any(|p| trimmed.contains(p)),
+        "KS-004" => trimmed.starts_with("def ") && ["=[]", "= []", "={}", "= {}"].iter().any(|p| {
+            let mut offset = 0usize;
+            while let Some(pos) = trimmed[offset..].find(p) {
+                let abs = offset + pos;
+                let before = trimmed[..abs].trim_end();
+                let is_default_kw = before.ends_with("default")
+                    && !before[..before.len() - "default".len()].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                if !is_default_kw { return true; }
+                offset = abs + p.len();
+            }
+            false
+        }),
         "KS-005" => trimmed == "except:" || trimmed.starts_with("except: pass") || (trimmed.starts_with("except ") && trimmed.ends_with(": pass")),
         "KS-006" => { let n = normalized_call(); ["requests.get(", "requests.post(", "requests.put(", "urllib.request.urlopen("].iter().any(|c| has_unquoted_call(&n, c)) && !n.contains("timeout=") }
         "KS-007" => {
@@ -779,7 +790,21 @@ pub fn check_line_against_rule_lang_with_ctx_and_aliases_at_line(
         "KS-010" => [", \"w\"", ", 'w'", ".write_text("].iter().any(|p| trimmed.contains(p))
             && { let l = trimmed.to_ascii_lowercase(); ["audit_log", "history_log", "pull1_raw"].iter().any(|k| l.contains(k)) },
         "KS-011" => ["verify=False", "rejectUnauthorized: false", "NODE_TLS_REJECT_UNAUTHORIZED = \"0\"", "NODE_TLS_REJECT_UNAUTHORIZED = '0'"].iter().any(|p| trimmed.contains(p)),
-        "KS-012" => trimmed.contains(".innerHTML =") || trimmed.contains(".innerHTML="),
+        "KS-012" => {
+            if let Some(pos) = trimmed.find(".innerHTML") {
+                let after = trimmed[pos + ".innerHTML".len()..].trim_start();
+                let rhs_opt = after.strip_prefix("+=")
+                    .or_else(|| after.strip_prefix('=').filter(|r| !r.starts_with('=')));
+                if let Some(rest) = rhs_opt {
+                    let rhs = rest.trim().trim_end_matches(';').trim();
+                    !rhs.is_empty() && !matches!(rhs, "\"\"" | "''" | "``")
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
         "KS-013" => is_browser_launch_line(trimmed, lang),
         "KS-014" => {
             if (trimmed.contains("git push") && trimmed.contains("--force") && !trimmed.contains("--force-with-lease"))
