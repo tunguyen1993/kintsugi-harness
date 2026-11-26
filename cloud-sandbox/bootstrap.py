@@ -2284,7 +2284,7 @@ def install_or_update(
                 "status": failure_status,
                 "ref": safe_ref,
                 "requested_ref": safe_ref,
-                "verified_commit_sha": verified_commit_sha,
+                "verified_commit_sha": "",
                 "trust_mode": trust_mode,
                 "error": str(last_err or "download failed"),
                 "cloud_browser_fallback": _build_cloud_browser_fallback(

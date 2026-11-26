@@ -851,27 +851,42 @@ def _run_dlp_on_text(text: str, rel: str) -> List[Dict[str, Any]]:
 
 
 def _run_dlp_on_json(text: str, rel: str) -> List[Dict[str, Any]]:
-    """Parse `.json` safely and run recursive `security_io.dlp_scan_object` without echoing secrets."""
+    """Parse `.json` safely (preserving shadowed duplicate keys) and run recursive `security_io.dlp_scan_object`."""
+    dup_extras: List[Dict[str, Any]] = []
+
+    def _capture_dups(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        seen: Dict[str, Any] = {}
+        for k, v in pairs:
+            if k in seen:
+                dup_extras.append({k: seen[k]})
+            seen[k] = v
+        return seen
+
     try:
-        obj = json.loads(text.lstrip("\ufeff"))
+        obj = json.loads(text.lstrip("\ufeff"), object_pairs_hook=_capture_dups)
     except (ValueError, json.JSONDecodeError):
         return []
+    target_obj: Any = [obj, dup_extras] if dup_extras else obj
     red_rel = _redact(rel)
     try:
-        hits = security_io.dlp_scan_object(obj)
+        hits = security_io.dlp_scan_object(target_obj)
     except ValueError as exc:
         return [{
             "engine": "sandbox-dlp-json", "rule": "DLP-OBJECT-LIMIT", "severity": "CRITICAL",
             "file": red_rel, "line": 1, "msg": _redact(f"JSON DLP inspection limit exceeded: {exc}"),
         }]
     out: List[Dict[str, Any]] = []
+    seen_labels: Set[Tuple[str, str]] = set()
     for hit in hits:
         rule = str(hit.get("rule") or "DLP-SENSITIVE")
         if rule == "DLP-HEX-KEY-OR-WALLET":
-            hex_hits = [m.lower() for m in _HEX_LITERAL_RE.findall(json.dumps(obj, ensure_ascii=False))]
+            hex_hits = [m.lower() for m in _HEX_LITERAL_RE.findall(json.dumps(target_obj, ensure_ascii=False))]
             if hex_hits and all(h in _PUBLIC_MATH_HEX for h in hex_hits):
                 continue
         label = str(hit.get("label") or rule)
+        if (rule, label) in seen_labels:
+            continue
+        seen_labels.add((rule, label))
         out.append({
             "engine": "sandbox-dlp-json", "rule": rule, "severity": "CRITICAL",
             "file": red_rel, "line": 1, "msg": _redact(f"Sensitive JSON pattern matched: {label}"),

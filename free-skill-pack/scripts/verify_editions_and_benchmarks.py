@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Deterministic Live Proof & Edition Verification Suite (`v1.3.0` · `@KML/1`).
+Deterministic Live Proof & Edition Verification Suite (`v3.1.1` · `@KML/1`).
 
 Reproducibly verifies on any machine:
 1. `@KML/1` Universal Agent Machine Language compression, zero-prose invariant, and parse speed
    across all 1,789 evolved open-source scars in `.kintsugi/scars.json` & `.kintsugi/scars.kml`.
-2. Native Rust `kintsugi-rs v1.3.0` sub-millisecond `PreToolUse` benchmark & `verify-kml` audit.
+2. Native Rust `kintsugi-rs v3.1.1` sub-millisecond `PreToolUse` benchmark & `verify-kml` audit.
 3. All 4 Apache-2.0 Open-Source Domain Skill Packs (`Core Guard Starter`,
    `FinOps & Reliability Pack`, `Zero-Trust AppSec & MCP Pack`, `Complete Corpus Pack`):
    - 100% True-Positive detection & 0.0% False-Positive invariant across all rule families

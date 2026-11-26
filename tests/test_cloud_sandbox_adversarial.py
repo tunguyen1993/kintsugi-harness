@@ -693,6 +693,15 @@ class TestBootstrapSupplyChainAdversarial(unittest.TestCase):
         self.assertEqual((r_net["requested_ref"], r_net["verified_commit_sha"]), (full_sha, full_sha))
         self.assertEqual((net_m["requested_ref"], net_m["verified_commit_sha"]), (full_sha, full_sha))
 
+        fail_dest = self.tmp / "https_fail_ref_dest"
+        with mock.patch.object(bootstrap_mod, "_download_bounded_bytes", side_effect=OSError("offline")):
+            r_fail = bootstrap_mod.install_or_update(
+                ref=full_sha, dest=fail_dest, expected_manifest_sha256=sha,
+                require_pin=True, require_full_sha=True,
+            )
+        self.assertFalse(r_fail["ok"])
+        self.assertEqual((r_fail["requested_ref"], r_fail["verified_commit_sha"]), (full_sha, ""))
+
         # (i) sys.dont_write_bytecode is True in isolated imports of bootstrap and kintsugi_sandbox
         for mod_name in ("bootstrap", "kintsugi_sandbox"):
             p_bc = subprocess.run(
@@ -2404,6 +2413,13 @@ class TestScannerMatcherGateLedgerBriefAuditAdversarial(unittest.TestCase):
             any(f["rule"] == "DLP-SECRET-KV-PAIR" and f["severity"] == "CRITICAL" for f in r_jkv["findings"]),
             r_jkv["findings"],
         )
+        # Duplicate-key JSON shadowing MUST NOT hide an earlier sensitive key/value pair
+        dup_kv_file = json_kv_dir / "dup_secrets.json"
+        dup_kv_file.write_text('{"api_key": "' + synth_api_val + '", "api_key": "[REDACTED_DLP]"}\n', encoding="utf-8")
+        r_dup = scanner_mod.scan_target(dup_kv_file)
+        self.assertFalse(r_dup["ok"], r_dup)
+        self.assertTrue(any(f["rule"] == "DLP-SECRET-KV-PAIR" for f in r_dup["findings"]), r_dup["findings"])
+        self.assertNotIn(synth_api_val, json.dumps(r_dup))
         self.assertNotIn(synth_api_val, json.dumps(r_jkv))
         for f_kv in r_jkv["findings"]:
             self.assertNotIn("/" + "ho" + "me/alice/", f_kv["file"])

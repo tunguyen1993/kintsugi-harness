@@ -1,16 +1,16 @@
 ---
 name: kintsugi-core-guard-free
 description: Open-source deterministic verification guard for AI coding agents (Claude Code, Cursor, Codex CLI, Gemini CLI, OpenClaw). Enforces @KML/1 AST-IR guardrails, @LOGIC/2 5-Pillar Neuro-Symbolic Verification, @PROOF_DAG/1 Compliance Proofs, and @CREED/1 Autopoietic Evolution.
-version: 2.0.0
+version: 3.1.1
 tier: open-source
 license: Apache-2.0
 repository: https://github.com/tunguyen1993/kintsugi-harness/tree/main/free-skill-pack
 ---
 
-# @SKILL_PACK_IR/1 [KINTSUGI_CORE_GUARD_OPEN_SOURCE_V2_0_0]
+# @SKILL_PACK_IR/1 [KINTSUGI_CORE_GUARD_OPEN_SOURCE_V3_1_1]
 
 ```text
-@META[pack="kintsugi-core-guard-free" | ver="2.0.0" | license="Apache-2.0" | distribution="100% Open Source"]
+@META[pack="kintsugi-core-guard-free" | ver="3.1.1" | license="Apache-2.0" | distribution="100% Open Source"]
 @GATES[
   KL-GROUND-001: "Refuse unverified 'not found' or 'all tests pass' claims without exit_code==0 & sweep counts"
   KL-FINOPS-001: "Circuit-break repetitive tool-call loops & enforce per-task token/cost budgets"
