@@ -28,7 +28,7 @@
     "src/kintsugi/capability/tool_registry.py": "297a461e70bf07bd15fc23191a7748048fa73ca6a8bb7f3af87f48eab38b1fbd",
     "src/kintsugi/capability/tool_resolver.py": "c985a9fc25574bc4a1135592c82c66dd1811c3ea1034c57d8d29504aea9e07e8",
     "src/kintsugi/cinema.py": "439acc4652ea0006a040aae943a77c0f8bd9f494d8cd6b97f9fe1254326beca6",
-    "src/kintsugi/cli.py": "fa7c6e23c52c8fd55a332e910d0b0d9be6469beaae2c955619f636a59fd43bf5",
+    "src/kintsugi/cli.py": "7562c16e972bdcd9558e93f1ce8945ce64b679455eb2a200309b24f578641fbc",
     "src/kintsugi/cli_nextgen.py": "dc65f184e5e9ea81ec865ec654ac60d0ee1ebd20d06b6d3f84c14a3c2c8bb447",
     "src/kintsugi/cognition.py": "a7d570d7d1765a805336de04a781846f6b71a029bf3e15218090ed674d9df72a",
     "src/kintsugi/compactor.py": "1fe3510e293dfcd60e593c4eadb5af90cdc096a3760fa8902aa9b3bb988d201b",
@@ -92,12 +92,18 @@
     "src/kintsugi/tools/repo_scout.py": "80cdb9d801fa00c7919569083b99afe3f68f096e86e85032de31942b2813bc28",
     "src/kintsugi/tools/tool_wire.py": "58818b0e923f3533272e892c5d5c4d2a113cdefee35fca241b6478180137d675",
     "src/kintsugi/tools/trace_doctor.py": "49556a906150a29e3561940263ae034271cfbe06f024696b36eb30b8bfe08f6e",
+    "src/kintsugi/workflow_base/__init__.py": "6f393574f9f9f4ca8beb62025f60dcf2171b6548c3e6fd77c8c5e145b87665c1",
+    "src/kintsugi/workflow_base/cli_cmds.py": "5993d574539076e1bb0204df3526a54242417f685e8b4bd38a6025aa19a299a1",
+    "src/kintsugi/workflow_base/engine.py": "b8c911a56f5d26b2e9daf7ed6bbd218a603f5347723b6d5e641e4351f7619daa",
+    "src/kintsugi/workflow_base/store.py": "d58693c1c4c0e99946554484c8601cbd2cb1dee370dfad81381d8bfc7cf10739",
+    "src/kintsugi/workflow_base/tabular_io.py": "428a9df30fefc512e1151227257d0ffe7a7dc29c7bc8c0a89e38cca83f03a392",
+    "src/kintsugi/workflow_base/vault.py": "b7c91c5c8fdc60c309f0bb36fd4d04fa6e86ad76ec3853d09a29e926d77c159f",
     "truth_gate.py": "5b92035d0cb3f327032e6578c06068abe85773817c5d7c0ef31dca7e76d9a98d"
   },
   "generated_utc": "2026-11-26T03:57:21Z",
   "pitfalls_count": 80,
   "repo": "https://github.com/tunguyen1993/kintsugi-harness",
   "schema": "KintsugiCloudSandboxManifest/1",
-  "total_files": 90,
+  "total_files": 96,
   "version": "3.1.1"
 }

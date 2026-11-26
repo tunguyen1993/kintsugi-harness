@@ -282,8 +282,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     from kintsugi.cli_nextgen import register_nextgen_parsers
+    from kintsugi.workflow_base import register_workflow_parsers
 
     register_nextgen_parsers(sub, p_evo)
+    register_workflow_parsers(sub)
 
     # verify-ledger
     p_ver = sub.add_parser("verify-ledger", help="Run true-positive & zero-false-positive self-check across every scar in the ledger")
@@ -1764,6 +1766,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             out["symbols"] = scout.find_symbol(args.symbol)
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return 0
+
+    from kintsugi.workflow_base import handle_workflow_command
+
+    wf_rc = handle_workflow_command(args)
+    if wf_rc is not None:
+        return wf_rc
 
     from kintsugi.cli_nextgen import handle_nextgen_command
 
