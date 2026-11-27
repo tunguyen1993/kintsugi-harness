@@ -27,6 +27,7 @@ Kintsugi Harness replaces advisory-only prompts with deterministic, zero-depende
 - **7-Domain Typed Obligation Prover:** Emits explicit 4-way static verdicts (`PROVEN` | `VIOLATED` | `UNKNOWN` | `UNSUPPORTED`) with `0` false `PROVEN` verdicts on the repository's negative test corpus.
 - **Built-In MCP Server (`kintsugi mcp`):** Zero-dependency JSON-RPC 2.0 `stdio` server exposing static scanning, context-aware file reading, pitfall lexicon lookup, delivery telemetry, and context compaction over standard MCP.
 - **Standalone Cloud Sandbox Edition (`cloud-sandbox/` · `v3.1.1`):** Pure Python `3.9+` stdlib CLI for ephemeral or restricted cloud coding sandboxes with pinned SHA-256 GitHub self-update, 2-process OS subprocess IPC Truth Gate, fail-closed AST+regex scanning, exact rational `Fraction` financial checks, and read-only transaction policy guards.
+- **Zero-CLI Multi-Industry Workflow Base (`--profile workflow` / [`docs/WORKFLOW_BASE_GUIDE.md`](docs/WORKFLOW_BASE_GUIDE.md)):** Build reusable, privacy-protected workflows for **accounting, audit, HR/payroll, sales, operations, legal, and CEO reporting** completely via natural-language chat (zero CLI commands for end-users). Features fail-closed missing-data intake checks, local reversible `0600` tokenization + exact `Decimal` money scaling, auto-discovery + live Backtest from historical folders, digest-bound user approval gates, live Excel `=SUM(...)` output generation, and clean shareable `.kintsugi-workflow.zip` packaging (excluding private vaults & vendor mappings).
 - **Domain-Partitioned `KMI/1` Context Compression:** Compiles verbose security rules into compact `<12`-token symbolic headers expanded Just-In-Time only when a rule fires.
 
 ---
@@ -144,9 +145,9 @@ Install hooks automatically (`kintsugi install-hooks --git`) or wire `kintsugi-r
 }
 ```
 
-### Key MCP Tools (`kintsugi mcp --profile v3`)
+### Key MCP Tools (`kintsugi mcp --profile v3 | workflow | full`)
 
-The MCP server exposes `9` core tools under the default profile and `26` tools under `--profile v3`, alongside `2` resources (`kintsugi://ledger/scars`, `kintsugi://posture/summary`) and `2` prompts (`kintsugi-audit-code`, `kintsugi-evolve-scar`):
+The MCP server exposes `9` core tools under the default profile, `26` coding tools under `--profile v3`, `5` focused Zero-CLI business workflow tools under `--profile workflow`, and `31` combined tools under `--profile full`, alongside `2` resources (`kintsugi://ledger/scars`, `kintsugi://posture/summary`) and `2`–`3` prompts (`kintsugi-audit-code`, `kintsugi-evolve-scar`, plus `kintsugi-create-workflow` in `workflow`/`full`):
 
 | Tool | Purpose |
 | :--- | :--- |
@@ -159,6 +160,11 @@ The MCP server exposes `9` core tools under the default profile and `26` tools u
 | `kintsugi_verify_logic` | Run deterministic SAT/Datalog/difference-logic and auth state-machine verification. |
 | `kintsugi_integrate_harness` | Discover, quarantine, conflict-check, mount, or eject third-party agent rule files cleanly. |
 | `kintsugi_compact_context` | Strip verbose logs and superseded file reads while preserving user intents and hard anchors. |
+| `kintsugi_workflow_intake_guide` | Zero-CLI plain-language onboarding checklist for creating workflows in any industry (`--profile workflow`/`full`). |
+| `kintsugi_workflow_intake_check` | Fail-closed missing-data audit & reverse-engineering + live Backtest from dropped files/folders (`--profile workflow`/`full`). |
+| `kintsugi_workflow_customize` | Apply natural-language rule, mapping, or privacy adjustments and re-run historical Backtest (`--profile workflow`/`full`). |
+| `kintsugi_workflow_confirm` | Digest-bound (`expected_blueprint_sha256`) explicit approval gate locking rules & packaging clean `.zip` (`--profile workflow`/`full`). |
+| `kintsugi_workflow_run` | Execute a confirmed workflow on new-period files offline with `0600` Privacy Vault, live Excel `=SUM()`, and Truth Gate (`--profile workflow`/`full`). |
 
 ### GitHub Actions Integration
 
