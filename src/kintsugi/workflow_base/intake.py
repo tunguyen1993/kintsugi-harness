@@ -32,18 +32,27 @@ sales, logistics, legal, operations, CEO reporting):
 from __future__ import annotations
 
 import json
+import re
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from kintsugi.workflow_base.approval_ledger import ApprovalLedger
 from kintsugi.workflow_base.discovery import (
     _SUPPORTED_EXTS,
-    _find_best_join_key,
+    _find_best_join_key_detailed,
     _is_exact_backtest_pass,
     _is_numeric_col,
     _profile_file,
     compute_blueprint_sha256,
     discover_workflow_from_folder,
+)
+from kintsugi.workflow_base.media_bridge import (
+    _compute_ocr_staging_digest,
+    detect_local_ocr_capabilities,
+    extract_document_local,
+    ocr_result_to_staging_rows,
+    stage_ocr_table,
 )
 from kintsugi.workflow_base.store import (
     _resolve_workflow_dir,
@@ -327,8 +336,13 @@ def _describe_rule_human(rule: Dict[str, Any], language: str) -> str:
             return f"Remove duplicate rows sharing the same `{', '.join(rule.get('key_columns') or [])}` (keep first occurrence)"
         if rtype == "exclude_values":
             return f"Exclude rows where `{rule.get('column')}` is in `{rule.get('values')}`"
+        if rtype == "period_window":
+            return (
+                f"Dynamic period filter on `{rule.get('column')}` "
+                f"(learned default period `{rule.get('default_period', '-')}`; pass any new period such as `2026-11`, `2026-Q4`, or `2026` when running next month without editing rules)"
+            )
         if rtype == "date_range":
-            return f"Keep only rows with `{rule.get('column')}` within `{rule.get('start')}` to `{rule.get('end')}` (note: update or remove before reusing in a new period)"
+            return f"Keep only rows with `{rule.get('column')}` within `{rule.get('start')}` to `{rule.get('end')}` (note: update or convert to dynamic period before reusing in a new period)"
         if rtype == "decimal_equation":
             lhs = " + ".join(rule.get("lhs_sum") or [])
             return f"Verify exact math: `{lhs} == {rule.get('rhs')}` (reject mismatches)"
@@ -340,6 +354,11 @@ def _describe_rule_human(rule: Dict[str, Any], language: str) -> str:
         return f"Loại bỏ các dòng trùng mã `{', '.join(rule.get('key_columns') or [])}` (giữ bản ghi đầu tiên)"
     if rtype == "exclude_values":
         return f"Loại bỏ các dòng có cột `{rule.get('column')}` thuộc giá trị `{rule.get('values')}`"
+    if rtype == "period_window":
+        return (
+            f"Lọc kỳ động theo cột ngày `{rule.get('column')}` "
+            f"(mặc định học từ kỳ `{rule.get('default_period', '-')}`; sang tháng/quý mới chỉ cần chọn kỳ mới như `2026-11` hoặc `2026-Q4`, không cần sửa lại quy tắc)"
+        )
     if rtype == "date_range":
         return (
             f"Chỉ giữ các dòng có ngày `{rule.get('column')}` nằm trong khoảng `{rule.get('start')}` đến `{rule.get('end')}` "
@@ -435,6 +454,7 @@ def _persist_blank_template_draft(
     scale_money: bool,
     open_questions: List[str],
     primary_input_file: Optional[Path] = None,
+    locale_number_format: str = "auto",
 ) -> Dict[str, Any]:
     """Create an editable draft skeleton for a blank output template so user answers continue smoothly."""
     wf_dir = _resolve_workflow_dir(root, name)
@@ -450,9 +470,10 @@ def _persist_blank_template_draft(
     privacy = infer_privacy_policy(primary_prof["headers"])
     tok_keys = set((privacy.get("tokenize_columns") or {}).keys())
     if primary_prof["rows"]:
+        prim_loc = "us" if str(primary_prof.get("format") or "").lower() == "xlsx" else locale_number_format
         privacy["money_columns"] = sorted(
             c for c in (privacy.get("money_columns") or [])
-            if c not in tok_keys and _is_numeric_col(primary_prof["rows"], c)
+            if c not in tok_keys and _is_numeric_col(primary_prof["rows"], c, locale=prim_loc)
         )
     if scale_money:
         privacy["scale_money_enabled"] = True
@@ -488,6 +509,7 @@ def _persist_blank_template_draft(
         "name": wf_dir.name,
         "title": title or wf_dir.name.replace("-", " ").title(),
         "domain": domain,
+        "locale_number_format": str(locale_number_format or "auto").strip().lower(),
         "status": "NEEDS_USER_CLARIFICATION",
         "blank_template_mode": True,
         "backtest_stale": True,
@@ -529,7 +551,7 @@ def _persist_blank_template_draft(
         "open_questions": list(open_questions),
     }
     blueprint["blueprint_sha256"] = compute_blueprint_sha256(blueprint)
-    _write_json(wf_dir / "draft_blueprint.json", blueprint)
+    _write_json(wf_dir / "draft_blueprint.json", blueprint, mode_0600=True)
     return {
         "workflow_draft_created": True,
         "blueprint_path": str(wf_dir / "draft_blueprint.json"),
@@ -551,9 +573,12 @@ def assess_workflow_intake(
     output_file: Optional[Path] = None,
     primary_input_file: Optional[Path] = None,
     scale_money: bool = False,
+    locale_number_format: str = "auto",
     ignore_media_files: bool = False,
+    extract_media_local: bool = False,
     ignore_aux_files: bool = False,
     language: str = "vi",
+    sanitize_for_chat: bool = False,
 ) -> Dict[str, Any]:
     """Fail-closed intake inspector: STOPS and asks user whenever data/rules are missing or ambiguous."""
     lang = "en" if str(language or "").strip().lower().startswith("en") else "vi"
@@ -590,6 +615,41 @@ def assess_workflow_intake(
         "missing_paths": missing_paths,
     }
 
+    def _scrub_host_paths(text: str) -> str:
+        s = str(text)
+        s = re.sub(r"""(['"])(?:/[^'"\n/]+)+/([^/'"\n]+)/?\1""", r"\1\2\1", s)
+        s = re.sub(
+            r"""(['"])(?:[A-Za-z]:\\|\\\\[^'"\n\\]+\\)(?:[^'"\n\\]+\\)*([^\\'"\n]+)\\?\1""",
+            r"\1\2\1",
+            s,
+        )
+        s = re.sub(r"""(['"])[A-Za-z]:/(?:[^'"\n/]+/)*([^/'"\n]+)/?\1""", r"\1\2\1", s)
+        s = re.sub(r"""(?<![A-Za-z0-9._/-])(?:/[^\s:'",()\[\]<>/]+)+/([^/\s:'",()\[\]<>]+)/?""", r"\1", s)
+        s = re.sub(
+            r"""(?:[A-Za-z]:\\|\\\\[^\s:'",()\[\]<>\\]+\\)(?:[^\s:'",()\[\]<>\\]+\\)*([^\\\s:'",()\[\]<>]+)\\?""",
+            r"\1",
+            s,
+        )
+        s = re.sub(r"""[A-Za-z]:/(?:[^\s:'",()\[\]<>/]+/)*([^/\s:'",()\[\]<>]+)/?""", r"\1", s)
+        return s
+
+    def _sanitize_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+        if not sanitize_for_chat:
+            return payload
+        for key in ("blueprint_path", "report_md_path", "ocr_staging_path"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                payload[key] = Path(val).name
+        for lkey in ("questions_for_user", "warnings"):
+            items = payload.get(lkey)
+            if isinstance(items, list):
+                payload[lkey] = [_scrub_host_paths(x) if isinstance(x, str) else x for x in items]
+        for skey in ("user_message", "message"):
+            val = payload.get(skey)
+            if isinstance(val, str) and val.strip():
+                payload[skey] = _scrub_host_paths(val)
+        return payload
+
     def _halt(
         status: str,
         missing_codes: List[str],
@@ -615,7 +675,7 @@ def assess_workflow_intake(
         }
         if extra:
             payload.update(extra)
-        return payload
+        return _sanitize_payload(payload)
 
     # Gate 0: Reject symlinked or non-existent explicit paths fail-closed
     if rejected_symlinks:
@@ -646,35 +706,136 @@ def assess_workflow_intake(
         )
         return _halt("NEEDS_MORE_DATA", ["MISSING_ALL_FILES"], q)
 
-    # Gate 2: Unstructured images / PDF scans -> STOP & ask unless user explicitly confirmed `ignore_media_files=True`!
+    # Gate 2: Unstructured images / PDF scans -> run offline local OCR preview if explicitly requested, else STOP & ask!
     if media_files and not ignore_media_files:
         media_names = ", ".join(p.name for p in media_files[:10])
+        ocr_caps = detect_local_ocr_capabilities()
+        if extract_media_local:
+            wf_dir = _resolve_workflow_dir(root, name)
+            if not (wf_dir / "workflow.json").exists():
+                init_workflow(root, name, title=title, domain=domain)
+            extracted_docs: List[Dict[str, Any]] = []
+            staged_tables: List[Dict[str, Any]] = []
+            redacted_summary: List[Dict[str, Any]] = []
+            for mp in media_files:
+                ex = extract_document_local(mp)
+                extracted_docs.append(ex)
+                staged_rows_in = ocr_result_to_staging_rows(ex)
+                staged_tbl = stage_ocr_table(
+                    staged_rows_in,
+                    source_file=str(mp),
+                    engine=str(ex.get("engine") or "local_ocr"),
+                    equation=(("subtotal", "vat"), "total"),
+                    required_fields=("invoice_no", "subtotal", "vat", "total"),
+                    duplicate_key_column="invoice_no",
+                    locale_number_format=locale_number_format,
+                )
+                staged_tables.append(staged_tbl)
+                redacted_summary.append({
+                    "file": mp.name,
+                    "ok": bool(ex.get("ok")),
+                    "status": ex.get("status"),
+                    "engine": ex.get("engine"),
+                    "pages": ex.get("pages", ex.get("total_pages", 1)),
+                    "truncated_pages": ex.get("truncated_pages", 0),
+                    "page_statuses": list(ex.get("page_statuses") or []),
+                    "lines_detected": len(ex.get("lines") or []),
+                    "min_confidence": ex.get("min_confidence", "1.0000" if ex.get("status") == "PDF_TEXT_LAYER_EXTRACTED" else "0"),
+                    "staging_status": staged_tbl.get("status"),
+                    "staging_digest": staged_tbl.get("staging_digest"),
+                    "staged_rows": staged_tbl.get("total_rows", 0),
+                    "verified_rows": staged_tbl.get("verified_count", 0),
+                    "flagged_rows": staged_tbl.get("flagged_count", 0),
+                    "can_export": bool(staged_tbl.get("can_export")),
+                })
+            combined_rows = [r for tbl in staged_tables for r in (tbl.get("rows") or [])]
+            overall_digest = (
+                staged_tables[0]["staging_digest"]
+                if len(staged_tables) == 1
+                else _compute_ocr_staging_digest(
+                    combined_rows,
+                    staged_tables[0].get("validation_config") if staged_tables else None,
+                )
+            )
+            staging_p = wf_dir / "vault" / "ocr_intake_staging.0600.json"
+            _write_json(
+                staging_p,
+                {
+                    "extracted_utc": _utc_now(),
+                    "documents": extracted_docs,
+                    "staged_tables": staged_tables,
+                    "rows": combined_rows,
+                    "staging_digest": overall_digest,
+                },
+                mode_0600=True,
+            )
+            q = (
+                [
+                    f"Đã chạy trích xuất cục bộ (100% offline trên máy, không gửi ảnh lên cloud) cho {len(media_files)} file ({media_names}).",
+                    "Kết quả đã lưu bảng trung gian bảo mật `0600` cục bộ. Anh/chị vui lòng rà soát & xác nhận các dòng/số liệu đã trích xuất (mọi dòng mờ hoặc lệch tổng sẽ gắn cờ đỏ `NEEDS_OCR_HUMAN_CHECK`) trước khi chốt vào quy trình nhé!",
+                ]
+                if lang == "vi"
+                else [
+                    f"Completed 100% offline local extraction for {len(media_files)} file(s) ({media_names}) into local `0600` staging.",
+                    "Please inspect and confirm the staged OCR table (any low-confidence or math-mismatched rows stay flagged `NEEDS_OCR_HUMAN_CHECK`) before continuing.",
+                ]
+            )
+            return _halt(
+                "NEEDS_OCR_HUMAN_CHECK",
+                ["OCR_STAGING_REQUIRES_HUMAN_REVIEW"],
+                q,
+                extra={
+                    "local_ocr_capabilities": ocr_caps,
+                    "ocr_extraction_summary": redacted_summary,
+                    "ocr_staging_path": str(staging_p),
+                },
+            )
+        ocr_hint_vi = (
+            f"Máy hiện có sẵn công cụ đọc nội bộ offline (`{ocr_caps['recommended_engine']}`) nên có thể trích xuất trực tiếp trên máy không gửi ảnh lên cloud."
+            if ocr_caps.get("has_local_ocr")
+            else "Lưu ý: máy hiện chưa cài công cụ OCR cục bộ cho ảnh scan (chỉ đọc được PDF có lớp text)."
+        )
+        ocr_hint_en = (
+            f"Local offline extraction is available on this machine (`{ocr_caps['recommended_engine']}`) without uploading images to cloud."
+            if ocr_caps.get("has_local_ocr")
+            else "Note: no local image OCR adapter was detected on this machine (only text-layer PDFs can be parsed locally)."
+        )
         if not structured_files:
             q = (
                 [
-                    f"Phát hiện {len(media_files)} file ảnh chụp / PDF ({media_names}) chưa ở dạng bảng dữ liệu (Excel/CSV/XML).",
-                    "Anh/chị muốn gửi thêm file bảng gốc (XML/Excel/CSV) hay cho chạy bước trích xuất nội dung từ ảnh/PDF ra bảng kiểm chứng trước khi dựng quy trình? (Hệ thống không tự đoán số liệu từ ảnh.)",
+                    f"Phát hiện {len(media_files)} file ảnh chụp / PDF ({media_names}) chưa ở dạng bảng dữ liệu (Excel/CSV/XML). {ocr_hint_vi}",
+                    "Anh/chị muốn gửi thêm file bảng gốc (XML/Excel/CSV) hay cho chạy bước trích xuất cục bộ ra bảng kiểm chứng (các dòng mờ/lệch tổng sẽ gắn cờ đỏ chờ anh/chị xác nhận) trước khi dựng quy trình?",
                     "Ngoài ra, anh/chị nhớ gửi kèm file kết quả kỳ trước hoặc biểu mẫu đầu ra mẫu nhé.",
                 ]
                 if lang == "vi"
                 else [
-                    f"Detected {len(media_files)} image/PDF file(s) ({media_names}) that are not structured tables yet.",
-                    "Would you like to provide structured source files (Excel/CSV/XML) or run a verified local extraction step first? (Never guessing values from raw images.)",
+                    f"Detected {len(media_files)} image/PDF file(s) ({media_names}) that are not structured tables yet. {ocr_hint_en}",
+                    "Would you like to provide structured source files (Excel/CSV/XML) or run a verified local offline extraction step first? (Rows with low confidence or math mismatches are always flagged for human check.)",
                 ]
             )
-            return _halt("NEEDS_MORE_DATA", ["UNSTRUCTURED_MEDIA_REQUIRES_EXTRACTION", "MISSING_STRUCTURED_DATA"], q)
+            return _halt(
+                "NEEDS_MORE_DATA",
+                ["UNSTRUCTURED_MEDIA_REQUIRES_EXTRACTION", "MISSING_STRUCTURED_DATA"],
+                q,
+                extra={"local_ocr_capabilities": ocr_caps},
+            )
         q = (
             [
-                f"Ngoài các file bảng ({', '.join(p.name for p in structured_files[:8])}), tôi còn thấy {len(media_files)} file ảnh/PDF ({media_names}).",
+                f"Ngoài các file bảng ({', '.join(p.name for p in structured_files[:8])}), tôi còn thấy {len(media_files)} file ảnh/PDF ({media_names}). {ocr_hint_vi}",
                 "Các file ảnh/PDF này là chứng từ đầu vào cần trích xuất thêm, hay chỉ là bản scan tham khảo đã có dữ liệu trong các file bảng trên? Xin xác nhận trước khi tôi phân tích tiếp.",
             ]
             if lang == "vi"
             else [
-                f"Alongside structured files ({', '.join(p.name for p in structured_files[:8])}), I found {len(media_files)} image/PDF file(s) ({media_names}).",
+                f"Alongside structured files ({', '.join(p.name for p in structured_files[:8])}), I found {len(media_files)} image/PDF file(s) ({media_names}). {ocr_hint_en}",
                 "Do these image/PDF files require extraction into tables, or are they already covered by the structured files and safe to skip? Please confirm before I proceed.",
             ]
         )
-        return _halt("NEEDS_USER_CLARIFICATION", ["UNSTRUCTURED_MEDIA_REQUIRES_EXTRACTION"], q)
+        return _halt(
+            "NEEDS_USER_CLARIFICATION",
+            ["UNSTRUCTURED_MEDIA_REQUIRES_EXTRACTION"],
+            q,
+            extra={"local_ocr_capabilities": ocr_caps},
+        )
 
     # Gate 2b: Auxiliary Word/text/unknown docs -> confirm whether they hold business rules before ignoring!
     aux_files = doc_files + other_files
@@ -845,16 +1006,49 @@ def assess_workflow_intake(
         draft_meta = _persist_blank_template_draft(
             root, name, title, domain, input_profs, out_prof, scale_money, q,
             primary_input_file=Path(primary_input_file) if primary_input_file else None,
+            locale_number_format=locale_number_format,
         )
         return _halt("NEEDS_USER_CLARIFICATION", ["EMPTY_TEMPLATE_RULES_REQUIRED"], q, extra=draft_meta)
 
-    # Gate 6: Verify join key exists cleanly between input and historical output before discovering!
-    best_overlap = 0.0
-    for pr in input_profs:
-        _, _, ov, _ = _find_best_join_key(pr, out_prof)
-        if ov > best_overlap:
-            best_overlap = ov
-    if best_overlap <= 0.0:
+    # Gate 6: Strict join-key check — halt fail-closed on missing key, tie, empty/duplicate output keys, or overlap < 1.0!
+    if primary_input_file is not None:
+        pi_res = Path(primary_input_file).resolve()
+        candidate_profs = [pr for pr in input_profs if pr["path"].resolve() == pi_res] or input_profs
+    else:
+        candidate_profs = input_profs
+
+    best_det: Optional[Dict[str, Any]] = None
+    best_prof: Optional[Dict[str, Any]] = None
+    scored_files: List[Tuple[float, int, Dict[str, Any], Dict[str, Any]]] = []
+    for pr in candidate_profs:
+        det = _find_best_join_key_detailed(pr, out_prof, locale_number_format=locale_number_format)
+        scored_files.append((det["overlap"], len(det["matched_values"]), pr, det))
+    scored_files.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    if scored_files:
+        best_prof = scored_files[0][2]
+        best_det = scored_files[0][3]
+        if (
+            primary_input_file is None
+            and len(scored_files) >= 2
+            and scored_files[0][0] > 0.0
+            and abs(scored_files[0][0] - scored_files[1][0]) < 1e-9
+            and scored_files[0][1] == scored_files[1][1]
+        ):
+            tied_files = [x[2]["name"] for x in scored_files[:4] if abs(x[0] - scored_files[0][0]) < 1e-9 and x[1] == scored_files[0][1]]
+            q = (
+                [
+                    f"Phát hiện nhiều file đầu vào có cùng độ khớp khóa nối với file kết quả ({', '.join(tied_files)}).",
+                    "Anh/chị xác nhận giúp chính xác file nào là nguồn đầu vào chính (`primary_input`) nhé!",
+                ]
+                if lang == "vi"
+                else [
+                    f"Multiple input files tied equally on join-key overlap with the output ({', '.join(tied_files)}).",
+                    "Please specify which file is the canonical primary input before I proceed.",
+                ]
+            )
+            return _halt("NEEDS_USER_CLARIFICATION", ["AMBIGUOUS_PRIMARY_INPUT_TIE"], q)
+
+    if best_det is None or best_det["overlap"] <= 0.0:
         in_summary = "; ".join(f"`{pr['name']}` ({', '.join(pr['headers'][:6])})" for pr in input_profs)
         q = (
             [
@@ -869,6 +1063,58 @@ def assess_workflow_intake(
         )
         return _halt("NEEDS_USER_CLARIFICATION", ["AMBIGUOUS_JOIN_KEY"], q)
 
+    if len(best_det.get("tied_candidates") or []) >= 2:
+        ties = ", ".join(f"`{ic} <-> {oc}`" for ic, oc, _ in best_det["tied_candidates"][:5])
+        q = (
+            [
+                f"Phát hiện nhiều cặp cột khóa nối hòa điểm nhau giữa `{best_prof['name'] if best_prof else ''}` và `{out_prof['name']}`: {ties}.",
+                "Hệ thống dừng lại để tránh tự chọn nhầm khóa nối. Anh/chị xác nhận giúp chính xác cặp cột định danh duy nhất nào là khóa chính nhé!",
+            ]
+            if lang == "vi"
+            else [
+                f"Multiple join-key column pairs tied equally between `{best_prof['name'] if best_prof else ''}` and `{out_prof['name']}`: {ties}.",
+                "Stopping fail-closed instead of guessing. Please specify which exact column pair is the canonical primary join key.",
+            ]
+        )
+        return _halt(
+            "NEEDS_USER_CLARIFICATION",
+            ["AMBIGUOUS_JOIN_KEY_TIE"],
+            q,
+            extra={"tied_join_candidates": best_det["tied_candidates"]},
+        )
+
+    if int(best_det.get("empty_out_keys", 0)) > 0 or int(best_det.get("duplicate_out_keys", 0)) > 0:
+        q = (
+            [
+                f"Cột khóa `{best_det['out_key']}` trong file kết quả `{out_prof['name']}` có "
+                f"{best_det['empty_out_keys']} dòng trống mã và {best_det['duplicate_out_keys']} dòng trùng mã.",
+                "Hệ thống không tự ghép khi khóa kết quả bị trống hoặc trùng. Anh/chị kiểm tra lại file kết quả mẫu hoặc chỉ rõ cột khóa duy nhất giúp tôi nhé!",
+            ]
+            if lang == "vi"
+            else [
+                f"Join key `{best_det['out_key']}` in `{out_prof['name']}` contains "
+                f"{best_det['empty_out_keys']} empty key(s) and {best_det['duplicate_out_keys']} duplicate key(s).",
+                "Refusing to auto-link ambiguous output rows. Please clean the sample output or specify a unique key column.",
+            ]
+        )
+        return _halt("NEEDS_USER_CLARIFICATION", ["INVALID_OUTPUT_JOIN_KEY"], q)
+
+    if float(best_det.get("overlap", 0.0)) < 1.0:
+        matched_n = len(best_det.get("matched_values") or set())
+        total_n = int(best_det.get("total_out_rows", 0))
+        q = (
+            [
+                f"File kết quả mẫu `{out_prof['name']}` có **{total_n}** dòng nhưng tài liệu đầu vào chỉ phủ được **{matched_n}/{total_n}** dòng (độ phủ `{round(best_det['overlap'] * 100, 1)}% < 100%`).",
+                "Có thể còn thiếu file chứng từ đầu vào của cùng kỳ hoặc một số dòng trong báo cáo mẫu được nhập tay từ nguồn khác. Anh/chị bổ sung đủ file đầu vào hoặc giải thích các dòng thiếu giúp tôi trước khi dựng quy trình nhé!",
+            ]
+            if lang == "vi"
+            else [
+                f"Sample output `{out_prof['name']}` has **{total_n}** row(s) but inputs only cover **{matched_n}/{total_n}** (`{round(best_det['overlap'] * 100, 1)}% < 100%`).",
+                "Stopping fail-closed: some input documents may be missing. Please attach the missing source files or clarify the unmatched output rows.",
+            ]
+        )
+        return _halt("NEEDS_MORE_DATA", ["INCOMPLETE_INPUT_COVERAGE"], q)
+
     # Pass ONLY the exact authorized structured files to discovery (never re-scan parent folders!)
     disc = discover_workflow_from_folder(
         root,
@@ -880,6 +1126,7 @@ def assess_workflow_intake(
         output_file=out_prof["path"],
         primary_input_file=Path(primary_input_file) if primary_input_file else None,
         scale_money=scale_money,
+        locale_number_format=locale_number_format,
     )
     bp = json.loads(Path(disc["blueprint_path"]).read_text(encoding="utf-8"))
     gold = (disc.get("backtest") or {}).get("gold_comparison") or {}
@@ -949,14 +1196,23 @@ def assess_workflow_intake(
             },
         )
 
-    # Gate 8: Complete & Exact Match -> Present jargon-free summary bound to blueprint_sha256 & WAIT!
+    # Gate 8: Complete & Exact Match -> Issue single-use SQLite approval challenge & WAIT for trusted human confirmation!
+    wf_dir = _resolve_workflow_dir(root, disc["workflow"])
+    ledger = ApprovalLedger(wf_dir / "vault" / "approvals.sqlite")
+    staging_challenge = ledger.issue_challenge(
+        workflow=disc["workflow"],
+        scope="blueprint_confirm",
+        target_digest=bp["blueprint_sha256"],
+        export_mode="staging_replay",
+    )
     human_summary = _render_human_confirmation_summary(disc, bp, lang)
-    return {
+    return _sanitize_payload({
         "ok": True,
         "status": "READY_FOR_USER_CONFIRMATION",
         "workflow": disc["workflow"],
         "domain": domain,
         "blueprint_sha256": bp["blueprint_sha256"],
+        "approval_challenge": staging_challenge,
         "agent_must_stop_and_ask": True,
         "do_not_auto_proceed": True,
         "ready_for_confirmation": True,
@@ -975,11 +1231,11 @@ def assess_workflow_intake(
         "human_summary_report": human_summary,
         "agent_instructions": (
             "Present `human_summary_report` to the user in plain language (NO terminal commands!). "
-            "WAIT for explicit user confirmation before calling `kintsugi_workflow_confirm` with "
-            "`approved=true` and `expected_blueprint_sha256` set to `blueprint_sha256`. "
-            "If the user requests changes, apply them via `kintsugi_workflow_customize` and re-confirm."
+            "WAIT for explicit human approval signed by the trusted local client/CLI (HMAC `approval_token` for "
+            "`approval_challenge.challenge_id`). Never self-approve! First confirm `export_mode='staging_replay'`, "
+            "pass blind cross-period Holdout (`kintsugi_workflow_run` with `holdout_expected_file`), then approve `export_mode='production'`."
         ),
-    }
+    })
 
 
 def render_conversational_workflow_skill_md() -> str:
@@ -1003,6 +1259,7 @@ def render_conversational_workflow_skill_md() -> str:
         "3. **FAIL-CLOSED MISSING-DATA GATE (NEVER GUESS OR AUTO-PROCESS):** Whenever a user attaches files or shares a folder, ALWAYS run `kintsugi_workflow_intake_check` first.\n"
         "   - If `agent_must_stop_and_ask == true` (`NEEDS_MORE_DATA` or `NEEDS_USER_CLARIFICATION` — missing inputs, missing output/template, unextracted images/PDFs, auxiliary docs, blank template needing rules, ambiguous join key, unexplained dropped rows/derived columns, or non-exact sample replay):\n"
         "   - **STOP IMMEDIATELY**, ask the user for the exact missing files or clarifications from `questions_for_user`, and **WAIT**. Never invent formulas, echo raw PII, or proceed silently.\n"
-        "4. **EXPLICIT DIGEST-BOUND CONFIRMATION BEFORE PACKAGING:** When `status == READY_FOR_USER_CONFIRMATION`, present `human_summary_report` and ask the user to confirm or request customizations (`kintsugi_workflow_customize`). "
-        "Call `kintsugi_workflow_confirm(..., approved=true, expected_blueprint_sha256=<blueprint_sha256>)` **ONLY AFTER** the user explicitly approves in chat.\n"
+        "4. **EXPLICIT DIGEST-BOUND CONFIRMATION, ALLOWLIST DLP ZIP & BLIND HOLDOUT:** When `status == READY_FOR_USER_CONFIRMATION`, present `human_summary_report` (including dynamic `period_window` behavior so future months run via `period='YYYY-MM'` without editing rules) and ask the user to confirm or request customizations (`kintsugi_workflow_customize`). "
+        "Call `kintsugi_workflow_confirm(..., approved=true, expected_blueprint_sha256=<blueprint_sha256>, export_mode='production', approved_by=<human_owner>)` **ONLY AFTER** the human owner explicitly approves (`export_mode='unverified_template_only'` is strictly reserved for blank templates stamped NOT FOR BOOK CLOSING; `GOLD_MISMATCH` is always blocked). "
+        "Before closing books on a new period, verify blind cross-period Holdout via `kintsugi_workflow_run(..., period='YYYY-MM', holdout_expected_file=...)` to earn `PRODUCTION_VERIFIED`.\n"
     )

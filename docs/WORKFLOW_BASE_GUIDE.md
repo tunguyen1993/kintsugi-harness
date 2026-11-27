@@ -1,6 +1,22 @@
-# Kintsugi Workflow Base — Zero-CLI Conversational Business & Accounting Harness
+# Kintsugi Workflow Base (`v3.2.0`) — Zero-CLI Production Book-Closing & Business Harness
 
-Build reusable, named, privacy-protected workflows (`workflows/<workflow-name>/`) for **ANY industry** (**accounting, audit, HR/payroll, sales/e-commerce, operations/logistics, legal, and CEO reporting**) with zero third-party dependencies.
+Build reusable, named, privacy-protected workflows (`workflows/<workflow-name>/`) for **ANY industry** (**accounting, audit, HR/payroll, sales/e-commerce, operations/logistics, legal, and CEO reporting**) with zero third-party dependencies (100% pure Python `3.9+` stdlib).
+
+## What's New in Workflow Base `v3.2.0` (Production Book-Closing Grade)
+
+1. **Cryptographic Human Approval & 3-Tier Release Ladder (`approval_ledger.py`):**
+   - OS-isolated HMAC-SHA256 signing key (`owner_key_path` / `KINTSUGI_OWNER_APPROVAL_KEY_FILE`, `0600`, `O_NOFOLLOW`, `>=32` bytes) backed by a `0600` SQLite ledger (`vault/approvals.sqlite`) so an LLM cannot self-approve a blueprint or period close.
+   - Explicit 3-tier release progression: `staging_replay` (unlocks Holdout) -> blind cross-period Holdout verification (anti-contamination + anti-training-replay + unseen-vendor clean-ZIP replay) -> `production` (`PRODUCTION_VERIFIED`) or explicitly watermarked `unverified_template_only` (`NOT_FOR_BOOK_CLOSING`).
+   - Strict schema-allowlist shareable `.kintsugi-workflow.zip` packaging staged in temp memory with zero disk mutation on failure and diacritic-folded Vietnamese DLP checks.
+2. **Two-Phase Period Close, Workbook Acceptance Gate & Real-World Accounting Engine (`store.py`, `engine.py`, `tabular_io.py`):**
+   - Split `preview` -> `finalize` execution bound by canonical `run_digest` (covering blueprint, inputs, `ai_classifications_file`, and canonical output rows), enforcing active period-close uniqueness (`PERIOD_ALREADY_CLOSED_REOPEN_REQUIRED`), overlap alias locking, non-destructive atomic finalization, and audited `reopen_closed_period` (`REO-*`).
+   - Post-write `verify_xlsx_sum_formulas` Workbook Acceptance Gate validating exact `=SUM(...)` coordinates, numeric cell types, deterministic ZIP timestamps, and exact `Decimal` recalculation.
+   - Real Vietnamese Unicode diacritic folding (`"Phí vận chuyển"` == `"phi van chuyen"`), multi-keyword `contains_any` rules, strict OpenXML `.xlsx` (`"us"`) vs `vn_eu` CSV/XML locale parsing, Python `3.9+` ISO-8601 UTC+7 timestamps, and `n:1` batch + `1:n` split + `valid_unpaid` + multi-currency reconciliation.
+3. **Offline PDF/OCR Human-Review Staging & `LocalWorkflowCompanion` (`media_bridge.py`, `local_client.py`):**
+   - Pure-stdlib bounded-zlib PDF text & hybrid scanned-page detection (`<= 8 MiB/stream`, `<= 32 MiB/doc`) plus offline Apple Vision (macOS) / Tesseract OCR with real `_page`, `_bbox`, `_field_bboxes`, degraded-image rejection, truncated-page placeholders, full-row human sign-off, and tamper-checked `staging_digest` CSV export.
+   - `LocalWorkflowCompanion` enforces dropzone containment, SQLite `0600` cold session resume, strict workflow lock, split `preview_period_ui` / `finalize_period_ui`, receipt + SHA-256 verified `download_artifact`, and strict 5-tool MCP `--profile workflow` isolation with host-path chat scrubbing.
+
+---
 
 Three ways to use it — starting with the **Zero-CLI Conversational Mode** built specifically for non-technical end-users:
 - **Zero-CLI Chat Mode (Recommended for End-Users via MCP `--profile workflow` or `--profile full`):** End-users **NEVER** type terminal commands. When they ask *"how do I create a new workflow?"*, the AI agent asks in plain language for Inputs, past Output / blank Template, special rules, and privacy preferences. When they drop a folder or files, the agent runs a strict **Fail-Closed Missing-Data Intake Check** (`kintsugi_workflow_intake_check`) — stopping immediately to ask whenever inputs, templates, OCR/image extraction, join keys, or rules are missing/ambiguous. Once complete, it shows a plain-language summary + Backtest `%` and packages only after explicit user confirmation in chat.

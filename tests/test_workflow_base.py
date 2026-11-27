@@ -602,8 +602,32 @@ def _create_historical_oct_folder(folder: Path) -> Path:
     return folder
 
 
+def _sign_bp_approval(
+    wf_root: Path,
+    name: str,
+    bp_sha: str,
+    *,
+    export_mode: str = "staging_replay",
+    approved_by: str = "chief_accountant_tu",
+) -> Tuple[str, str]:
+    """Trusted local owner helper: issues single-use SQLite challenge & signs HMAC-V1 token using `0600` key."""
+    from kintsugi.workflow_base import ApprovalLedger
+
+    ledger = ApprovalLedger(wf_root / name / "vault" / "approvals.sqlite")
+    chg = ledger.issue_challenge(
+        workflow=name,
+        scope="blueprint_confirm",
+        target_digest=bp_sha,
+        export_mode=export_mode,
+    )
+    tok = ledger.sign_human_approval(challenge_id=chg["challenge_id"], approved_by=approved_by)
+    return chg["challenge_id"], tok
+
+
 def test_part2_auto_discover_customize_confirm_and_reuse_next_month(tmp_path: Path) -> None:
-    """Drop historical folder -> auto-infer rules/template/privacy -> 100% backtest -> customize -> approve -> reuse on Nov."""
+    """Drop historical folder -> auto-infer general rules -> staging_replay -> blind Nov Holdout -> production HMAC confirm."""
+    from kintsugi.workflow_base import verify_holdout_period
+
     wf_root = tmp_path / "workflows"
     hist_folder = _create_historical_oct_folder(tmp_path / "historical_oct")
 
@@ -622,42 +646,39 @@ def test_part2_auto_discover_customize_confirm_and_reuse_next_month(tmp_path: Pa
     assert summary["secondary_inputs"] == ["sao_ke_ngan_hang.csv"]
     assert summary["historical_output"] == "bao_cao_vat_thang_10_final.xlsx"
     assert summary["join_key"] == "so_hd <-> invoice_no"
-    # 7 direct columns mapped despite Vietnamese->English rename, 1 derived (account_code)
     assert summary["mapped_columns"] == 7
     assert summary["derived_columns"] == ["account_code"]
-    # All 5 filter rule types auto-inferred from kept vs dropped rows!
+    # General non-PII description keyword rules learned (NO private vendor hardcoding needed!)
     bp = json.loads(Path(disc["blueprint_path"]).read_text(encoding="utf-8"))
+    assert all("noi_dung" in (m.get("when") or {}) for m in bp["mapping_rules"])
     inferred_types = {r["type"] for r in bp["filter_rules"]}
     assert inferred_types == {
         "deduplicate",
         "exclude_values",
-        "date_range",
+        "period_window",
         "decimal_equation",
         "threshold_requires_match",
     }
-    # account_code MUST NOT be summed in sum_columns!
+    pw_rule = next(r for r in bp["filter_rules"] if r["type"] == "period_window")
+    assert pw_rule["default_period"] == "2026-10"
     assert bp["template_contract"]["sum_columns"] == ["subtotal", "vat", "total"]
-    # Vietnamese sensitive columns auto-protected!
     assert {"so_hd", "ten_ncc", "mst", "stk"} <= set(summary["protected_columns"])
-    # Backtest replay achieves exact 100.0% match against historical output!
     assert disc["backtest"]["gold_comparison"]["status"] == "GOLD_MATCH_100"
     assert disc["backtest"]["gold_comparison"]["cell_accuracy_pct"] == 100.0
-    assert Path(disc["report_md_path"]).is_file()
-    report_txt = Path(disc["report_md_path"]).read_text(encoding="utf-8")
-    assert "100.0%" in report_txt
-    assert "AWAITING_USER_CONFIRMATION" in report_txt
+    if os.name == "posix":
+        assert (Path(disc["blueprint_path"]).stat().st_mode & 0o777) == 0o600
+        assert (Path(disc["report_md_path"]).stat().st_mode & 0o777) == 0o600
 
     # 2. Fail-closed Confirmation Gate: refusing approval leaves blueprint unlocked
     unapproved = confirm_and_package_blueprint(wf_root, "vat-auto-custom", approved=False)
     assert unapproved["ok"] is False
     assert unapproved["status"] == "AWAITING_USER_CONFIRMATION"
 
-    # 3. User customizes blueprint: enable money scaling, drop Oct-only date_range for multi-month reuse, add Business Scar
+    # 3. User customizes blueprint: enable money scaling & add Business Scar (private vendor scar isolated to vault/)
     cust = customize_blueprint(
         wf_root,
         "vat-auto-custom",
         patch={"privacy_policy": {"scale_money_enabled": True}},
-        remove_rule_ids=["AUTO_DATE_RANGE"],
         add_business_scar={
             "id": "SCAR-CLOUD-999",
             "when": {"ten_ncc": {"contains": "Cloud Viet"}},
@@ -668,44 +689,48 @@ def test_part2_auto_discover_customize_confirm_and_reuse_next_month(tmp_path: Pa
     )
     assert cust["ok"] is True
     assert cust["open_questions"] == []
-    assert cust["status"] == "AWAITING_USER_CONFIRMATION"
+    assert cust["backtest"]["gold_comparison"]["status"] == "GOLD_MATCH_100"
 
-    # 4. Explicit Owner Approval -> commits rules/template/privacy, scrubs local paths, packages clean .zip
-    # (Removing Oct-only AUTO_DATE_RANGE intentionally changes Oct replay -> must fail-closed without allow_unverified_backtest=True!)
-    blocked_delta = confirm_and_package_blueprint(wf_root, "vat-auto-custom", approved=True, package=True)
-    assert blocked_delta["ok"] is False
-    assert blocked_delta["status"] == "BACKTEST_NOT_EXACT_100"
+    # 4. Mandatory digest & HMAC human token (NO require_digest toggle; LLM cannot self-approve!)
+    blocked_no_sha = confirm_and_package_blueprint(wf_root, "vat-auto-custom", approved=True, package=True)
+    assert blocked_no_sha["ok"] is False and blocked_no_sha["status"] == "MISSING_BLUEPRINT_DIGEST"
 
-    # Digest mismatch MUST also block fail-closed!
     blocked_sha = confirm_and_package_blueprint(
-        wf_root, "vat-auto-custom", approved=True, expected_blueprint_sha256="0" * 64, allow_unverified_backtest=True
+        wf_root, "vat-auto-custom", approved=True, expected_blueprint_sha256="0" * 64
     )
-    assert blocked_sha["ok"] is False
-    assert blocked_sha["status"] == "BLUEPRINT_DIGEST_MISMATCH"
+    assert blocked_sha["ok"] is False and blocked_sha["status"] == "BLUEPRINT_DIGEST_MISMATCH"
 
-    conf = confirm_and_package_blueprint(
-        wf_root,
-        "vat-auto-custom",
-        approved=True,
-        expected_blueprint_sha256=cust["blueprint_sha256"],
-        allow_unverified_backtest=True,
-        package=True,
+    blocked_no_tok = confirm_and_package_blueprint(
+        wf_root, "vat-auto-custom", approved=True, expected_blueprint_sha256=cust["blueprint_sha256"],
+        approved_by="chief_accountant_tu",
     )
-    assert conf["ok"] is True
-    assert conf["status"] == "CONFIRMED_AND_PACKAGED"
-    zip_path = Path(conf["package"]["zip_path"])
-    assert zip_path.is_file()
+    assert blocked_no_tok["ok"] is False and blocked_no_tok["status"] == "MISSING_OR_INVALID_HUMAN_APPROVAL_TOKEN"
 
-    # Verify clean zip has ZERO absolute local paths & ZERO private folders
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        names = zf.namelist()
-        assert any(n.endswith("WORKFLOW_SKILL.md") for n in names)
-        assert any(n.endswith("manifest.json") for n in names)
-        bp_in_zip = zf.read("vat-auto-custom/draft_blueprint.json").decode("utf-8")
-        assert str(tmp_path) not in bp_in_zip
-        assert "source_folder" not in bp_in_zip
+    # Production BEFORE Holdout MUST fail closed (`HOLDOUT_VERIFICATION_REQUIRED`)!
+    cid_premature, tok_premature = _sign_bp_approval(wf_root, "vat-auto-custom", cust["blueprint_sha256"], export_mode="production")
+    blocked_prod_early = confirm_and_package_blueprint(
+        wf_root, "vat-auto-custom", approved=True, expected_blueprint_sha256=cust["blueprint_sha256"],
+        export_mode="production", approved_by="chief_accountant_tu",
+        challenge_id=cid_premature, approval_token=tok_premature,
+    )
+    assert blocked_prod_early["ok"] is False and blocked_prod_early["status"] == "HOLDOUT_VERIFICATION_REQUIRED"
 
-    # 5. Reuse the confirmed custom workflow directly on NEW November data using stable logical roles!
+    # Step 4a: Confirm `staging_replay` -> unlocks local blind Holdout replay (NO production ZIP yet!)
+    cid_st, tok_st = _sign_bp_approval(wf_root, "vat-auto-custom", cust["blueprint_sha256"], export_mode="staging_replay")
+    conf_st = confirm_and_package_blueprint(
+        wf_root, "vat-auto-custom", approved=True, expected_blueprint_sha256=cust["blueprint_sha256"],
+        export_mode="staging_replay", approved_by="chief_accountant_tu",
+        challenge_id=cid_st, approval_token=tok_st, package=True,
+    )
+    assert conf_st["ok"] is True and conf_st["status"] == "STAGING_REPLAY_READY"
+    assert conf_st["verification_tier"] == "STAGING_REPLAY_ONLY"
+    assert conf_st["not_for_book_closing"] is True
+    assert conf_st["package"] is None
+    # Raw `package_workflow()` on a staging workflow MUST fail closed!
+    with pytest.raises(PermissionError, match="UNCONFIRMED_WORKFLOW_CANNOT_PACKAGE"):
+        package_workflow(wf_root, "vat-auto-custom")
+
+    # 5. Blind Holdout on NEW November data with BRAND-NEW UNSEEN VENDORS!
     nov_dir = tmp_path / "nov_inputs"
     nov_dir.mkdir()
     nov_inv = nov_dir / "hoa_don_thang_11.csv"
@@ -713,42 +738,79 @@ def test_part2_auto_discover_customize_confirm_and_reuse_next_month(tmp_path: Pa
         nov_inv,
         ["so_hd", "ngay_hd", "ten_ncc", "mst", "stk", "noi_dung", "trang_thai", "tien_hang", "tien_thue", "tong_tien"],
         [
-            {"so_hd": "HD-2026-201", "ngay_hd": "2026-11-05", "ten_ncc": "Cong Ty Cloud Viet", "mst": "0101234567", "stk": "19036888999111", "noi_dung": "Server T11", "trang_thai": "HOP_LE", "tien_hang": "12000000", "tien_thue": "1200000", "tong_tien": "13200000"},
-            {"so_hd": "HD-2026-202", "ngay_hd": "2026-11-08", "ten_ncc": "Cong Ty Huy Don", "mst": "0102223334", "stk": "19036000333444", "noi_dung": "Bi huy T11", "trang_thai": "HUY", "tien_hang": "5000000", "tien_thue": "500000", "tong_tien": "5500000"},
-            {"so_hd": "HD-2026-203", "ngay_hd": "2026-11-10", "ten_ncc": "Cong Ty Thiet Bi Vina", "mst": "0309876543", "stk": "19036111222333", "noi_dung": "May in T11", "trang_thai": "HOP_LE", "tien_hang": "20000000", "tien_thue": "2000000", "tong_tien": "22000000"},
+            {"so_hd": "HD-2026-201", "ngay_hd": "2026-11-05", "ten_ncc": "Cong Ty Ha Tang So ABC", "mst": "0109991112", "stk": "19036888111222", "noi_dung": "Thue server dam may T11", "trang_thai": "HOP_LE", "tien_hang": "12000000", "tien_thue": "1200000", "tong_tien": "13200000"},
+            {"so_hd": "HD-2026-202", "ngay_hd": "2026-11-08", "ten_ncc": "Cong Ty Huy Don Moi", "mst": "0102223334", "stk": "19036000333444", "noi_dung": "Bi huy T11", "trang_thai": "HUY", "tien_hang": "5000000", "tien_thue": "500000", "tong_tien": "5500000"},
+            {"so_hd": "HD-2026-203", "ngay_hd": "2026-11-10", "ten_ncc": "Cong Ty May Moc Nam Viet", "mst": "0308887776", "stk": "19036111555666", "noi_dung": "Mua may in laser T11", "trang_thai": "HOP_LE", "tien_hang": "20000000", "tien_thue": "2000000", "tong_tien": "22000000"},
         ],
     )
     nov_bank = nov_dir / "sao_ke_thang_11.csv"
     write_csv(
         nov_bank,
         ["ma_gd", "ngay_gd", "tham_chieu", "doi_tac", "so_tien_ck"],
-        [{"ma_gd": "CK-1101", "ngay_gd": "2026-11-11", "tham_chieu": "HD-2026-203", "doi_tac": "Cong Ty Thiet Bi Vina", "so_tien_ck": "22000000"}],
+        [{"ma_gd": "CK-1101", "ngay_gd": "2026-11-11", "tham_chieu": "TT HD-2026-203 NAM VIET", "doi_tac": "Cong Ty May Moc Nam Viet", "so_tien_ck": "22000000"}],
+    )
+    nov_gold = write_xlsx(
+        nov_dir / "gold_nov.xlsx",
+        [("VAT_Report",
+          ["invoice_no", "issue_date", "vendor_name", "tax_id", "account_code", "subtotal", "vat", "total"],
+          [
+              {"invoice_no": "HD-2026-201", "issue_date": "2026-11-05", "vendor_name": "Cong Ty Ha Tang So ABC", "tax_id": "0109991112", "account_code": "6427", "subtotal": "12000000", "vat": "1200000", "total": "13200000"},
+              {"invoice_no": "HD-2026-203", "issue_date": "2026-11-10", "vendor_name": "Cong Ty May Moc Nam Viet", "tax_id": "0308887776", "account_code": "1531", "subtotal": "20000000", "vat": "2000000", "total": "22000000"},
+          ],
+          ["subtotal", "vat", "total"])],
     )
 
-    nov_run = run_workflow(
-        wf_root,
-        "vat-auto-custom",
+    hld = verify_holdout_period(
+        wf_root, "vat-auto-custom",
         inputs={"primary_input": nov_inv, "secondary_input_1": nov_bank},
+        expected_file=nov_gold,
         out_dir=tmp_path / "run_nov",
-        strict_truth_gate=True,
+        period="2026-11",
+        expected_rejected_keys=["HD-2026-202"],
+        expected_rejection_reasons={"HD-2026-202": "AUTO_EXCLUDE_TRANG_THAI"},
     )
-    assert nov_run["ok"] is True
-    assert nov_run["truth_gate"]["status"] == "PASS_TRUTH_GATE"
-    assert nov_run["accepted_rows"] == 2
-    assert nov_run["rejected_rows"] == 1
-    assert nov_run["truth_gate"]["grand_totals"] == {
-        "subtotal": "32000000",
-        "vat": "3200000",
-        "total": "35200000",
-    }
+    assert hld["ok"] is True and hld["status"] == "HOLDOUT_PASSED_READY_FOR_PRODUCTION_APPROVAL"
+    assert hld["xlsx_formulas_verified"] is True
+
+    # Step 4b: AFTER Holdout passed, owner signs HMAC `export_mode="production"` -> PRODUCTION_VERIFIED + clean allowlist ZIP!
+    cid_pr, tok_pr = _sign_bp_approval(wf_root, "vat-auto-custom", cust["blueprint_sha256"], export_mode="production")
+    conf = confirm_and_package_blueprint(
+        wf_root, "vat-auto-custom", approved=True, expected_blueprint_sha256=cust["blueprint_sha256"],
+        export_mode="production", approved_by="chief_accountant_tu",
+        challenge_id=cid_pr, approval_token=tok_pr, package=True,
+    )
+    assert conf["ok"] is True
+    assert conf["status"] == "CONFIRMED_AND_PACKAGED"
+    assert conf["verification_tier"] == "PRODUCTION_VERIFIED"
+    assert conf["not_for_book_closing"] is False
+    assert conf["approval_receipt"]["receipt_id"].startswith("APR-")
+    zip_path = Path(conf["package"]["zip_path"])
+    assert zip_path.is_file()
+
+    # Verify clean schema-allowlist ZIP excludes draft_blueprint, BLUEPRINT_REPORT, vault/, free-text title, & client data!
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = zf.namelist()
+        assert any(n.endswith("WORKFLOW_SKILL.md") for n in names)
+        assert any(n.endswith("manifest.json") for n in names)
+        assert not any(n.endswith(("draft_blueprint.json", "BLUEPRINT_REPORT.md")) for n in names)
+        assert not any("vault/" in n or ".sqlite" in n for n in names)
+        wf_meta_zip = json.loads(zf.read("vat-auto-custom/workflow.json").decode("utf-8"))
+        assert wf_meta_zip["verification_tier"] == "PRODUCTION_VERIFIED"
+        assert "title" not in wf_meta_zip  # Free-text title excluded from shareable schema!
+        for nm in names:
+            body = zf.read(nm).decode("utf-8")
+            assert str(tmp_path) not in body
+            assert "Cong Ty Cloud Viet" not in body
+            assert "0101234567" not in body
+
     # Verify real PII/tax IDs & real money amounts did NOT leak into shielded CSV
-    sh_nov = Path(nov_run["artifacts"]["shielded_for_ai_csv"]).read_text(encoding="utf-8")
-    for raw in ("Cong Ty Cloud Viet", "0101234567", "19036888999111", "13200000", "22000000"):
+    sh_nov = Path(hld["run_summary"]["artifacts"]["shielded_for_ai_csv"]).read_text(encoding="utf-8")
+    for raw in ("Cong Ty Ha Tang So ABC", "0109991112", "19036888111222", "13200000", "22000000"):
         assert raw not in sh_nov
 
 
 def test_cli_part2_discover_customize_confirm_subprocess(tmp_path: Path) -> None:
-    """Verify full CLI workflow: discover -> customize -> confirm (blocked without --approve) -> confirm --approve."""
+    """Verify full CLI workflow: discover -> customize -> confirm (blocked without --approve/--expected-sha256) -> staging_replay."""
     repo_root = Path(__file__).resolve().parents[1]
     env = os.environ.copy()
     env["PYTHONPATH"] = str(repo_root / "src")
@@ -764,10 +826,11 @@ def test_cli_part2_discover_customize_confirm_subprocess(tmp_path: Path) -> None
     assert d1["backtest"]["gold_comparison"]["cell_accuracy_pct"] == 100.0
 
     p2 = subprocess.run(
-        [sys.executable, "-m", "kintsugi.cli", "workflow", "customize", "vat-cli-p2", "--remove-rule", "AUTO_DATE_RANGE", "--resolve-questions", "--root", str(wf_root)],
+        [sys.executable, "-m", "kintsugi.cli", "workflow", "customize", "vat-cli-p2", "--resolve-questions", "--root", str(wf_root)],
         capture_output=True, text=True, env=env, check=True,
     )
-    assert json.loads(p2.stdout)["ok"] is True
+    d2 = json.loads(p2.stdout)
+    assert d2["ok"] is True
 
     # Confirm without --approve MUST exit non-zero (fail-closed)
     p3 = subprocess.run(
@@ -777,15 +840,28 @@ def test_cli_part2_discover_customize_confirm_subprocess(tmp_path: Path) -> None
     assert p3.returncode == 1
     assert json.loads(p3.stdout)["status"] == "AWAITING_USER_CONFIRMATION"
 
-    # Confirm WITH --approve + --allow-custom-delta packages cleanly
+    # Confirm WITH --approve but WITHOUT --expected-sha256 MUST ALSO exit non-zero!
+    p3b = subprocess.run(
+        [sys.executable, "-m", "kintsugi.cli", "workflow", "confirm", "vat-cli-p2", "--approve", "--root", str(wf_root)],
+        capture_output=True, text=True, env=env,
+    )
+    assert p3b.returncode == 1
+    assert json.loads(p3b.stdout)["status"] == "MISSING_BLUEPRINT_DIGEST"
+
+    # Confirm WITH --approve + --expected-sha256 + --approved-by signs local HMAC & enters staging_replay cleanly!
     p4 = subprocess.run(
-        [sys.executable, "-m", "kintsugi.cli", "workflow", "confirm", "vat-cli-p2", "--approve", "--allow-custom-delta", "--root", str(wf_root)],
+        [
+            sys.executable, "-m", "kintsugi.cli", "workflow", "confirm", "vat-cli-p2",
+            "--approve", "--expected-sha256", d2["blueprint_sha256"],
+            "--export-mode", "staging_replay",
+            "--approved-by", "owner_cli", "--root", str(wf_root),
+        ],
         capture_output=True, text=True, env=env, check=True,
     )
     d4 = json.loads(p4.stdout)
     assert d4["ok"] is True
-    assert d4["status"] == "CONFIRMED_AND_PACKAGED"
-    assert Path(d4["package"]["zip_path"]).is_file()
+    assert d4["status"] == "STAGING_REPLAY_READY"
+    assert d4["approval_receipt"]["receipt_id"].startswith("APR-")
 
 
 def test_zero_cli_mcp_workflow_profile_fail_closed_intake_and_exact_scaling(tmp_path: Path) -> None:
@@ -854,11 +930,24 @@ def test_zero_cli_mcp_workflow_profile_fail_closed_intake_and_exact_scaling(tmp_
     assert r2c_resume["backtest_summary"]["exact_match"] is True
     assert "AUTO_EXCLUDE" not in r2c_resume["human_summary_report"]
 
-    # Confirm exact 100% backtest with digest binding (no allow_unverified_backtest needed!)
-    c2c = mcp_call("kintsugi_workflow_confirm", {
-        "name": "s-2c", "approved": True, "expected_blueprint_sha256": r2c_resume["blueprint_sha256"], "workflows_root": str(wf_root)
+    # Confirm staging_replay with trusted local HMAC token (LLM without token MUST fail closed!)
+    c2c_no_tok = mcp_call("kintsugi_workflow_confirm", {
+        "name": "s-2c", "approved": True, "expected_blueprint_sha256": r2c_resume["blueprint_sha256"],
+        "approved_by": "sales_owner", "workflows_root": str(wf_root),
     })
-    assert c2c["ok"] is True and c2c["status"] == "CONFIRMED_AND_PACKAGED"
+    assert c2c_no_tok["ok"] is False and c2c_no_tok["status"] == "MISSING_OR_INVALID_HUMAN_APPROVAL_TOKEN"
+
+    from kintsugi.workflow_base import ApprovalLedger
+    chg_2c = r2c_resume["approval_challenge"]["challenge_id"]
+    tok_2c = ApprovalLedger(wf_root / "s-2c" / "vault" / "approvals.sqlite").sign_human_approval(
+        challenge_id=chg_2c, approved_by="sales_owner"
+    )
+    c2c = mcp_call("kintsugi_workflow_confirm", {
+        "name": "s-2c", "approved": True, "expected_blueprint_sha256": r2c_resume["blueprint_sha256"],
+        "export_mode": "staging_replay", "approved_by": "sales_owner",
+        "challenge_id": chg_2c, "approval_token": tok_2c, "workflows_root": str(wf_root),
+    })
+    assert c2c["ok"] is True and c2c["status"] == "STAGING_REPLAY_READY"
 
     # 2D. Blank template -> STOP + draft skeleton created -> user supplies mapping/rule -> customize + confirm works!
     d2d = tmp_path / "blank_tpl"
@@ -878,11 +967,26 @@ def test_zero_cli_mcp_workflow_profile_fail_closed_intake_and_exact_scaling(tmp_
         "workflows_root": str(wf_root),
     })
     assert cust2d["ok"] is True
+    # Blank template MUST be blocked in `production` mode and ONLY allowed via explicit `unverified_template_only`!
+    cid2d_p, tok2d_p = _sign_bp_approval(wf_root, "hr-blank", cust2d["blueprint_sha256"], export_mode="production", approved_by="hr_owner")
+    conf2d_prod = mcp_call("kintsugi_workflow_confirm", {
+        "name": "hr-blank", "approved": True, "expected_blueprint_sha256": cust2d["blueprint_sha256"],
+        "export_mode": "production", "approved_by": "hr_owner",
+        "challenge_id": cid2d_p, "approval_token": tok2d_p, "workflows_root": str(wf_root),
+    })
+    assert conf2d_prod["ok"] is False and conf2d_prod["status"] == "BLANK_TEMPLATE_NOT_PRODUCTION_VERIFIED"
+
+    cid2d_u, tok2d_u = _sign_bp_approval(wf_root, "hr-blank", cust2d["blueprint_sha256"], export_mode="unverified_template_only", approved_by="hr_owner")
     conf2d = mcp_call("kintsugi_workflow_confirm", {
         "name": "hr-blank", "approved": True, "expected_blueprint_sha256": cust2d["blueprint_sha256"],
-        "allow_unverified_backtest": True, "workflows_root": str(wf_root),
+        "export_mode": "unverified_template_only", "approved_by": "hr_owner",
+        "challenge_id": cid2d_u, "approval_token": tok2d_u, "workflows_root": str(wf_root),
     })
     assert conf2d["ok"] is True and conf2d["status"] == "CONFIRMED_AND_PACKAGED"
+    assert conf2d["verification_tier"] == "UNVERIFIED_TEMPLATE_ONLY"
+    assert conf2d["not_for_book_closing"] is True
+    assert conf2d["skill_md"] == "WORKFLOW_SKILL.md"  # P2-B: MCP confirm returns sanitized basename, never local path!
+    assert "KHÔNG DÙNG ĐỂ CHỐT SỔ" in (wf_root / "hr-blank" / conf2d["skill_md"]).read_text(encoding="utf-8")
 
     # 2E. Explicit file-list boundary: unrelated file in same directory MUST NOT be ingested!
     d2e = tmp_path / "explicit_only"
@@ -1015,33 +1119,1701 @@ def test_round3_p0_p1_security_privacy_integrity_and_math_regressions(tmp_path: 
     # Drop a stray private_vault.0600.json into workflow dir to prove packager excludes it!
     (wf_root / "vat-r3" / "private_vault.0600.json").write_text('{"token_to_raw":{"[V_1]":"Secret"}}\n', encoding="utf-8")
 
-    # Confirm WITH valid digest!
-    r_conf = json.loads(srv.handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+    # Confirm staging_replay -> run blind Holdout -> confirm production WITH valid HMAC token!
+    from kintsugi.workflow_base import ApprovalLedger, verify_holdout_period
+    chg_r3 = r_in["approval_challenge"]["challenge_id"]
+    tok_r3 = ApprovalLedger(wf_root / "vat-r3" / "vault" / "approvals.sqlite").sign_human_approval(
+        challenge_id=chg_r3, approved_by="chief_r3"
+    )
+    r_conf_st = json.loads(srv.handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
         "name": "kintsugi_workflow_confirm",
-        "arguments": {"name": "vat-r3", "approved": True, "expected_blueprint_sha256": r_in["blueprint_sha256"], "workflows_root": str(wf_root)},
+        "arguments": {
+            "name": "vat-r3", "approved": True, "expected_blueprint_sha256": r_in["blueprint_sha256"],
+            "export_mode": "staging_replay", "approved_by": "chief_r3",
+            "challenge_id": chg_r3, "approval_token": tok_r3, "workflows_root": str(wf_root),
+        },
+    }})["result"]["content"][0]["text"])
+    assert r_conf_st["ok"] is True and r_conf_st["status"] == "STAGING_REPLAY_READY"
+
+    # Attempting Holdout on the SAME Oct training period/files MUST fail closed (`HOLDOUT_SAME_AS_TRAINING_DATA`)!
+    h_r3_same = verify_holdout_period(
+        wf_root, "vat-r3",
+        inputs={"primary_input": hist / "hoa_don_thang_10.xml", "secondary_input_1": hist / "sao_ke_ngan_hang.csv"},
+        expected_file=hist / "bao_cao_vat_thang_10_final.xlsx",
+        out_dir=tmp_path / "run_r3_same_blocked",
+        period="2026-10",
+        expected_rejected_keys=["HD-2026-101", "HD-2026-104", "HD-2026-105", "HD-2026-106", "HD-2026-107"],
+    )
+    assert h_r3_same["ok"] is False and h_r3_same["status"] == "HOLDOUT_SAME_AS_TRAINING_DATA"
+
+    # Genuine blind Holdout on unseen Nov period & unseen vendor files -> unlocks production promotion!
+    r3_nov = tmp_path / "r3_nov"
+    r3_nov.mkdir()
+    r3_inv = write_csv(
+        r3_nov / "hoa_don_t11.csv",
+        ["so_hd", "ngay_hd", "ten_ncc", "mst", "stk", "noi_dung", "trang_thai", "tien_hang", "tien_thue", "tong_tien"],
+        [
+            {"so_hd": "HD-R3-201", "ngay_hd": "2026-11-05", "ten_ncc": "Cong Ty R3 Server Moi", "mst": "0107778889", "stk": "1903777888999", "noi_dung": "Thue server T11", "trang_thai": "HOP_LE", "tien_hang": "10000000", "tien_thue": "1000000", "tong_tien": "11000000"},
+            {"so_hd": "HD-R3-202", "ngay_hd": "2026-11-07", "ten_ncc": "Cong Ty R3 May In Moi", "mst": "0306667778", "stk": "1903666777888", "noi_dung": "Mua may in T11", "trang_thai": "HOP_LE", "tien_hang": "25000000", "tien_thue": "2500000", "tong_tien": "27500000"},
+            {"so_hd": "HD-R3-203", "ngay_hd": "2026-11-09", "ten_ncc": "Cong Ty R3 Tu Van Moi", "mst": "0105554443", "stk": "1903555444333", "noi_dung": "Phi tu van T11", "trang_thai": "HOP_LE", "tien_hang": "6000000", "tien_thue": "600000", "tong_tien": "6600000"},
+            {"so_hd": "HD-R3-204", "ngay_hd": "2026-11-11", "ten_ncc": "Cong Ty R3 Huy Don", "mst": "0104443332", "stk": "1903444333222", "noi_dung": "Don huy T11", "trang_thai": "HUY", "tien_hang": "5000000", "tien_thue": "500000", "tong_tien": "5500000"},
+        ],
+    )
+    r3_bank = write_csv(
+        r3_nov / "sao_ke_t11.csv",
+        ["ma_gd", "ngay_gd", "tham_chieu", "doi_tac", "so_tien_ck"],
+        [{"ma_gd": "CK-R3-01", "ngay_gd": "2026-11-08", "tham_chieu": "TT HD-R3-202", "doi_tac": "Cong Ty R3 May In Moi", "so_tien_ck": "27500000"}],
+    )
+    r3_gold = write_xlsx(
+        r3_nov / "gold_t11.xlsx",
+        [("VAT_Report",
+          ["invoice_no", "issue_date", "vendor_name", "tax_id", "account_code", "subtotal", "vat", "total"],
+          [
+              {"invoice_no": "HD-R3-201", "issue_date": "2026-11-05", "vendor_name": "Cong Ty R3 Server Moi", "tax_id": "0107778889", "account_code": "6427", "subtotal": "10000000", "vat": "1000000", "total": "11000000"},
+              {"invoice_no": "HD-R3-202", "issue_date": "2026-11-07", "vendor_name": "Cong Ty R3 May In Moi", "tax_id": "0306667778", "account_code": "1531", "subtotal": "25000000", "vat": "2500000", "total": "27500000"},
+              {"invoice_no": "HD-R3-203", "issue_date": "2026-11-09", "vendor_name": "Cong Ty R3 Tu Van Moi", "tax_id": "0105554443", "account_code": "6428", "subtotal": "6000000", "vat": "600000", "total": "6600000"},
+          ],
+          ["subtotal", "vat", "total"])],
+    )
+    h_r3 = verify_holdout_period(
+        wf_root, "vat-r3",
+        inputs={"primary_input": r3_inv, "secondary_input_1": r3_bank},
+        expected_file=r3_gold,
+        out_dir=tmp_path / "run_r3_ok",
+        period="2026-11",
+        expected_rejected_keys=["HD-R3-204"],
+        expected_rejection_reasons={"HD-R3-204": "AUTO_EXCLUDE_TRANG_THAI"},
+    )
+    assert h_r3["ok"] is True and h_r3["run_summary"]["accepted_rows"] == 3 and h_r3["run_summary"]["ai_review_queue_count"] == 0
+
+    cid_r3p, tok_r3p = _sign_bp_approval(wf_root, "vat-r3", r_in["blueprint_sha256"], export_mode="production", approved_by="chief_r3")
+    r_conf = json.loads(srv.handle_request({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+        "name": "kintsugi_workflow_confirm",
+        "arguments": {
+            "name": "vat-r3", "approved": True, "expected_blueprint_sha256": r_in["blueprint_sha256"],
+            "export_mode": "production", "approved_by": "chief_r3",
+            "challenge_id": cid_r3p, "approval_token": tok_r3p, "workflows_root": str(wf_root),
+        },
     }})["result"]["content"][0]["text"])
     assert r_conf["ok"] is True and r_conf["status"] == "CONFIRMED_AND_PACKAGED"
-    assert r_conf["private_mappings_kept_local"] == 3  # 3 vendor-specific mappings kept in local vault/!
+    assert r_conf["verification_tier"] == "PRODUCTION_VERIFIED"
 
-    # Verify ZIP excludes private_vault.0600.json, excludes vendor names from rules/mapping_rules.json, and manifest.json SHA-256 matches draft_blueprint.json on disk!
-    zip_p = Path(r_conf["package"]["zip_path"])
+    # Verify allowlist ZIP excludes private_vault.0600.json, draft_blueprint.json, BLUEPRINT_REPORT.md, vendor names & manifest matches 100%!
+    assert r_conf["package"]["zip_path"] == "vat-r3.kintsugi-workflow.zip"  # P2-B: sanitized basename in MCP chat!
+    zip_p = wf_root / r_conf["package"]["zip_path"]
     with zipfile.ZipFile(zip_p, "r") as zf:
         znames = zf.namelist()
-        assert not any("private_vault" in n or "vault/" in n for n in znames)
+        assert not any("private_vault" in n or "vault/" in n or ".sqlite" in n for n in znames)
+        assert not any(n.endswith(("draft_blueprint.json", "BLUEPRINT_REPORT.md")) for n in znames)
         shareable_maps = json.loads(zf.read("vat-r3/rules/mapping_rules.json").decode("utf-8"))
-        assert shareable_maps == []
-        bp_zip_txt = zf.read("vat-r3/draft_blueprint.json").decode("utf-8")
-        assert "Cong Ty Cloud Viet" not in bp_zip_txt
-    manifest_disk = json.loads((wf_root / "vat-r3" / "manifest.json").read_text(encoding="utf-8"))
-    disk_bp_sha = hashlib.sha256((wf_root / "vat-r3" / "draft_blueprint.json").read_bytes()).hexdigest()
-    assert manifest_disk["files"]["draft_blueprint.json"] == disk_bp_sha
+        # General non-PII keyword mappings are safe & shareable (0 vendor names!)
+        assert len(shareable_maps) == 3
+        manifest_in_zip = json.loads(zf.read("vat-r3/manifest.json").decode("utf-8"))
+        for rel, expected_sha in manifest_in_zip["files"].items():
+            actual_sha = hashlib.sha256(zf.read(f"vat-r3/{rel}")).hexdigest()
+            assert actual_sha == expected_sha
+        for nm in znames:
+            assert "Cong Ty Cloud Viet" not in zf.read(nm).decode("utf-8")
 
-    # Verify local run STILL loads private_mapping_rules.json from vault/ and classifies 100% accurately!
-    local_run = run_workflow(
+    # Verify MCP `kintsugi_workflow_run` redacts raw rejected_keys & scaled grand_totals from chat output!
+    r_mcp_run = json.loads(srv.handle_request({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+        "name": "kintsugi_workflow_run",
+        "arguments": {
+            "name": "vat-r3",
+            "inputs": {"primary_input": str(hist / "hoa_don_thang_10.xml"), "secondary_input_1": str(hist / "sao_ke_ngan_hang.csv")},
+            "out_dir": str(tmp_path / "run_r3_mcp_chat"),
+            "period": "2026-10",
+            "workflows_root": str(wf_root),
+        },
+    }})["result"]["content"][0]["text"])
+    assert r_mcp_run["ok"] is True
+    assert "rejected_keys" not in r_mcp_run
+    assert r_mcp_run["truth_gate"]["grand_totals"]["total"] == "[SCALED_LOCAL_ONLY]"
+
+
+def test_v32_phase1_release_lock_sqlite_approvals_allowlist_dlp_and_formula_guard(tmp_path: Path) -> None:
+    """Phase 1 (35 pts): Dynamic periods, HMAC human approvals, 0700/0600 vault, GOLD_MISMATCH block, variant DLP ZIP, formula guard, locale Decimal."""
+    import concurrent.futures
+    import datetime as _dt
+    import inspect
+    from decimal import Decimal
+    from kintsugi.workflow_base import (
+        ApprovalLedger,
+        parse_decimal_strict,
+        resolve_period_bounds,
+        resolve_period_bounds_half_open,
+        scan_text_for_inline_pii,
+    )
+    from kintsugi.workflow_base.discovery import _rule_contains_sensitive_data
+
+    # 0. Verify `require_digest` toggle is REMOVED from production core API!
+    assert "require_digest" not in inspect.signature(confirm_and_package_blueprint).parameters
+    assert "allowlist_only" not in inspect.signature(package_workflow).parameters
+
+    # 1. Dynamic period bounds (incl. half-open `[start, end)` & fiscal calendar)
+    assert resolve_period_bounds("2026-11") == (_dt.date(2026, 11, 1), _dt.date(2026, 11, 30))
+    assert resolve_period_bounds_half_open("2026-11") == (_dt.date(2026, 11, 1), _dt.date(2026, 12, 1))
+    assert resolve_period_bounds("2026-Q4") == (_dt.date(2026, 10, 1), _dt.date(2026, 12, 31))
+    assert resolve_period_bounds("2026") == (_dt.date(2026, 1, 1), _dt.date(2026, 12, 31))
+    assert resolve_period_bounds("2026-10-01..2026-10-15") == (_dt.date(2026, 10, 1), _dt.date(2026, 10, 15))
+    assert resolve_period_bounds("FY2026-Q1", fiscal_year_start_month=4) == (_dt.date(2026, 4, 1), _dt.date(2026, 6, 30))
+    with pytest.raises(ValueError, match="FISCAL_CALENDAR_REQUIRED"):
+        resolve_period_bounds("FY2026-Q1")
+
+    # 2. Explicit locale Decimal parsing (`0.095` & `0.125` NEVER stripped in vn_eu!) + reject_float + blank_as_zero=False
+    assert parse_decimal_strict("1.234", locale="vn_eu") == Decimal("1234")
+    assert parse_decimal_strict("1.234.567,89", locale="vn_eu") == Decimal("1234567.89")
+    assert parse_decimal_strict("0.095", locale="vn_eu") == Decimal("0.095")
+    assert parse_decimal_strict("0.125", locale="vn_eu") == Decimal("0.125")
+    assert parse_decimal_strict("1,234.56", locale="us") == Decimal("1234.56")
+    with pytest.raises(ValueError, match="FLOAT_REJECTED"):
+        parse_decimal_strict(12.34)
+    with pytest.raises(ValueError, match="BLANK_DECIMAL_REJECTED"):
+        parse_decimal_strict("", blank_as_zero=False)
+
+    # 2b. Enhanced inline PII DLP: spaced VN phones, spaced MST, labeled STK, and partner-variant folding!
+    assert scan_text_for_inline_pii("Call 0987 654 321 or +84 98 765 4321")
+    assert scan_text_for_inline_pii("MST 0101 234 567")
+    assert scan_text_for_inline_pii("STK 123456789")
+    assert _rule_contains_sensitive_data(
+        {"id": "M_BYPASS", "when": {"noi_dung": {"contains": "Cty Cloud Viet - HD anh Minh 0987 654 321 STK 123456789"}}, "set": {"account_code": "6427"}},
+        {"ten_ncc": "VENDOR"},
+        ["Cong Ty Cloud Viet", "cloud viet", "cty cloud viet"],
+    ) is True
+
+    # 3. Spreadsheet formula-injection neutralization (incl. `\n=CMD`, row-1 headers, vn_eu numeric & branch_code text!)
+    inj_rows = [
+        {"id": "1", "branch_code": "1001", "vendor": "\n=CMD|' /C calc'!A0", "note": "+HYPERLINK(\"http://evil\",\"click\")", "amt": "-500.000"},
+        {"id": "2", "branch_code": "1002", "vendor": "@SUM(A1:A9)", "note": "-2+3", "amt": "1.500.000"},
+    ]
+    inj_csv = write_csv(tmp_path / "inj.csv", ["id", "=BAD_HDR", "vendor", "note", "amt"], inj_rows)
+    csv_txt = inj_csv.read_text(encoding="utf-8-sig")
+    assert "'=BAD_HDR" in csv_txt
+    assert "'\n=CMD|" in csv_txt
+    assert "'+HYPERLINK" in csv_txt
+    assert "'@SUM" in csv_txt
+    assert "'-2+3" in csv_txt
+
+    inj_xlsx = write_xlsx(
+        tmp_path / "inj.xlsx",
+        [("Data", ["id", "branch_code", "=BAD_HDR", "vendor", "note", "amt"], inj_rows, ["amt"])],
+        locale_number_format="vn_eu",
+    )
+    with zipfile.ZipFile(inj_xlsx, "r") as zf:
+        sxml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+    assert "'=BAD_HDR" in sxml
+    assert "'&#10;=CMD|" in sxml or "'\n=CMD|" in sxml
+    assert '<c r="B2" t="inlineStr"><is><t>1001</t></is></c>' in sxml  # branch_code stays text!
+    assert "<v>-500000</v>" in sxml  # vn_eu '-500.000' -> -500000 exact!
+    assert "<v>1500000</v>" in sxml  # vn_eu '1.500.000' -> 1500000 exact!
+    assert "<f>SUM(F2:F3)</f><v>1000000</v>" in sxml
+
+    # 3b. read_records MUST preserve row-level Excel formulas (=F2*0.1) while skipping bottom SUM() total row!
+    row_formula_xlsx = tmp_path / "row_formula.xlsx"
+    with zipfile.ZipFile(inj_xlsx, "r") as zin, zipfile.ZipFile(row_formula_xlsx, "w") as zout:
+        for item in zin.infolist():
+            body = zin.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                body = (
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                    '<row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c><c r="B1" t="inlineStr"><is><t>net</t></is></c><c r="C1" t="inlineStr"><is><t>vat</t></is></c></row>'
+                    '<row r="2"><c r="A2" t="inlineStr"><is><t>INV-1</t></is></c><c r="B2"><v>1000</v></c><c r="C2"><f>B2*0.1</f><v>100</v></c></row>'
+                    '<row r="3"><c r="A3" t="inlineStr"><is><t>TOTAL</t></is></c><c r="B3"><f>SUM(B2:B2)</f><v>1000</v></c><c r="C3"><f>SUM(C2:C2)</f><v>100</v></c></row>'
+                    '</sheetData></worksheet>'
+                ).encode("utf-8")
+            zout.writestr(item, body)
+    _, rf_rows, _ = read_records(row_formula_xlsx)
+    assert len(rf_rows) == 1 and rf_rows[0]["id"] == "INV-1" and rf_rows[0]["vat"] == "100"
+
+    # 4. Unauthorized approver, source tamper (incl. on replay!), GOLD_MISMATCH block, zero-corruption DLP failure, 0700/0600 perms & concurrency!
+    wf_root = tmp_path / "wf_p1"
+    hist = _create_historical_oct_folder(tmp_path / "hist_p1")
+    disc = discover_workflow_from_folder(wf_root, "p1-lock", hist, domain="accounting", scale_money=True)
+    orig_sha = disc["blueprint_sha256"]
+
+    # Unauthorized AI/bot approver MUST fail closed!
+    bad_actor = confirm_and_package_blueprint(
+        wf_root, "p1-lock", approved=True, expected_blueprint_sha256=orig_sha, approved_by="assistant"
+    )
+    assert bad_actor["ok"] is False and bad_actor["status"] == "UNAUTHORIZED_APPROVER"
+
+    cid_bob, tok_bob = _sign_bp_approval(wf_root, "p1-lock", orig_sha, export_mode="staging_replay", approved_by="intern_bob")
+    bad_allow = confirm_and_package_blueprint(
+        wf_root, "p1-lock", approved=True, expected_blueprint_sha256=orig_sha,
+        export_mode="staging_replay", approved_by="intern_bob",
+        allowed_approvers=["chief_accountant_tu"], challenge_id=cid_bob, approval_token=tok_bob,
+    )
+    assert bad_allow["ok"] is False and bad_allow["status"] == "UNAUTHORIZED_APPROVER"
+
+    # Tampering source file on disk AFTER discovery MUST fail closed!
+    xml_path = hist / "hoa_don_thang_10.xml"
+    orig_xml = xml_path.read_text(encoding="utf-8")
+    xml_path.write_text(orig_xml + "\n<!-- tampered -->\n", encoding="utf-8")
+    cid_t, tok_t = _sign_bp_approval(wf_root, "p1-lock", orig_sha, export_mode="staging_replay")
+    tampered = confirm_and_package_blueprint(
+        wf_root, "p1-lock", approved=True, expected_blueprint_sha256=orig_sha,
+        export_mode="staging_replay", approved_by="chief_accountant_tu",
+        challenge_id=cid_t, approval_token=tok_t,
+    )
+    assert tampered["ok"] is False and tampered["status"] == "SOURCE_FILE_MODIFIED_SINCE_DISCOVERY"
+    xml_path.write_text(orig_xml, encoding="utf-8")
+
+    # Breaking backtest (GOLD_MISMATCH) MUST be blocked across ALL modes!
+    bad_cust = customize_blueprint(wf_root, "p1-lock", remove_rule_ids=["AUTO_PERIOD_WINDOW"])
+    assert bad_cust["backtest"]["gold_comparison"]["status"] == "GOLD_MISMATCH"
+    for mode in ("staging_replay", "production", "unverified_template_only"):
+        cid_b, tok_b = _sign_bp_approval(wf_root, "p1-lock", bad_cust["blueprint_sha256"], export_mode=mode)
+        blk = confirm_and_package_blueprint(
+            wf_root, "p1-lock", approved=True, expected_blueprint_sha256=bad_cust["blueprint_sha256"],
+            export_mode=mode, approved_by="chief_accountant_tu", challenge_id=cid_b, approval_token=tok_b,
+        )
+        assert blk["ok"] is False and blk["status"] == "GOLD_MISMATCH_BLOCKED"
+
+    # Plant PII directly inside a filter_rule -> MUST fail closed with ZERO disk corruption & recover cleanly!
+    disc3 = discover_workflow_from_folder(wf_root, "p1-filter-leak", hist, domain="accounting")
+    wf_json_before = (wf_root / "p1-filter-leak" / "workflow.json").read_text(encoding="utf-8")
+    cust_leak = customize_blueprint(
         wf_root,
-        "vat-r3",
-        inputs={"primary_input": hist / "hoa_don_thang_10.xml", "secondary_input_1": hist / "sao_ke_ngan_hang.csv"},
-        out_dir=tmp_path / "run_r3_ok",
+        "p1-filter-leak",
+        add_filter_rule={"id": "F_BAD_PII", "type": "exclude_values", "column": "trang_thai", "values": ["secret@leak.vn"]},
+        resolve_questions=True,
+    )
+    leak_zip = tmp_path / "should_not_exist.zip"
+    cid_lk, tok_lk = _sign_bp_approval(wf_root, "p1-filter-leak", cust_leak["blueprint_sha256"], export_mode="staging_replay")
+    with pytest.raises(RuntimeError, match="ZIP_HYGIENE_VIOLATION_FILTER_RULE_PII"):
+        confirm_and_package_blueprint(
+            wf_root, "p1-filter-leak", approved=True, expected_blueprint_sha256=cust_leak["blueprint_sha256"],
+            export_mode="staging_replay", approved_by="chief_accountant_tu",
+            challenge_id=cid_lk, approval_token=tok_lk, out_zip=leak_zip,
+        )
+    assert not leak_zip.exists()
+    # Zero partial-write corruption on workflow.json AND zero SQLite receipt!
+    assert (wf_root / "p1-filter-leak" / "workflow.json").read_text(encoding="utf-8") == wf_json_before
+    assert ApprovalLedger(wf_root / "p1-filter-leak" / "vault" / "approvals.sqlite").latest_approval("p1-filter-leak") is None
+    with pytest.raises(RuntimeError, match="WORKFLOW_NOT_CONFIRMED_YET"):
+        run_workflow(
+            wf_root, "p1-filter-leak",
+            inputs={"primary_input": hist / "hoa_don_thang_10.xml", "secondary_input_1": hist / "sao_ke_ngan_hang.csv"},
+            out_dir=tmp_path / "run_still_unconf",
+            period="2026-10",
+        )
+    # Recovery after removing the leaking rule -> staging_replay succeeds cleanly + idempotent replay checks source tamper!
+    cust_fixed = customize_blueprint(wf_root, "p1-filter-leak", remove_rule_ids=["F_BAD_PII"], resolve_questions=True)
+    cid_fx, tok_fx = _sign_bp_approval(wf_root, "p1-filter-leak", cust_fixed["blueprint_sha256"], export_mode="staging_replay")
+    rec_conf = confirm_and_package_blueprint(
+        wf_root, "p1-filter-leak", approved=True, expected_blueprint_sha256=cust_fixed["blueprint_sha256"],
+        export_mode="staging_replay", approved_by="chief_accountant_tu",
+        challenge_id=cid_fx, approval_token=tok_fx,
+    )
+    assert rec_conf["ok"] is True
+    # Vault dir MUST be 0o700 and approvals.sqlite (+ -shm/-wal if present) MUST be 0o600!
+    vault_dir = wf_root / "p1-filter-leak" / "vault"
+    if os.name == "posix":
+        assert (vault_dir.stat().st_mode & 0o777) == 0o700
+        for p_v in vault_dir.iterdir():
+            if p_v.is_file():
+                assert (p_v.stat().st_mode & 0o777) == 0o600
+
+    # Idempotent replay returns identical receipt_id; tampering source file breaks even replay!
+    rec_replay = confirm_and_package_blueprint(
+        wf_root, "p1-filter-leak", approved=True, expected_blueprint_sha256=cust_fixed["blueprint_sha256"],
+        export_mode="staging_replay", approved_by="chief_accountant_tu",
+        challenge_id=cid_fx, approval_token=tok_fx,
+    )
+    assert rec_replay["ok"] is True
+    assert rec_replay["approval_receipt"]["receipt_id"] == rec_conf["approval_receipt"]["receipt_id"]
+    assert rec_replay["approval_receipt"]["idempotent_replay"] is True
+
+    xml_path.write_text(orig_xml + "\n<!-- post-approval tamper -->\n", encoding="utf-8")
+    rec_tamp = confirm_and_package_blueprint(
+        wf_root, "p1-filter-leak", approved=True, expected_blueprint_sha256=cust_fixed["blueprint_sha256"],
+        export_mode="staging_replay", approved_by="chief_accountant_tu",
+        challenge_id=cid_fx, approval_token=tok_fx,
+    )
+    assert rec_tamp["ok"] is False and rec_tamp["status"] == "SOURCE_FILE_MODIFIED_SINCE_DISCOVERY"
+    xml_path.write_text(orig_xml, encoding="utf-8")
+
+    # Concurrent SQLite approval receipts return identical receipt_id
+    ledger = ApprovalLedger(tmp_path / "concurrent.sqlite")
+    def _approve_worker(_i: int) -> str:
+        return ledger.record_or_get_approval(
+            workflow="wf-conc", blueprint_sha256="a" * 64, export_mode="production",
+            verification_tier="PRODUCTION_VERIFIED", approved_by="chief_tu",
+        )["receipt_id"]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        rids = list(ex.map(_approve_worker, range(12)))
+    assert len(set(rids)) == 1
+
+
+def test_v32_phase2_strict_multisource_ties_reconciliation_and_blind_holdout_november(tmp_path: Path) -> None:
+    """Phase 2 (40 pts): Ties/overlap in discovery, missing/empty/wrong-month bank, TZ UTC+7, n:1, valid_unpaid, unseen-vendor Holdout from shareable ZIP & anti-contamination."""
+    from kintsugi.workflow_base import ApprovalLedger, apply_filter_rules, assess_workflow_intake, verify_holdout_period
+
+    wf_root = tmp_path / "wf_p2"
+
+    # 1. Join-key TIE, overlap < 1.0, and empty output key MUST fail closed in BOTH intake AND discovery!
+    tie_dir = tmp_path / "tie_case"
+    tie_dir.mkdir()
+    write_csv(tie_dir / "orders_raw.csv", ["key_a", "key_b", "amount"], [
+        {"key_a": "K1", "key_b": "X1", "amount": "100"},
+        {"key_a": "K2", "key_b": "X2", "amount": "200"},
+    ])
+    write_xlsx(tie_dir / "orders_final.xlsx", [("Out", ["key_a", "key_b", "amount"], [
+        {"key_a": "K1", "key_b": "X1", "amount": "100"},
+        {"key_a": "K2", "key_b": "X2", "amount": "200"},
+    ], ["amount"])])
+    r_tie = assess_workflow_intake(wf_root, "p2-tie", folder=tie_dir)
+    assert r_tie["ok"] is False and "AMBIGUOUS_JOIN_KEY_TIE" in r_tie["missing_codes"]
+    with pytest.raises(ValueError, match="AMBIGUOUS_JOIN_KEY_TIE"):
+        discover_workflow_from_folder(wf_root, "p2-tie-direct", tie_dir)
+
+    part_dir = tmp_path / "partial_case"
+    part_dir.mkdir()
+    write_csv(part_dir / "invoices_raw.csv", ["invoice_no", "total"], [{"invoice_no": "INV-1", "total": "100"}])
+    write_xlsx(part_dir / "vat_final.xlsx", [("Out", ["invoice_no", "total"], [
+        {"invoice_no": "INV-1", "total": "100"},
+        {"invoice_no": "INV-2", "total": "200"},
+    ], ["total"])])
+    r_part = assess_workflow_intake(wf_root, "p2-part", folder=part_dir)
+    assert r_part["ok"] is False and "INCOMPLETE_INPUT_COVERAGE" in r_part["missing_codes"]
+
+    empty_dir = tmp_path / "empty_key_case"
+    empty_dir.mkdir()
+    write_csv(empty_dir / "invoices_raw.csv", ["invoice_no", "total"], [
+        {"invoice_no": "INV-1", "total": "100"},
+        {"invoice_no": "INV-2", "total": "200"},
+    ])
+    write_xlsx(empty_dir / "vat_final.xlsx", [("Out", ["invoice_no", "total"], [
+        {"invoice_no": "INV-1", "total": "100"},
+        {"invoice_no": "", "total": "200"},
+        {"invoice_no": "INV-2", "total": "300"},
+    ], ["total"])])
+    r_emp = assess_workflow_intake(wf_root, "p2-emptykey", folder=empty_dir)
+    assert r_emp["ok"] is False and "INVALID_OUTPUT_JOIN_KEY" in r_emp["missing_codes"]
+
+    # 2. Train on Month 10 -> staging_replay -> Blind Holdout on Month 11 with BRAND-NEW UNSEEN VENDORS!
+    hist_oct = _create_historical_oct_folder(tmp_path / "hist_oct_p2")
+    r_oct = assess_workflow_intake(wf_root, "vat-holdout-prod", folder=hist_oct, domain="accounting", scale_money=True)
+    assert r_oct["ok"] is True
+    chg_st = r_oct["approval_challenge"]["challenge_id"]
+    tok_st = ApprovalLedger(wf_root / "vat-holdout-prod" / "vault" / "approvals.sqlite").sign_human_approval(
+        challenge_id=chg_st, approved_by="chief_accountant_tu"
+    )
+    conf_st = confirm_and_package_blueprint(
+        wf_root, "vat-holdout-prod", approved=True, expected_blueprint_sha256=r_oct["blueprint_sha256"],
+        export_mode="staging_replay", approved_by="chief_accountant_tu",
+        challenge_id=chg_st, approval_token=tok_st,
+    )
+    assert conf_st["ok"] is True and conf_st["private_mappings_kept_local"] == 0  # Zero Month-10 private vendor rules!
+
+    # Month 11 with 100% UNSEEN vendors + UTC+7 boundary timestamp (2026-10-31T18:30:00Z == 2026-11-01 VN!)
+    nov_dir = tmp_path / "nov_holdout"
+    nov_dir.mkdir()
+    nov_inv = write_csv(
+        nov_dir / "hoa_don_thang_11.csv",
+        ["so_hd", "ngay_hd", "ten_ncc", "mst", "stk", "noi_dung", "trang_thai", "tien_hang", "tien_thue", "tong_tien"],
+        [
+            # Valid 1: Unseen vendor + UTC+7 timezone boundary (2026-10-31T18:30:00Z = 2026-11-01 01:30+07!)
+            {"so_hd": "HD-2026-201", "ngay_hd": "2026-10-31T18:30:00Z", "ten_ncc": "Cong Ty Ha Tang So ABC", "mst": "0109991112", "stk": "19036888111222", "noi_dung": "Thue server dam may T11", "trang_thai": "HOP_LE", "tien_hang": "12000000", "tien_thue": "1200000", "tong_tien": "13200000"},
+            # Valid 2: Unseen vendor >= 20M matched via bank narrative ref
+            {"so_hd": "HD-2026-202", "ngay_hd": "2026-11-07", "ten_ncc": "Cong Ty May Moc Nam Viet", "mst": "0308887776", "stk": "19036111555666", "noi_dung": "Mua may in van phong T11", "trang_thai": "HOP_LE", "tien_hang": "30000000", "tien_thue": "3000000", "tong_tien": "33000000"},
+            # Valid 3: Unseen vendor negative credit note / refund
+            {"so_hd": "HD-2026-203", "ngay_hd": "2026-11-12", "ten_ncc": "Cong Ty Luat Minh Anh", "mst": "0106667778", "stk": "19036555888999", "noi_dung": "Hoan phi tu van phap ly", "trang_thai": "HOP_LE", "tien_hang": "-2000000", "tien_thue": "-200000", "tong_tien": "-2200000"},
+            # Reject 1: Wrong period (Oct date in Nov batch!)
+            {"so_hd": "HD-2026-204", "ngay_hd": "2026-10-29", "ten_ncc": "Cong Ty Ha Tang So ABC", "mst": "0109991112", "stk": "19036888111222", "noi_dung": "Server sai ky T10", "trang_thai": "HOP_LE", "tien_hang": "1000000", "tien_thue": "100000", "tong_tien": "1100000"},
+            # Reject 2: Cancelled
+            {"so_hd": "HD-2026-205", "ngay_hd": "2026-11-14", "ten_ncc": "Cong Ty Ha Tang So ABC", "mst": "0109991112", "stk": "19036888111222", "noi_dung": "Huy server", "trang_thai": "HUY", "tien_hang": "5000000", "tien_thue": "500000", "tong_tien": "5500000"},
+            # Reject 3: Exact 1-VND math drift!
+            {"so_hd": "HD-2026-206", "ngay_hd": "2026-11-15", "ten_ncc": "Cong Ty Ha Tang So ABC", "mst": "0109991112", "stk": "19036888111222", "noi_dung": "Lech 1 VND", "trang_thai": "HOP_LE", "tien_hang": "10000000", "tien_thue": "1000000", "tong_tien": "11000001"},
+            # Reject 4: >= 20M where bank transfer has SAME AMOUNT (25,300,000) but WRONG REF!
+            {"so_hd": "HD-2026-207", "ngay_hd": "2026-11-18", "ten_ncc": "Cong Ty May Moc Nam Viet", "mst": "0308887776", "stk": "19036111555666", "noi_dung": "Sai ma tham chieu CK", "trang_thai": "HOP_LE", "tien_hang": "23000000", "tien_thue": "2300000", "tong_tien": "25300000"},
+            # Reject 5: Duplicate HD-2026-201
+            {"so_hd": "HD-2026-201", "ngay_hd": "2026-10-31T18:30:00Z", "ten_ncc": "Cong Ty Ha Tang So ABC", "mst": "0109991112", "stk": "19036888111222", "noi_dung": "Trung lap server", "trang_thai": "HOP_LE", "tien_hang": "12000000", "tien_thue": "1200000", "tong_tien": "13200000"},
+        ],
+    )
+    nov_bank = write_csv(
+        nov_dir / "sao_ke_thang_11.csv",
+        ["ma_gd", "ngay_gd", "tham_chieu", "doi_tac", "so_tien_ck"],
+        [
+            {"ma_gd": "CK-1101", "ngay_gd": "2026-11-08", "tham_chieu": "TT HD-2026-202 CTY NAM VIET", "doi_tac": "Cong Ty May Moc Nam Viet", "so_tien_ck": "33000000"},
+            {"ma_gd": "CK-1102", "ngay_gd": "2026-11-19", "tham_chieu": "HD-OTHER-999", "doi_tac": "Cong Ty Khac", "so_tien_ck": "25300000"},
+        ],
+    )
+    empty_bank = write_csv(nov_dir / "sao_ke_rong.csv", ["ma_gd", "ngay_gd", "tham_chieu", "doi_tac", "so_tien_ck"], [])
+    nov_gold = write_xlsx(
+        nov_dir / "independent_gold_nov.xlsx",
+        [("VAT_Report",
+          ["invoice_no", "issue_date", "vendor_name", "tax_id", "account_code", "subtotal", "vat", "total"],
+          [
+              {"invoice_no": "HD-2026-201", "issue_date": "2026-10-31T18:30:00Z", "vendor_name": "Cong Ty Ha Tang So ABC", "tax_id": "0109991112", "account_code": "6427", "subtotal": "12000000", "vat": "1200000", "total": "13200000"},
+              {"invoice_no": "HD-2026-202", "issue_date": "2026-11-07", "vendor_name": "Cong Ty May Moc Nam Viet", "tax_id": "0308887776", "account_code": "1531", "subtotal": "30000000", "vat": "3000000", "total": "33000000"},
+              {"invoice_no": "HD-2026-203", "issue_date": "2026-11-12", "vendor_name": "Cong Ty Luat Minh Anh", "tax_id": "0106667778", "account_code": "6428", "subtotal": "-2000000", "vat": "-200000", "total": "-2200000"},
+          ],
+          ["subtotal", "vat", "total"])],
+    )
+
+    # A. Missing secondary, empty secondary, wrong-month secondary, missing period & swapped roles ALL fail closed!
+    with pytest.raises(ValueError, match="MISSING_REQUIRED_SECONDARY_SOURCE"):
+        run_workflow(wf_root, "vat-holdout-prod", inputs={"primary_input": nov_inv}, out_dir=tmp_path / "r_mb", period="2026-11")
+    with pytest.raises(ValueError, match="SECONDARY_SOURCE_EMPTY"):
+        run_workflow(wf_root, "vat-holdout-prod", inputs={"primary_input": nov_inv, "secondary_input_1": empty_bank}, out_dir=tmp_path / "r_eb", period="2026-11")
+    with pytest.raises(ValueError, match="SECONDARY_SOURCE_PERIOD_MISMATCH"):
+        run_workflow(wf_root, "vat-holdout-prod", inputs={"primary_input": nov_inv, "secondary_input_1": hist_oct / "sao_ke_ngan_hang.csv"}, out_dir=tmp_path / "r_wb", period="2026-11")
+    with pytest.raises(ValueError, match="PERIOD_REQUIRED_FOR_RULE"):
+        run_workflow(wf_root, "vat-holdout-prod", inputs={"primary_input": nov_inv, "secondary_input_1": nov_bank}, out_dir=tmp_path / "r_np")
+    with pytest.raises(ValueError, match="INPUT_SCHEMA_ROLE_MISMATCH"):
+        run_workflow(wf_root, "vat-holdout-prod", inputs={"primary_input": nov_bank, "secondary_input_1": nov_inv}, out_dir=tmp_path / "r_sw", period="2026-11")
+
+    # B. Blind Holdout Replay on Month 11 (unseen vendors!) verifying actual .xlsx, multiset rejects, reasons & matched bank pair!
+    holdout = verify_holdout_period(
+        wf_root,
+        "vat-holdout-prod",
+        inputs={"primary_input": nov_inv, "secondary_input_1": nov_bank},
+        expected_file=nov_gold,
+        out_dir=tmp_path / "run_holdout_nov",
+        period="2026-11",
+        expected_rejected_keys=["HD-2026-201", "HD-2026-204", "HD-2026-205", "HD-2026-206", "HD-2026-207"],
+        expected_rejection_reasons={
+            "HD-2026-201": "AUTO_DEDUP",
+            "HD-2026-204": "AUTO_PERIOD_WINDOW",
+            "HD-2026-205": "AUTO_EXCLUDE_TRANG_THAI",
+            "HD-2026-206": "AUTO_DECIMAL_EQUATION",
+            "HD-2026-207": "AUTO_MATCH_SECONDARY_INPUT_1",
+        },
+        expected_matched_secondary_pairs={"HD-2026-202": "1"},
+    )
+    assert holdout["ok"] is True
+    assert holdout["rejected_keys_match"] is True
+    assert holdout["rejection_reasons_match"] is True
+    assert holdout["matched_pairs_match"] is True
+    assert holdout["xlsx_formulas_verified"] is True
+    assert holdout["gold_comparison"]["actual_totals"] == {"subtotal": "40000000", "vat": "4000000", "total": "44000000"}
+
+    # Same-second second Holdout call MUST NOT crash SQLite PK!
+    holdout2 = verify_holdout_period(
+        wf_root, "vat-holdout-prod",
+        inputs={"primary_input": nov_inv, "secondary_input_1": nov_bank},
+        expected_file=nov_gold, out_dir=tmp_path / "run_holdout_nov2", period="2026-11",
+        expected_rejected_keys=["HD-2026-201", "HD-2026-204", "HD-2026-205", "HD-2026-206", "HD-2026-207"],
+    )
+    assert holdout2["ok"] is True and holdout2["holdout_receipt"]["verification_id"] != holdout["holdout_receipt"]["verification_id"]
+
+    # C. Promote to PRODUCTION_VERIFIED -> unpack ONLY shareable .zip into a FRESH workspace (ZERO vault/!) -> passes Month-11 standalone!
+    cid_pr, tok_pr = _sign_bp_approval(wf_root, "vat-holdout-prod", r_oct["blueprint_sha256"], export_mode="production")
+    prod_conf = confirm_and_package_blueprint(
+        wf_root, "vat-holdout-prod", approved=True, expected_blueprint_sha256=r_oct["blueprint_sha256"],
+        export_mode="production", approved_by="chief_accountant_tu",
+        challenge_id=cid_pr, approval_token=tok_pr, package=True,
+    )
+    assert prod_conf["ok"] is True and prod_conf["verification_tier"] == "PRODUCTION_VERIFIED"
+    fresh_root = tmp_path / "fresh_unpacked_workflows"
+    with zipfile.ZipFile(Path(prod_conf["package"]["zip_path"]), "r") as zf:
+        zf.extractall(fresh_root)
+    assert not (fresh_root / "vat-holdout-prod" / "vault").exists()
+    fresh_run = run_workflow(
+        fresh_root, "vat-holdout-prod",
+        inputs={"primary_input": nov_inv, "secondary_input_1": nov_bank},
+        out_dir=tmp_path / "run_from_clean_zip",
+        period="2026-11",
         strict_truth_gate=True,
     )
-    assert local_run["ok"] is True and local_run["accepted_rows"] == 3 and local_run["ai_review_queue_count"] == 0
+    assert fresh_run["ok"] is True and fresh_run["accepted_rows"] == 3 and fresh_run["ai_review_queue_count"] == 0
+
+    # D. Anti-contamination guard: a failed Holdout period CANNOT be re-used after editing rules!
+    ledger_p2 = ApprovalLedger(wf_root / "vat-holdout-prod" / "vault" / "approvals.sqlite")
+    ledger_p2.record_holdout_verification(
+        workflow="vat-holdout-prod", blueprint_sha256="old_failed_sha_" + "0" * 49,
+        holdout_period="2026-12", passed=False, cells_matched=0, cells_checked=10, summary={},
+    )
+    with pytest.raises(RuntimeError, match="HOLDOUT_PERIOD_CONTAMINATED"):
+        verify_holdout_period(
+            wf_root, "vat-holdout-prod",
+            inputs={"primary_input": nov_inv, "secondary_input_1": nov_bank},
+            expected_file=nov_gold, out_dir=tmp_path / "run_contam", period="2026-12",
+            expected_rejected_keys=[],
+        )
+
+    # E. Explicit 1:n split-payment, n:1 batch-payment & valid_unpaid routing proofs!
+    inv_1n = [{"_source_row": "1", "so_hd": "HD-SPLIT-1", "tong_tien": "27500000"}]
+    bank_1n_ok = [{"tham_chieu": "HD-SPLIT-1", "so_tien_ck": "15000000"}, {"tham_chieu": "HD-SPLIT-1", "so_tien_ck": "12500000"}]
+    bank_1n_short = [{"tham_chieu": "HD-SPLIT-1", "so_tien_ck": "15000000"}, {"tham_chieu": "HD-SPLIT-1", "so_tien_ck": "12499999"}]
+    rule_1n = [{
+        "id": "BANK_1N", "type": "threshold_requires_match", "amount_column": "tong_tien",
+        "threshold": "20000000", "secondary_source": "bank", "secondary_amount_column": "so_tien_ck",
+        "primary_ref_column": "so_hd", "secondary_ref_column": "tham_chieu", "allow_one_to_many": True,
+    }]
+    acc_ok, rej_ok, _ = apply_filter_rules(inv_1n, rule_1n, secondary_sources={"bank": bank_1n_ok})
+    assert len(acc_ok) == 1 and len(rej_ok) == 0 and acc_ok[0]["_matched_secondary_mode"] == "1:n"
+    acc_bad, rej_bad, _ = apply_filter_rules(inv_1n, rule_1n, secondary_sources={"bank": bank_1n_short})
+    assert len(acc_bad) == 0 and len(rej_bad) == 1
+
+    inv_n1 = [
+        {"_source_row": "1", "so_hd": "HD-B1", "tong_tien": "22000000", "pay_terms": "PAID"},
+        {"_source_row": "2", "so_hd": "HD-B2", "tong_tien": "25000000", "pay_terms": "PAID"},
+        {"_source_row": "3", "so_hd": "HD-UNP", "tong_tien": "30000000", "pay_terms": "DEFERRED_NET30"},
+    ]
+    bank_n1 = [{"tham_chieu": "BATCH TT HD-B1 VA HD-B2", "so_tien_ck": "47000000"}]
+    rule_n1 = [{
+        "id": "BANK_N1", "type": "threshold_requires_match", "amount_column": "tong_tien",
+        "threshold": "20000000", "secondary_source": "bank", "secondary_amount_column": "so_tien_ck",
+        "primary_ref_column": "so_hd", "secondary_ref_column": "tham_chieu",
+        "allow_many_to_one": True, "valid_unpaid_status_column": "pay_terms", "valid_unpaid_values": ["DEFERRED_NET30"],
+    }]
+    acc_n1, rej_n1, _ = apply_filter_rules(inv_n1, rule_n1, secondary_sources={"bank": bank_n1})
+    assert len(acc_n1) == 3 and len(rej_n1) == 0
+    assert acc_n1[0]["_matched_secondary_mode"] == "n:1"
+    assert acc_n1[2]["payment_status"] == "VALID_UNPAID"
+
+
+def _write_minimal_text_pdf(path: Path, lines: list[str]) -> Path:
+    """Write a valid minimal PDF 1.4 file with an embedded text layer (zero external deps)."""
+    ops = ["BT", "/F1 14 Tf", "50 750 Td"]
+    for i, ln in enumerate(lines):
+        esc = ln.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        if i > 0:
+            ops.append("0 -22 Td")
+        ops.append(f"({esc}) Tj")
+    ops.append("ET")
+    stream = "\n".join(ops).encode("latin-1")
+    objs = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+        f"4 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"\nendstream\nendobj\n",
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objs:
+        offsets.append(len(out))
+        out.extend(obj)
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+    path.write_bytes(bytes(out))
+    return path
+
+
+def _write_hybrid_2page_pdf(path: Path, page1_lines: list[str]) -> Path:
+    """Write a valid 2-page hybrid PDF: Page 1 has text layer, Page 2 is an image-only scan (no BT..ET)."""
+    ops = ["BT", "/F1 14 Tf", "50 750 Td"]
+    for i, ln in enumerate(page1_lines):
+        esc = ln.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        if i > 0:
+            ops.append("0 -22 Td")
+        ops.append(f"({esc}) Tj")
+    ops.append("ET")
+    s1 = "\n".join(ops).encode("latin-1")
+    s2 = b"q 200 0 0 100 50 600 cm Q"  # Page 2 graphics/scan stream without text operators
+    objs = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+        f"4 0 obj\n<< /Length {len(s1)} >>\nstream\n".encode("ascii") + s1 + b"\nendstream\nendobj\n",
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        b"6 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 7 0 R >>\nendobj\n",
+        f"7 0 obj\n<< /Length {len(s2)} >>\nstream\n".encode("ascii") + s2 + b"\nendstream\nendobj\n",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objs:
+        offsets.append(len(out))
+        out.extend(obj)
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+    path.write_bytes(bytes(out))
+    return path
+
+
+def test_v32_phase3_local_pdf_ocr_staging_and_trusted_zero_cli_companion(tmp_path: Path) -> None:
+    """Phase 3 (25 pts): Real text PDF, hybrid 2-page PDF, vn_eu 0.095 OCR fix, human edit re-digest, live Apple Vision & full LocalWorkflowCompanion E2E."""
+    import platform
+    import shutil
+    from decimal import Decimal
+    from kintsugi.workflow_base import (
+        LocalWorkflowCompanion,
+        apply_ocr_human_edits,
+        assess_workflow_intake,
+        detect_local_ocr_capabilities,
+        extract_document_local,
+        extract_pdf_text_local,
+        stage_ocr_table,
+        validate_ocr_extracted_rows,
+    )
+
+    caps = detect_local_ocr_capabilities()
+    assert caps["offline_only"] is True and caps["has_pdf_text_extractor"] is True
+
+    # 1. Real text-layer PDF + Hybrid 2-page PDF (page 1 text, page 2 scan) detection!
+    text_pdf = _write_minimal_text_pdf(
+        tmp_path / "invoice_text_layer.pdf",
+        ["INVOICE HD-2026-901", "SUBTOTAL 10000000", "VAT 1000000", "TOTAL 11000000"],
+    )
+    pdf_res = extract_document_local(text_pdf)
+    assert pdf_res["ok"] is True and pdf_res["status"] == "PDF_TEXT_LAYER_EXTRACTED"
+    assert "HD-2026-901" in pdf_res["raw_text"]
+
+    hybrid_pdf = _write_hybrid_2page_pdf(tmp_path / "invoice_hybrid_2p.pdf", ["PAGE 1 TEXT HD-902"])
+    hyb_res = extract_pdf_text_local(hybrid_pdf)
+    assert hyb_res["ok"] is False and hyb_res["status"] == "HYBRID_PDF_NEEDS_OCR"
+    assert hyb_res["is_hybrid_pdf"] is True and hyb_res["pages_without_text"] == [2]
+
+    # 2. P0 Regression: Blurry 9.5% confidence ("0.095") under `vn_eu` MUST BE FLAGGED (NEVER 0.95 PASS!), and valid "0.985" MUST PASS!
+    ocr_rows = [
+        {"invoice_no": "HD-OCR-01", "subtotal": "10.000.000", "vat": "1.000.000", "total": "11.000.000", "_ocr_confidence": "0.985", "_ocr_field_confidences": {"invoice_no": "0.99", "total": "0.99"}},
+        {"invoice_no": "HD-OCR-02", "subtotal": "5.000.000", "vat": "500.000", "total": "5.500.000", "_ocr_confidence": "0.095", "_ocr_field_confidences": {"invoice_no": "0.095", "total": "0.99"}},
+        {"invoice_no": "HD-OCR-03", "subtotal": "10.000.000", "vat": "1.000.000", "total": "11.000.001", "_ocr_confidence": "0.99", "_ocr_field_confidences": {"invoice_no": "0.99", "total": "0.99"}},
+        {"invoice_no": "HD-OCR-04", "subtotal": "2.000.000", "vat": "200.000", "total": "", "_ocr_confidence": "0.98", "_ocr_field_confidences": {"invoice_no": "0.98", "total": "0.98"}},
+    ]
+    staged = stage_ocr_table(
+        ocr_rows, source_file="scan_batch.pdf", engine="macos_vision_offline",
+        min_confidence=Decimal("0.95"), field_min_confidences={"invoice_no": Decimal("0.95"), "total": Decimal("0.98")},
+        equation=(["subtotal", "vat"], "total"), required_fields=["invoice_no", "subtotal", "vat", "total"],
+        duplicate_key_column="invoice_no", locale_number_format="vn_eu",
+    )
+    assert staged["ok"] is False and staged["can_export"] is False and staged["status"] == "NEEDS_OCR_HUMAN_CHECK"
+    assert staged["verified_count"] == 1 and staged["flagged_count"] == 3
+    orig_staging_digest = staged["staging_digest"]
+    row2 = next(r for r in staged["rows"] if r["invoice_no"] == "HD-OCR-02")
+    assert "low_ocr_confidence:0.095<0.95" in row2["_ocr_flags"]
+
+    # AI/bot CANNOT edit OCR rows; human reviewer edits red rows -> exact recalc -> brand-new staging_digest -> can_export=True!
+    with pytest.raises(PermissionError, match="UNAUTHORIZED_OCR_EDITOR"):
+        apply_ocr_human_edits(staged, {"OCR-R002": {"invoice_no": "HD-OCR-02"}}, edited_by="assistant")
+
+    fixed_staged = apply_ocr_human_edits(
+        staged,
+        {
+            "OCR-R002": {"invoice_no": "HD-OCR-02"},
+            "OCR-R003": {"total": "11.000.000"},
+            "OCR-R004": {"total": "2.200.000"},
+        },
+        edited_by="chief_accountant_tu",
+        confirm_unchanged_fields={"OCR-R002": ["subtotal", "vat", "total"]},
+    )
+    assert fixed_staged["ok"] is True and fixed_staged["can_export"] is True and fixed_staged["flagged_count"] == 0
+    assert fixed_staged["staging_digest"] != orig_staging_digest
+
+    # 3. Live wired `assess_workflow_intake(..., extract_media_local=True)` writes local 0600 OCR staging!
+    media_dir = tmp_path / "media_intake"
+    media_dir.mkdir()
+    shutil.copy2(text_pdf, media_dir / "inv.pdf")
+    r_med = assess_workflow_intake(tmp_path / "wf_med", "ocr-wired", folder=media_dir, extract_media_local=True)
+    assert r_med["ok"] is False and r_med["status"] == "NEEDS_OCR_HUMAN_CHECK"
+    assert r_med["ocr_extraction_summary"][0]["status"] == "PDF_TEXT_LAYER_EXTRACTED"
+    assert Path(r_med["ocr_staging_path"]).is_file()
+
+    # 4. Live macOS Apple Vision offline OCR on BOTH crisp PNG AND Gaussian-blurred PNG (when on macOS with Swift)
+    if platform.system() == "Darwin" and shutil.which("swift"):
+        from kintsugi.workflow_base import extract_image_text_local
+        png_crisp = tmp_path / "real_invoice_crisp.png"
+        png_blur = tmp_path / "real_invoice_blur.png"
+        render_swift = tmp_path / "render_crisp_and_blur.swift"
+        render_swift.write_text(
+            'import AppKit\nimport CoreImage\n'
+            'let img = NSImage(size: NSSize(width: 900, height: 320))\n'
+            'img.lockFocus()\nNSColor.white.setFill()\nNSRect(x: 0, y: 0, width: 900, height: 320).fill()\n'
+            'let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.boldSystemFont(ofSize: 36), .foregroundColor: NSColor.black]\n'
+            '("INVOICE HD-2026-999" as NSString).draw(at: NSPoint(x: 40, y: 220), withAttributes: attrs)\n'
+            '("TOTAL 11000000 VND" as NSString).draw(at: NSPoint(x: 40, y: 120), withAttributes: attrs)\n'
+            'img.unlockFocus()\n'
+            'if let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) {\n'
+            f'    try! png.write(to: URL(fileURLWithPath: "{png_crisp}"))\n'
+            '}\n'
+            'let bimg = NSImage(size: NSSize(width: 600, height: 180))\n'
+            'bimg.lockFocus()\nNSColor.white.setFill()\nNSRect(x: 0, y: 0, width: 600, height: 180).fill()\n'
+            'let battrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 14), .foregroundColor: NSColor(white: 0.72, alpha: 1.0)]\n'
+            '("INVOICE HD-2026-999" as NSString).draw(at: NSPoint(x: 30, y: 110), withAttributes: battrs)\n'
+            '("TOTAL 11000000 VND" as NSString).draw(at: NSPoint(x: 30, y: 60), withAttributes: battrs)\n'
+            'bimg.unlockFocus()\n'
+            'if let tiff = bimg.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) {\n'
+            '    if let ci = CIImage(data: png), let f = CIFilter(name: "CIGaussianBlur") {\n'
+            '        f.setValue(ci, forKey: kCIInputImageKey)\n        f.setValue(5.5, forKey: kCIInputRadiusKey)\n'
+            '        let ctx = CIContext()\n'
+            '        if let outImg = f.outputImage?.cropped(to: ci.extent), let cg = ctx.createCGImage(outImg, from: ci.extent) {\n'
+            '            let brep = NSBitmapImageRep(cgImage: cg)\n'
+            '            if let bpng = brep.representation(using: .png, properties: [:]) {\n'
+            f'                try! bpng.write(to: URL(fileURLWithPath: "{png_blur}"))\n'
+            '            }\n        }\n    }\n}\n',
+            encoding="utf-8",
+        )
+        subprocess.run([shutil.which("swift"), str(render_swift)], check=True, timeout=30)
+        vis_ok = extract_image_text_local(png_crisp)
+        assert vis_ok["ok"] is True and vis_ok["engine"] == "macos_vision_offline"
+        assert "HD-2026-999" in vis_ok["raw_text"] and isinstance(vis_ok["min_confidence"], str)
+        vis_blur = extract_image_text_local(png_blur)
+        assert isinstance(vis_blur["min_confidence"], str)
+        # Heavily blurred image either fails recognition or drops confidence cleanly!
+        assert (not vis_blur["ok"]) or ("HD-2026-999" not in vis_blur["raw_text"]) or (Decimal(vis_blur["min_confidence"]) < Decimal("0.95"))
+
+    # 5. Full Trusted Local Zero-CLI Companion E2E (`LocalWorkflowCompanion`)!
+    dropzone = tmp_path / "local_dropzone"
+    dropzone.mkdir()
+    oct_src = _create_historical_oct_folder(dropzone / "oct")
+    comp = LocalWorkflowCompanion(
+        workflows_root=tmp_path / "companion_wfs",
+        dropzone_root=dropzone,
+        authenticated_user="chief_accountant_tu",
+        allowed_approvers=["chief_accountant_tu"],
+        language="vi",
+    )
+    # Reject cloud URLs & path escapes outside local dropzone!
+    with pytest.raises(PermissionError, match="CLOUD_UPLOAD_URL_REJECTED"):
+        comp.drop_files_and_check(session_id="sess-1", workflow_name="vat-comp", dropped_files=["https://cloud.example/inv.xml"])
+
+    # Turn 1: User drops only invoices -> halts asking for output/bank in Vietnamese!
+    t1 = comp.drop_files_and_check(session_id="sess-1", workflow_name="vat-comp", dropped_files=[oct_src / "hoa_don_thang_10.xml"])
+    assert t1["intake_result"]["ok"] is False and "MISSING_OUTPUT_TEMPLATE" in t1["intake_result"]["missing_codes"]
+
+    # Turn 2: User adds bank + output -> SAME session resumes -> READY_FOR_USER_CONFIRMATION!
+    t2 = comp.drop_files_and_check(
+        session_id="sess-1", workflow_name="vat-comp",
+        dropped_files=[oct_src / "sao_ke_ngan_hang.csv", oct_src / "bao_cao_vat_thang_10_final.xlsx"],
+    )
+    assert t2["intake_result"]["ok"] is True and t2["intake_result"]["status"] == "READY_FOR_USER_CONFIRMATION"
+
+    # Turn 3: Trusted UI button 'Xác nhận bản này' (staging_replay) -> blind Holdout on unseen Nov vendors -> production confirm!
+    c_st = comp.confirm_workflow_ui(session_id="sess-1", workflow_name="vat-comp", export_mode="staging_replay")
+    assert c_st["ok"] is True and c_st["status"] == "STAGING_REPLAY_READY"
+
+    nov_dz = dropzone / "nov"
+    nov_dz.mkdir()
+    n_inv = write_csv(nov_dz / "inv_t11.csv", ["so_hd", "ngay_hd", "ten_ncc", "mst", "stk", "noi_dung", "trang_thai", "tien_hang", "tien_thue", "tong_tien"], [
+        {"so_hd": "HD-N1", "ngay_hd": "2026-11-05", "ten_ncc": "Cong Ty Moi 1", "mst": "0109998887", "stk": "1903999888777", "noi_dung": "Thue server T11", "trang_thai": "HOP_LE", "tien_hang": "10000000", "tien_thue": "1000000", "tong_tien": "11000000"},
+    ])
+    n_bnk = write_csv(nov_dz / "bank_t11.csv", ["ma_gd", "ngay_gd", "tham_chieu", "doi_tac", "so_tien_ck"], [
+        {"ma_gd": "CK-N1", "ngay_gd": "2026-11-06", "tham_chieu": "HD-N1", "doi_tac": "Cong Ty Moi 1", "so_tien_ck": "11000000"},
+    ])
+    n_gld = write_xlsx(nov_dz / "gold_t11.xlsx", [("VAT_Report",
+        ["invoice_no", "issue_date", "vendor_name", "tax_id", "account_code", "subtotal", "vat", "total"],
+        [{"invoice_no": "HD-N1", "issue_date": "2026-11-05", "vendor_name": "Cong Ty Moi 1", "tax_id": "0109998887", "account_code": "6427", "subtotal": "10000000", "vat": "1000000", "total": "11000000"}],
+        ["subtotal", "vat", "total"])])
+
+    h_comp = comp.run_holdout_ui(
+        workflow_name="vat-comp", inputs={"primary_input": n_inv, "secondary_input_1": n_bnk},
+        expected_file=n_gld, out_dir=tmp_path / "comp_hld", period="2026-11", expected_rejected_keys=[],
+    )
+    assert h_comp["ok"] is True
+
+    c_prod = comp.confirm_workflow_ui(session_id="sess-1", workflow_name="vat-comp", export_mode="production", package=True)
+    assert c_prod["ok"] is True and c_prod["verification_tier"] == "PRODUCTION_VERIFIED"
+
+    # Turn 4: Two-phase Period Close (preview -> HMAC finalize `CLS-*`) + role-gated downloads!
+    close_dir = tmp_path / "comp_close_t11"
+    fin = comp.preview_and_finalize_period_ui(
+        workflow_name="vat-comp", inputs={"primary_input": n_inv, "secondary_input_1": n_bnk},
+        out_dir=close_dir, period="2026-11", user_clicked_finalize=True,
+    )
+    assert fin["stage"] == "FINALIZED_FOR_BOOK_CLOSING"
+    assert fin["final"]["release_status"] == "FINALIZED_FOR_BOOK_CLOSING"
+    assert fin["final"]["period_close_receipt"]["close_id"].startswith("CLS-")
+
+    # Unauthorized user CANNOT download internal report, authorized owner downloads both cleanly!
+    with pytest.raises(PermissionError, match="UNAUTHORIZED_INTERNAL_REPORT_DOWNLOAD"):
+        comp.download_artifact(kind="internal_report", workflow_name="vat-comp", run_out_dir=close_dir, period="2026-11", requester="unauthorized_guest")
+    rep_dl = comp.download_artifact(kind="internal_report", workflow_name="vat-comp", run_out_dir=close_dir, period="2026-11", requester="chief_accountant_tu")
+    zip_dl = comp.download_artifact(kind="shareable_zip", workflow_name="vat-comp", requester="anyone")
+    assert rep_dl.is_file() and zip_dl.is_file()
+
+
+def test_v32_round4c_all_p0_p1_p2_hardening_locks(tmp_path: Path) -> None:
+    """Comprehensive Round-4C regression suite locking every P0, P1 & P2 audit finding closed."""
+    import datetime as _dt
+    import zlib
+    from decimal import Decimal
+    from kintsugi.mcp_server import KintsugiMCPServer
+    from kintsugi.workflow_base import (
+        WORKFLOW_BASE_VERSION,
+        ApprovalLedger,
+        LocalWorkflowCompanion,
+        apply_classification_and_scars,
+        apply_filter_rules,
+        apply_ocr_human_edits,
+        export_verified_ocr_csv,
+        extract_pdf_text_local,
+        ocr_result_to_staging_rows,
+        scan_text_for_inline_pii,
+        stage_ocr_table,
+        validate_ocr_extracted_rows,
+        verify_holdout_period,
+        verify_xlsx_sum_formulas,
+    )
+    from kintsugi.workflow_base.engine import _parse_date_flex
+
+    assert WORKFLOW_BASE_VERSION == "3.2.0"
+
+    # 1. P0-1: Real Vietnamese Unicode diacritics auto-learn & match 100% in engine!
+    vn_dir = tmp_path / "vn_unicode_hist"
+    vn_dir.mkdir()
+    write_csv(
+        vn_dir / "hoa_don_vn.csv",
+        ["so_hd", "ngay_hd", "ten_ncc", "noi_dung", "tien_hang", "tien_thue", "tong_tien"],
+        [
+            {"so_hd": "VN-01", "ngay_hd": "2026-10-05", "ten_ncc": "Công ty Phần Mềm Việt", "noi_dung": "Thuê máy chủ đám mây tháng 10", "tien_hang": "10000000", "tien_thue": "1000000", "tong_tien": "11000000"},
+            {"so_hd": "VN-02", "ngay_hd": "2026-10-12", "ten_ncc": "Công ty Thiết Bị Hồng Hà", "noi_dung": "Mua máy in văn phòng", "tien_hang": "8000000", "tien_thue": "800000", "tong_tien": "8800000"},
+            {"so_hd": "VN-03", "ngay_hd": "2026-10-18", "ten_ncc": "Công ty Luật Đông Á", "noi_dung": "Dịch vụ tư vấn pháp lý", "tien_hang": "5000000", "tien_thue": "500000", "tong_tien": "5500000"},
+        ],
+    )
+    write_xlsx(
+        vn_dir / "bao_cao_vn_final.xlsx",
+        [("VAT_VN", ["invoice_no", "issue_date", "vendor_name", "account_code", "subtotal", "vat", "total"], [
+            {"invoice_no": "VN-01", "issue_date": "2026-10-05", "vendor_name": "Công ty Phần Mềm Việt", "account_code": "6427", "subtotal": "10000000", "vat": "1000000", "total": "11000000"},
+            {"invoice_no": "VN-02", "issue_date": "2026-10-12", "vendor_name": "Công ty Thiết Bị Hồng Hà", "account_code": "1531", "subtotal": "8000000", "vat": "800000", "total": "8800000"},
+            {"invoice_no": "VN-03", "issue_date": "2026-10-18", "vendor_name": "Công ty Luật Đông Á", "account_code": "6428", "subtotal": "5000000", "vat": "500000", "total": "5500000"},
+        ], ["subtotal", "vat", "total"])],
+    )
+    d_vn = discover_workflow_from_folder(tmp_path / "wf_vn", "vn-unicode", vn_dir, domain="accounting")
+    assert d_vn["ok"] is True and d_vn["backtest"]["gold_comparison"]["status"] == "GOLD_MATCH_100"
+    assert d_vn["backtest"]["gold_comparison"]["cell_accuracy_pct"] == 100.0
+
+    # 2. P0-2: OCR `_edited_by` spoofing blocked + empty/partial edits cannot clear unreviewed low-conf fields!
+    ver_spoof, flag_spoof = validate_ocr_extracted_rows(
+        [{"invoice_no": "HD-01", "total": "100", "_ocr_confidence": "0.05", "_ocr_field_confidences": {"invoice_no": "0.05", "total": "0.05"}, "_edited_by": "assistant"}],
+        min_confidence=Decimal("0.95"), field_min_confidences={"invoice_no": Decimal("0.95"), "total": Decimal("0.95")},
+    )
+    assert len(ver_spoof) == 0 and len(flag_spoof) == 1
+    assert "unauthorized_ocr_editor" in str(flag_spoof[0].get("_ocr_flags", ""))
+
+    st_2f = stage_ocr_table(
+        [{"invoice_no": "HD-01", "subtotal": "100", "vat": "10", "total": "110", "_ocr_confidence": "0.05", "_ocr_field_confidences": {"invoice_no": "0.05", "total": "0.05"}}],
+        source_file="scan.pdf", engine="macos_vision_offline",
+        min_confidence=Decimal("0.95"), field_min_confidences={"invoice_no": Decimal("0.95"), "total": Decimal("0.95")},
+        equation=(["subtotal", "vat"], "total"), required_fields=["invoice_no", "subtotal", "vat", "total"],
+    )
+    assert st_2f["rows"][0]["normalized_values"]["total"] == "110"
+    with pytest.raises(ValueError, match="EMPTY_OCR_HUMAN_EDIT_REJECTED"):
+        apply_ocr_human_edits(st_2f, {"OCR-R001": {}}, edited_by="chief_tu")
+    # Partial edit of ONLY invoice_no (or invoice_no + total) MUST keep blurry row flagged until ALL required fields verified!
+    partial = apply_ocr_human_edits(st_2f, {"OCR-R001": {"invoice_no": "HD-01-FIX"}}, edited_by="chief_tu")
+    assert partial["ok"] is False and partial["can_export"] is False
+    partial2 = apply_ocr_human_edits(partial, {"OCR-R001": {}}, edited_by="chief_tu", confirm_unchanged_fields={"OCR-R001": ["total"]})
+    assert partial2["ok"] is False and partial2["can_export"] is False
+    # Confirming remaining required monetary fields unlocks export cleanly -> verified CSV export passes!
+    full_ok = apply_ocr_human_edits(partial2, {"OCR-R001": {}}, edited_by="chief_tu", confirm_unchanged_fields={"OCR-R001": ["subtotal", "vat"]})
+    assert full_ok["ok"] is True and full_ok["can_export"] is True
+    exp_csv = export_verified_ocr_csv(full_ok, tmp_path / "ocr_verified.csv", mode_0600=True)
+    assert exp_csv["ok"] is True and Path(exp_csv["csv_path"]).is_file()
+
+    # 3. P1-1: MCP `profile="workflow"` blocks non-workflow tools/call, dev prompts & dev resources!
+    srv = KintsugiMCPServer(tmp_path / "scars.json", profile="workflow")
+    tools_listed = srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})["result"]["tools"]
+    assert len(tools_listed) == 5
+    bad_call = srv.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "kintsugi_scan_code", "arguments": {"code": "x=1"}}})
+    assert bad_call["result"]["isError"] is True and "TOOL_NOT_ENABLED_IN_PROFILE" in bad_call["result"]["content"][0]["text"]
+    prompts_listed = srv.handle_request({"jsonrpc": "2.0", "id": 3, "method": "prompts/list", "params": {}})["result"]["prompts"]
+    assert all(p["name"] != "kintsugi-audit-code" for p in prompts_listed)
+    res_listed = srv.handle_request({"jsonrpc": "2.0", "id": 4, "method": "resources/list", "params": {}})["result"]["resources"]
+    assert res_listed == []
+
+    # 4. P1-2 + P2-1: Decimal parser strictness & 10-digit threshold DLP non-false-positive!
+    assert parse_decimal_strict("0,095", locale="auto") == Decimal("0.095")
+    with pytest.raises(ValueError):
+        parse_decimal_strict("1,234.56", locale="vn_eu")
+    with pytest.raises(ValueError):
+        parse_decimal_strict("1,25", locale="us")
+    with pytest.raises(ValueError, match="INVALID_ACCOUNTING_PARENS"):
+        parse_decimal_strict("(-1000)")
+    assert scan_text_for_inline_pii('{"threshold": "1000000000"}') == []
+    assert any(cat == "TAX_ID" for cat, _ in scan_text_for_inline_pii("MST 0101234567"))
+
+    # 5. P1-3 + P2-4 + ChatGPT Dot P0: read_records preserves "Cong Ty ..." & horizontal SUM; write_xlsx preserves non-money strings & strips XML ctrl chars; verify_xlsx_sum_formulas catches text/tampered cache!
+    vn_xlsx = write_xlsx(
+        tmp_path / "vn_cells.xlsx",
+        [("Data", ["vendor", "lot", "contact", "price_note", "subtotal", "vat", "total"], [
+            {"vendor": "Cong Ty Cloud Viet", "lot": "00123", "contact": "+84 912 345 678", "price_note": "100 USD\x00\x07", "subtotal": "1.000.000", "vat": "100.000", "total": "1.100.000"},
+        ], ["subtotal", "vat", "total"])],
+        locale_number_format="vn_eu",
+        mode_0600=True,
+    )
+    if os.name == "posix":
+        assert stat.S_IMODE(os.stat(vn_xlsx).st_mode) == 0o600
+    with zipfile.ZipFile(vn_xlsx, "r") as zf:
+        sxml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+    assert ">00123<" in sxml and "+84 912 345 678" in sxml and "100 USD" in sxml and "\x00" not in sxml
+    v_ok = verify_xlsx_sum_formulas(
+        vn_xlsx, sheet_name="Data",
+        expected_headers=["vendor", "lot", "contact", "price_note", "subtotal", "vat", "total"],
+        expected_sum_columns=["subtotal", "vat", "total"], expected_row_count=1,
+        expected_totals={"subtotal": "1000000", "vat": "100000", "total": "1100000"},
+    )
+    assert v_ok["ok"] is True
+
+    # Tampered cached total `<v>` MUST fail verify_xlsx_sum_formulas!
+    tampered_xlsx = tmp_path / "tampered_sum.xlsx"
+    with zipfile.ZipFile(vn_xlsx, "r") as zin, zipfile.ZipFile(tampered_xlsx, "w") as zout:
+        for item in zin.infolist():
+            body = zin.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                body = body.replace(b"<f>SUM(G2:G2)</f><v>1100000</v>", b"<f>SUM(G2:G2)</f><v>9999999</v>")
+            zout.writestr(item, body)
+    v_bad = verify_xlsx_sum_formulas(
+        tampered_xlsx, sheet_name="Data",
+        expected_headers=["vendor", "lot", "contact", "price_note", "subtotal", "vat", "total"],
+        expected_sum_columns=["subtotal", "vat", "total"], expected_row_count=1,
+    )
+    assert v_bad["ok"] is False
+
+    # Horizontal SUM on last row + "Cong Ty ..." MUST NOT be skipped by read_records!
+    horiz_xlsx = tmp_path / "horiz_sum.xlsx"
+    with zipfile.ZipFile(vn_xlsx, "r") as zin, zipfile.ZipFile(horiz_xlsx, "w") as zout:
+        for item in zin.infolist():
+            body = zin.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                body = (
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                    '<row r="1"><c r="A1" t="inlineStr"><is><t>vendor</t></is></c><c r="B1" t="inlineStr"><is><t>a</t></is></c><c r="C1" t="inlineStr"><is><t>b</t></is></c><c r="D1" t="inlineStr"><is><t>tot</t></is></c></row>'
+                    '<row r="2"><c r="A2" t="inlineStr"><is><t>Cong Ty Cloud Viet</t></is></c><c r="B2"><v>100</v></c><c r="C2"><v>10</v></c><c r="D2"><f>SUM(B2:C2)</f><v>110</v></c></row>'
+                    '</sheetData></worksheet>'
+                ).encode("utf-8")
+            zout.writestr(item, body)
+    _, h_rows, _ = read_records(horiz_xlsx)
+    assert len(h_rows) == 1 and h_rows[0]["vendor"] == "Cong Ty Cloud Viet" and h_rows[0]["tot"] == "110"
+
+    # 6. P1-8 + P2-4: Python 3.9+ ISO timestamps, n:1 below-threshold batch, 1:n exact+narrative split, multi-currency guard!
+    for ts in ("2026-10-31T18:30:00Z", "2026-10-31 18:30:00Z", "2026-10-31 18:30:00+00:00", "2026-10-31T18:30:00+0000", "2026-10-31T18:30:00.5Z"):
+        assert _parse_date_flex(ts, tz_offset_hours=7) == _dt.date(2026, 11, 1)
+
+    kept_batch, rej_batch, _ = apply_filter_rules(
+        [
+            {"so_hd": "HD-BIG", "tong_tien": "25000000", "currency": "VND"},
+            {"so_hd": "HD-SMALL", "tong_tien": "15000000", "currency": "VND"},
+            {"so_hd": "HD-SPLIT", "tong_tien": "27500000", "currency": "VND"},
+            {"so_hd": "HD-USD-TRAP", "tong_tien": "25000000", "currency": "USD"},
+        ],
+        [{
+            "id": "F_RECON", "type": "threshold_requires_match", "amount_column": "tong_tien", "threshold": "20000000",
+            "secondary_source": "bank", "secondary_amount_column": "so_tien_ck",
+            "primary_ref_column": "so_hd", "secondary_ref_column": "tham_chieu",
+            "currency_column": "currency", "allow_narrative_ref_match": True, "allow_one_to_many": True, "allow_many_to_one": True,
+        }],
+        secondary_sources={"bank": [
+            {"tham_chieu": "BATCH TT HD-BIG VA HD-SMALL", "so_tien_ck": "40000000", "currency": "VND"},
+            {"tham_chieu": "HD-SPLIT", "so_tien_ck": "15000000", "currency": "VND"},
+            {"tham_chieu": "TT DOT 2 HD-SPLIT", "so_tien_ck": "12500000", "currency": "VND"},
+            {"tham_chieu": "HD-USD-TRAP", "so_tien_ck": "25000000", "currency": "VND"},
+        ]},
+    )
+    assert {r["so_hd"] for r in kept_batch} == {"HD-BIG", "HD-SMALL", "HD-SPLIT"}
+    assert [r["so_hd"] for r in rej_batch] == ["HD-USD-TRAP"]
+
+    # 7. P1-7: Multi-keyword contains_any + vn_eu discovery!
+    mk_dir = tmp_path / "mk_hist"
+    mk_dir.mkdir()
+    write_csv(mk_dir / "inv.csv", ["so_hd", "noi_dung", "tong_tien"], [
+        {"so_hd": "M1", "noi_dung": "Cloud server hosting", "tong_tien": "500.000"},
+        {"so_hd": "M2", "noi_dung": "AWS domain renewal", "tong_tien": "300.000"},
+        {"so_hd": "M3", "noi_dung": "Office printer purchase", "tong_tien": "200.000"},
+    ])
+    write_xlsx(mk_dir / "out_final.xlsx", [("Out", ["invoice_no", "account_code", "total"], [
+        {"invoice_no": "M1", "account_code": "6427", "total": "500000"},
+        {"invoice_no": "M2", "account_code": "6427", "total": "300000"},
+        {"invoice_no": "M3", "account_code": "1531", "total": "200000"},
+    ], ["total"])])
+    d_mk = discover_workflow_from_folder(tmp_path / "wf_mk", "mk-vn-eu", mk_dir, locale_number_format="vn_eu")
+    assert d_mk["ok"] is True and d_mk["backtest"]["gold_comparison"]["status"] == "GOLD_MATCH_100"
+
+    # 8. ChatGPT Dot P0 (Active Period-Close uniqueness + Reopen) & P2-2 (short/bad key rejected)!
+    led = ApprovalLedger(tmp_path / "vault_led" / "approvals.sqlite")
+    c1 = led.issue_challenge(workflow="wf1", scope="period_close", target_digest="d" * 64, export_mode="finalize", period="2026-11")
+    led.record_or_get_period_close(
+        workflow="wf1", blueprint_sha256="b" * 64, period="2026-11", run_digest="d" * 64,
+        inputs_digest="i" * 64, rules_digest="r" * 64, approved_by="chief_tu", challenge_id=c1["challenge_id"], report_xlsx_sha256="x" * 64,
+    )
+    with pytest.raises(PermissionError, match="PERIOD_ALREADY_CLOSED_REOPEN_REQUIRED"):
+        led.record_or_get_period_close(
+            workflow="wf1", blueprint_sha256="b" * 64, period="2026-11", run_digest="e" * 64,
+            inputs_digest="i" * 64, rules_digest="r" * 64, approved_by="chief_tu", challenge_id="CHG-2", report_xlsx_sha256="y" * 64,
+        )
+    c_reo = led.issue_challenge(workflow="wf1", scope="period_reopen", target_digest="d" * 64, export_mode="reopen", period="2026-11")
+    t_reo = led.sign_human_approval(challenge_id=c_reo["challenge_id"], approved_by="chief_tu")
+    reo = led.reopen_closed_period(workflow="wf1", period="2026-11", challenge_id=c_reo["challenge_id"], approval_token=t_reo, approved_by="chief_tu", reason="Corrective entry")
+    assert reo["reopen_receipt_id"].startswith("REO-")
+    rec2 = led.record_or_get_period_close(
+        workflow="wf1", blueprint_sha256="b" * 64, period="2026-11", run_digest="e" * 64,
+        inputs_digest="i" * 64, rules_digest="r" * 64, approved_by="chief_tu", challenge_id="CHG-3", report_xlsx_sha256="y" * 64,
+    )
+    assert rec2["close_id"].startswith("CLS-") and rec2["run_digest"] == "e" * 64
+
+    # P1-6: Period-format alias contamination (`2026-11` failed -> `2026-11-01..2026-11-30` MUST STILL BE CONTAMINATED!)
+    led.record_holdout_verification(
+        workflow="wf1", blueprint_sha256="1" * 64, holdout_period="2026-11", passed=False,
+        cells_matched=0, cells_checked=10, summary={}, period_bounds="2026-11-01..2026-12-01", inputs_digest="z" * 64,
+    )
+    assert led.is_holdout_period_contaminated("wf1", "2026-11-01..2026-11-30", "2" * 64, period_bounds="2026-11-01..2026-12-01") is True
+
+    # P2-2: Short/corrupted `.owner_approval.key` MUST fail closed!
+    bad_key_path = tmp_path / "short.key"
+    bad_key_path.write_bytes(b"too_short")
+    os.chmod(bad_key_path, 0o600)
+    led_bad = ApprovalLedger(tmp_path / "vault_badk" / "approvals.sqlite", key_path=bad_key_path)
+    c_bk = led_bad.issue_challenge(workflow="wf1", scope="blueprint_confirm", target_digest="a" * 64)
+    with pytest.raises(PermissionError, match="INVALID_OWNER_APPROVAL_KEY_TOO_SHORT"):
+        led_bad.sign_human_approval(challenge_id=c_bk["challenge_id"], approved_by="chief_tu")
+
+    # 9. P1-9: Multi-stream Page-1 hybrid PDF MUST NOT bleed onto scanned Page 2 + zlib bomb cap!
+    ms_pdf = tmp_path / "multistream_hybrid.pdf"
+    ms_pdf.write_bytes(
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents [4 0 R 5 0 R] >> endobj\n"
+        b"4 0 obj << /Length 31 >> stream\nBT /F1 12 Tf (PAGE 1 BODY) Tj ET\nendstream endobj\n"
+        b"5 0 obj << /Length 32 >> stream\nBT /F1 12 Tf (PAGE 1 STAMP) Tj ET\nendstream endobj\n"
+        b"6 0 obj << /Type /Page /Parent 2 0 R >> endobj\n"
+        b"%%EOF\n"
+    )
+    ms_res = extract_pdf_text_local(ms_pdf)
+    assert ms_res["ok"] is False and ms_res["status"] == "HYBRID_PDF_NEEDS_OCR" and ms_res["pages_without_text"] == [2]
+
+    bomb_payload = zlib.compress(b"A" * (9 * 1024 * 1024))
+    bomb_pdf = tmp_path / "bomb.pdf"
+    bomb_pdf.write_bytes(
+        b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n"
+        b"4 0 obj << /Filter /FlateDecode /Length " + str(len(bomb_payload)).encode() + b" >> stream\n"
+        + bomb_payload + b"\nendstream endobj\n%%EOF\n"
+    )
+    with pytest.raises(ValueError, match="PDF_DECOMPRESSION_BOMB_LIMIT"):
+        extract_pdf_text_local(bomb_pdf)
+
+    # 10. P1-10 + P1-4 + P1-5: LocalWorkflowCompanion traversal block, session workflow lock, WORKFLOW_SKILL.md byte parity on first-time blank template confirm & package_workflow stale draft block!
+    dz = tmp_path / "dz_r4c"
+    dz.mkdir()
+    oct_dz = _create_historical_oct_folder(dz / "oct")
+    comp = LocalWorkflowCompanion(workflows_root=tmp_path / "wf_r4c", dropzone_root=dz, authenticated_user="chief_tu")
+    r_drop = comp.drop_files_and_check(
+        session_id="s-lock", workflow_name="wf-r4c",
+        dropped_files=[oct_dz / "hoa_don_thang_10.xml", oct_dz / "sao_ke_ngan_hang.csv", oct_dz / "bao_cao_vat_thang_10_final.xlsx"],
+    )
+    assert r_drop["intake_result"]["ok"] is True
+    with pytest.raises(PermissionError, match="SESSION_WORKFLOW_MISMATCH"):
+        comp.drop_files_and_check(session_id="s-lock", workflow_name="other-wf", dropped_files=[oct_dz / "hoa_don_thang_10.xml"])
+
+    # Path traversal in download_artifact MUST fail closed!
+    with pytest.raises(PermissionError, match="ARTIFACT_PATH_TRAVERSAL_BLOCKED|UNAUTHORIZED"):
+        comp.download_artifact(kind="internal_report", workflow_name="wf-r4c", run_out_dir=tmp_path, period="/../../etc/passwd", requester="chief_tu")
+
+    # First-time blank-template confirm (`unverified_template_only`): WORKFLOW_SKILL.md inside ZIP MUST match disk verbatim (no "Not configured yet"!)
+    from kintsugi.workflow_base import assess_workflow_intake
+    blank_dz = dz / "blank_tpl"
+    blank_dz.mkdir()
+    b_in = write_csv(blank_dz / "invoices_raw.csv", ["invoice_no", "vendor_name", "status", "total"], [{"invoice_no": "INV-1", "vendor_name": "Acme", "status": "OK", "total": "1000"}])
+    b_tpl = write_xlsx(blank_dz / "report_template.xlsx", [("Report", ["invoice_no", "vendor_name", "total"], [], ["total"])])
+    r_blk = assess_workflow_intake(tmp_path / "wf_r4c", "wf-blank", files=[b_in, b_tpl])
+    assert r_blk["ok"] is False and "EMPTY_TEMPLATE_RULES_REQUIRED" in r_blk.get("missing_codes", [])
+    cust_blk = customize_blueprint(
+        tmp_path / "wf_r4c", "wf-blank",
+        add_filter_rule={"id": "F_VOID", "type": "exclude_values", "column": "status", "values": ["VOID"]},
+        resolve_questions=True,
+    )
+    assert cust_blk["ok"] is True
+    cid_blk, tok_blk = _sign_bp_approval(tmp_path / "wf_r4c", "wf-blank", cust_blk["blueprint_sha256"], export_mode="unverified_template_only", approved_by="chief_tu")
+    c_tpl = confirm_and_package_blueprint(
+        tmp_path / "wf_r4c", "wf-blank", approved=True, expected_blueprint_sha256=cust_blk["blueprint_sha256"],
+        export_mode="unverified_template_only", approved_by="chief_tu", challenge_id=cid_blk, approval_token=tok_blk, package=True,
+    )
+    assert c_tpl["ok"] is True and c_tpl["verification_tier"] == "UNVERIFIED_TEMPLATE_ONLY"
+    with zipfile.ZipFile(c_tpl["package"]["zip_path"], "r") as zf:
+        zip_skill = zf.read("wf-blank/WORKFLOW_SKILL.md").decode("utf-8")
+    disk_skill = (tmp_path / "wf_r4c" / "wf-blank" / "WORKFLOW_SKILL.md").read_text(encoding="utf-8")
+    assert zip_skill == disk_skill and "Not configured yet" not in zip_skill
+
+    # Modifying draft via customize_blueprint MUST block raw package_workflow() until re-confirmed!
+    customize_blueprint(tmp_path / "wf_r4c", "wf-blank", patch={"privacy_policy": {"scale_money_enabled": True}})
+    with pytest.raises(PermissionError, match="UNCONFIRMED_DRAFT_MODIFICATIONS_BLOCKED"):
+        package_workflow(tmp_path / "wf_r4c", "wf-blank")
+
+
+def test_v32_round4d_final_p0_p1_p2_closure(tmp_path: Path) -> None:
+    """Round-4D regression suite locking EVERY final P0, P1 & P2 finding closed 100%."""
+    import datetime as _dt
+    from decimal import Decimal
+    from kintsugi.workflow_base import (
+        ApprovalLedger,
+        LocalWorkflowCompanion,
+        apply_ocr_human_edits,
+        export_verified_ocr_csv,
+        infer_privacy_policy,
+        ocr_result_to_staging_rows,
+        stage_ocr_table,
+        verify_against_gold,
+        verify_holdout_period,
+        verify_xlsx_sum_formulas,
+    )
+    from kintsugi.workflow_base.engine import _parse_date_flex
+
+    # 1. P0-1: Partial edit on blurry OCR row (default field_min_confidences=None AND partial dict) CANNOT waive low_ocr_confidence!
+    st_a = stage_ocr_table(
+        [{"invoice_no": "", "subtotal": "10000000", "vat": "1000000", "total": "11000000", "_ocr_confidence": "0.50"}],
+        source_file="blur.pdf", engine="macos_vision_offline", min_confidence=Decimal("0.95"),
+        required_fields=["invoice_no", "subtotal", "vat", "total"], equation=(["subtotal", "vat"], "total"),
+    )
+    edit_a = apply_ocr_human_edits(st_a, {"OCR-R001": {"invoice_no": "HD-001"}}, edited_by="chief_tu")
+    assert edit_a["ok"] is False and edit_a["can_export"] is False and "low_ocr_confidence" in edit_a["rows"][0]["_ocr_flags"]
+
+    st_b = stage_ocr_table(
+        [{"invoice_no": "HD-02", "subtotal": "10000000", "vat": "1000000", "total": "11000000", "_ocr_confidence": "0.60",
+          "_ocr_field_confidences": {"subtotal": "0.60", "vat": "0.60", "total": "0.60"}}],
+        source_file="blur2.pdf", engine="macos_vision_offline", min_confidence=Decimal("0.95"),
+        field_min_confidences={"subtotal": Decimal("0.99")},
+        required_fields=["invoice_no", "subtotal", "vat", "total"], equation=(["subtotal", "vat"], "total"),
+    )
+    edit_b = apply_ocr_human_edits(st_b, {"OCR-R001": {"subtotal": "10000000"}}, edited_by="chief_tu")
+    assert edit_b["ok"] is False and edit_b["can_export"] is False
+
+    # P2-2: Stripping validation_config MUST block export_verified_ocr_csv!
+    edit_a_full = apply_ocr_human_edits(edit_a, {"OCR-R001": {}}, edited_by="chief_tu", confirm_unchanged_fields={"OCR-R001": ["subtotal", "vat", "total"]})
+    assert edit_a_full["ok"] is True and edit_a_full["can_export"] is True
+    stripped = dict(edit_a_full)
+    stripped.pop("validation_config", None)
+    with pytest.raises(PermissionError, match="MISSING_STAGING_VALIDATION_CONFIG"):
+        export_verified_ocr_csv(stripped, tmp_path / "should_not_write.csv")
+
+    # 2. P1-5: Truncated 2-page PDF OCR MUST emit fail-closed placeholder for page 2 (can_export=False)!
+    trunc_rows = ocr_result_to_staging_rows({
+        "ok": False, "status": "NEEDS_OCR_HUMAN_CHECK", "pages": 1, "total_pages": 2, "truncated_pages": 1,
+        "page_statuses": [{"page": 1, "status": "OK", "min_confidence": "0.99"}],
+        "lines": [{"page": 1, "text": "INVOICE HD-1\nSUBTOTAL 100 VAT 10\nTOTAL 110", "confidence": "0.99", "bbox": ["0", "0", "1", "1"]}],
+    })
+    assert len(trunc_rows) == 2 and trunc_rows[1]["_ocr_page_status"] == "TRUNCATED_PAGE"
+    st_trunc = stage_ocr_table(trunc_rows, source_file="trunc.pdf", engine="macos_vision_offline", required_fields=["invoice_no", "subtotal", "vat", "total"])
+    assert st_trunc["ok"] is False and st_trunc["can_export"] is False
+
+    # 3. P1-6 + P2-3 + P2-6: Vault masks UNACCENTED Vietnamese vendor in memo; scale_money alias works; underscores/sci rejected!
+    v_vn = DocumentPrivacyVault(tmp_path / "vn_fold.vault.json")
+    rows_vn = [{"ten_ncc": "Công Ty Hạ Tầng Số ABC", "noi_dung": "Thanh toan cho Cong Ty Ha Tang So ABC thang 11", "tong_tien": "1000000"}]
+    pol_vn = infer_privacy_policy(list(rows_vn[0].keys()))
+    pol_vn["scale_money"] = True
+    pol_vn.pop("scale_money_enabled", None)
+    sh_vn, rep_vn = v_vn.shield_records(rows_vn, pol_vn, scale_money=None)
+    assert rep_vn["leak_check"] == "PASS_ZERO_LEAK" and rep_vn["money_scaled"] is True
+    assert "cong ty ha tang so abc" not in sh_vn[0]["noi_dung"].lower()
+    assert "[VENDOR_" in sh_vn[0]["noi_dung"]
+    with pytest.raises(ValueError, match="INVALID_DECIMAL_UNDERSCORE"):
+        parse_decimal_strict("1_000")
+    with pytest.raises(ValueError, match="INVALID_SCIENTIFIC_DECIMAL"):
+        parse_decimal_strict("1e5")
+    assert _parse_date_flex("2026-10-31T18:30Z", tz_offset_hours=7) == _dt.date(2026, 11, 1)
+
+    # 4. P1-3: vn_eu fractional decimal `.xlsx` roundtrip (`1234.5` and `1.234` NO 1000x corruption!) + blank summed cell!
+    frac_xlsx = write_xlsx(
+        tmp_path / "frac_vn_eu.xlsx",
+        [("Data", ["id", "amt"], [{"id": "1", "amt": "1.234,50"}, {"id": "2", "amt": "1,234"}, {"id": "3", "amt": ""}], ["amt"])],
+        locale_number_format="vn_eu",
+    )
+    v_frac = verify_xlsx_sum_formulas(
+        frac_xlsx, sheet_name="Data", expected_headers=["id", "amt"], expected_sum_columns=["amt"],
+        expected_row_count=3, expected_totals={"amt": "1235.734"}, locale_number_format="vn_eu",
+    )
+    assert v_frac["ok"] is True and v_frac["recalculated_totals"]["amt"] == "1235.734"
+    _, frac_rows, _ = read_records(frac_xlsx)
+    gold_frac = verify_against_gold(
+        frac_rows,
+        [{"id": "1", "amt": "1.234,50"}, {"id": "2", "amt": "1,234"}, {"id": "3", "amt": "0"}],
+        key_column="id", numeric_columns=["amt"], actual_locale="us", expected_locale="vn_eu",
+    )
+    assert gold_frac["ok"] is True and gold_frac["actual_totals"]["amt"] == "1235.734"
+
+    # 5. P1-1 + P1-2 + P1-4 + P2-4 + P2-6: Adjacent Dec NOT false-contaminated; training overlap `2026-Q4` blocked;
+    #    non-destructive finalize + alias double-close blocked + range-period download allowed + reopened/unclosed download blocked + external owner_key_path!
+    ext_key = tmp_path / "external_secure_owner.key"
+    ext_key.write_bytes(os.urandom(48))
+    os.chmod(ext_key, 0o600)
+
+    dz = tmp_path / "dz_r4d"
+    dz.mkdir()
+    oct_dz = _create_historical_oct_folder(dz / "oct")
+    wf_r4d = tmp_path / "wf_r4d"
+    comp = LocalWorkflowCompanion(workflows_root=wf_r4d, dropzone_root=dz, authenticated_user="chief_tu", owner_key_path=ext_key)
+    r_in = comp.drop_files_and_check(
+        session_id="s4d", workflow_name="wf-4d",
+        dropped_files=[oct_dz / "hoa_don_thang_10.xml", oct_dz / "sao_ke_ngan_hang.csv", oct_dz / "bao_cao_vat_thang_10_final.xlsx"],
+    )
+    assert r_in["intake_result"]["ok"] is True
+    c_st = comp.confirm_workflow_ui(session_id="s4d", workflow_name="wf-4d", export_mode="staging_replay")
+    assert c_st["ok"] is True
+    assert not (wf_r4d / "wf-4d" / "vault" / "..confirm.lock.lock").exists()
+
+    # Unreleased shareable_zip MUST fail closed on download_artifact!
+    with pytest.raises(PermissionError, match="SHAREABLE_ZIP_UNVERIFIED_OR_NO_RECEIPT|SHAREABLE_ZIP_NOT_RELEASED"):
+        comp.download_artifact(kind="shareable_zip", workflow_name="wf-4d", requester="anyone")
+
+    # P1-1a: Overlapping training period `2026-Q4` MUST fail closed (`HOLDOUT_SAME_AS_TRAINING_DATA`)!
+    nov_dz = dz / "nov"
+    nov_dz.mkdir()
+    n_inv = write_csv(nov_dz / "inv_t11.csv", ["so_hd", "ngay_hd", "ten_ncc", "mst", "stk", "noi_dung", "trang_thai", "tien_hang", "tien_thue", "tong_tien"], [
+        {"so_hd": "HD-N1", "ngay_hd": "2026-11-05", "ten_ncc": "Cong Ty Moi A", "mst": "0109998887", "stk": "1903999888777", "noi_dung": "Thue server T11", "trang_thai": "HOP_LE", "tien_hang": "10000000", "tien_thue": "1000000", "tong_tien": "11000000"},
+    ])
+    n_bnk = write_csv(nov_dz / "bank_t11.csv", ["ma_gd", "ngay_gd", "tham_chieu", "doi_tac", "so_tien_ck"], [
+        {"ma_gd": "CK-N1", "ngay_gd": "2026-11-06", "tham_chieu": "HD-N1", "doi_tac": "Cong Ty Moi A", "so_tien_ck": "11000000"},
+    ])
+    n_gld = write_xlsx(nov_dz / "gold_t11.xlsx", [("VAT_Report",
+        ["invoice_no", "issue_date", "vendor_name", "tax_id", "account_code", "subtotal", "vat", "total"],
+        [{"invoice_no": "HD-N1", "issue_date": "2026-11-05", "vendor_name": "Cong Ty Moi A", "tax_id": "0109998887", "account_code": "6427", "subtotal": "10000000", "vat": "1000000", "total": "11000000"}],
+        ["subtotal", "vat", "total"])])
+    h_q4 = comp.run_holdout_ui(workflow_name="wf-4d", inputs={"primary_input": n_inv, "secondary_input_1": n_bnk}, expected_file=n_gld, out_dir=tmp_path / "h_q4", period="2026-Q4", expected_rejected_keys=[])
+    assert h_q4["ok"] is False and h_q4["status"] == "HOLDOUT_SAME_AS_TRAINING_DATA"
+
+    # P1-1b: Failed Nov Holdout does NOT falsely contaminate fresh adjacent Dec Holdout (proved live E2E!)
+    led_4d = ApprovalLedger(wf_r4d / "wf-4d" / "vault" / "approvals.sqlite", key_path=ext_key)
+    led_4d.record_holdout_verification(
+        workflow="wf-4d", blueprint_sha256="f" * 64, holdout_period="2026-11", passed=False,
+        cells_matched=0, cells_checked=8, summary={}, period_bounds="2026-11-01..2026-11-30", inputs_digest="x" * 64,
+    )
+    assert led_4d.is_holdout_period_contaminated("wf-4d", "2026-12", "g" * 64, period_bounds="2026-12-01..2026-12-31") is False
+
+    # Valid fresh Dec Holdout (adjacent to failed Nov!) -> Production -> Re-run package_workflow -> download_artifact(shareable_zip) still SHA-256 matches!
+    dec_dz = dz / "dec"
+    dec_dz.mkdir()
+    d_inv = write_csv(dec_dz / "inv_t12.csv", ["so_hd", "ngay_hd", "ten_ncc", "mst", "stk", "noi_dung", "trang_thai", "tien_hang", "tien_thue", "tong_tien"], [
+        {"so_hd": "HD-D1", "ngay_hd": "2026-12-05", "ten_ncc": "Cong Ty Moi B", "mst": "0109997776", "stk": "1903999777666", "noi_dung": "Thue server T12", "trang_thai": "HOP_LE", "tien_hang": "10000000", "tien_thue": "1000000", "tong_tien": "11000000"},
+    ])
+    d_bnk = write_csv(dec_dz / "bank_t12.csv", ["ma_gd", "ngay_gd", "tham_chieu", "doi_tac", "so_tien_ck"], [
+        {"ma_gd": "CK-D1", "ngay_gd": "2026-12-06", "tham_chieu": "HD-D1", "doi_tac": "Cong Ty Moi B", "so_tien_ck": "11000000"},
+    ])
+    d_gld = write_xlsx(dec_dz / "gold_t12.xlsx", [("VAT_Report",
+        ["invoice_no", "issue_date", "vendor_name", "tax_id", "account_code", "subtotal", "vat", "total"],
+        [{"invoice_no": "HD-D1", "issue_date": "2026-12-05", "vendor_name": "Cong Ty Moi B", "tax_id": "0109997776", "account_code": "6427", "subtotal": "10000000", "vat": "1000000", "total": "11000000"}],
+        ["subtotal", "vat", "total"])])
+    h_ok = comp.run_holdout_ui(workflow_name="wf-4d", inputs={"primary_input": d_inv, "secondary_input_1": d_bnk}, expected_file=d_gld, out_dir=tmp_path / "h_ok_dec", period="2026-12", expected_rejected_keys=[])
+    assert h_ok["ok"] is True
+    c_pr = comp.confirm_workflow_ui(session_id="s4d", workflow_name="wf-4d", export_mode="production", package=True)
+    assert c_pr["ok"] is True
+    package_workflow(wf_r4d, "wf-4d")  # P2-4: refreshes manifest timestamp & syncs SQLite zip_sha256!
+    assert comp.download_artifact(kind="shareable_zip", workflow_name="wf-4d", requester="anyone").is_file()
+
+    # P1-2 + P1-4: Preview-only report BLOCKED from download_artifact(internal_report); Finalize succeeds;
+    #              Alias double-close `2026-12-01..2026-12-31` with different digest BLOCKED without clobbering file;
+    #              Range period download works on active range close; Reopened period BLOCKED from download!
+    close_dir = tmp_path / "close_r4d"
+    prev = comp.preview_period_ui(workflow_name="wf-4d", inputs={"primary_input": d_inv, "secondary_input_1": d_bnk}, out_dir=close_dir, period="2026-12")
+    with pytest.raises(PermissionError, match="INTERNAL_REPORT_NOT_FINALIZED_OR_REOPENED"):
+        comp.download_artifact(kind="internal_report", workflow_name="wf-4d", run_out_dir=close_dir, period="2026-12", requester="chief_tu")
+    fin = comp.finalize_period_ui(
+        workflow_name="wf-4d", inputs={"primary_input": d_inv, "secondary_input_1": d_bnk},
+        out_dir=close_dir, period="2026-12", preview_run_digest=prev["run_digest"], challenge_id=prev["period_close_challenge"]["challenge_id"],
+    )
+    assert fin["release_status"] == "FINALIZED_FOR_BOOK_CLOSING" and fin["xlsx_formula_audit"]["ok"] is True
+    orig_xlsx_bytes = Path(fin["artifacts"]["report_xlsx"]).read_bytes()
+
+    # Attempt alias double-close `2026-12-01..2026-12-31` with different input (different run_digest) -> MUST fail without overwriting orig_xlsx_bytes!
+    d_inv2 = write_csv(dec_dz / "inv_t12_mod.csv", ["so_hd", "ngay_hd", "ten_ncc", "mst", "stk", "noi_dung", "trang_thai", "tien_hang", "tien_thue", "tong_tien"], [
+        {"so_hd": "HD-D2", "ngay_hd": "2026-12-05", "ten_ncc": "Cong Ty Moi B", "mst": "0109997776", "stk": "1903999777666", "noi_dung": "Thue server T12", "trang_thai": "HOP_LE", "tien_hang": "12000000", "tien_thue": "1200000", "tong_tien": "13200000"},
+    ])
+    prev2 = comp.preview_period_ui(workflow_name="wf-4d", inputs={"primary_input": d_inv2, "secondary_input_1": d_bnk}, out_dir=tmp_path / "p2_alias", period="2026-12-01..2026-12-31")
+    with pytest.raises(PermissionError, match="PERIOD_ALREADY_CLOSED_REOPEN_REQUIRED"):
+        comp.finalize_period_ui(
+            workflow_name="wf-4d", inputs={"primary_input": d_inv2, "secondary_input_1": d_bnk},
+            out_dir=close_dir, period="2026-12-01..2026-12-31", preview_run_digest=prev2["run_digest"],
+            challenge_id=prev2["period_close_challenge"]["challenge_id"],
+        )
+    assert Path(fin["artifacts"]["report_xlsx"]).read_bytes() == orig_xlsx_bytes
+
+    # Reopen period -> download_artifact MUST block the reopened report!
+    c_reo = led_4d.issue_challenge(workflow="wf-4d", scope="period_reopen", target_digest=fin["run_digest"], export_mode="reopen", period="2026-12")
+    t_reo = led_4d.sign_human_approval(challenge_id=c_reo["challenge_id"], approved_by="chief_tu")
+    led_4d.reopen_closed_period(workflow="wf-4d", period="2026-12", challenge_id=c_reo["challenge_id"], approval_token=t_reo, approved_by="chief_tu", reason="Audit adjustment")
+    with pytest.raises(PermissionError, match="INTERNAL_REPORT_NOT_FINALIZED_OR_REOPENED"):
+        comp.download_artifact(kind="internal_report", workflow_name="wf-4d", run_out_dir=close_dir, period="2026-12", requester="chief_tu")
+
+    # Legitimate range period `2026-12-01..2026-12-31` finalize + download MUST succeed!
+    close_rng = tmp_path / "close_rng"
+    prev_rng = comp.preview_period_ui(workflow_name="wf-4d", inputs={"primary_input": d_inv2, "secondary_input_1": d_bnk}, out_dir=close_rng, period="2026-12-01..2026-12-31")
+    fin_rng = comp.finalize_period_ui(
+        workflow_name="wf-4d", inputs={"primary_input": d_inv2, "secondary_input_1": d_bnk},
+        out_dir=close_rng, period="2026-12-01..2026-12-31", preview_run_digest=prev_rng["run_digest"],
+        challenge_id=prev_rng["period_close_challenge"]["challenge_id"],
+    )
+    assert fin_rng["release_status"] == "FINALIZED_FOR_BOOK_CLOSING"
+    dl_rng = comp.download_artifact(kind="internal_report", workflow_name="wf-4d", run_out_dir=close_rng, period="2026-12-01..2026-12-31", requester="chief_tu")
+    assert dl_rng.is_file()
+
+
+def test_v32_round4e_final_go_lock_suite(tmp_path: Path) -> None:
+    """Round-4E regression suite locking all 5 P1 & 6 P2 findings closed for >=95/100 GO."""
+    import hashlib
+    from decimal import Decimal
+    from kintsugi.workflow_base import (
+        ApprovalLedger,
+        LocalWorkflowCompanion,
+        apply_ocr_human_edits,
+        run_truth_gate,
+        stage_ocr_table,
+        verify_xlsx_sum_formulas,
+    )
+    from kintsugi.workflow_base.store import _sanitize_rule_for_shareable
+
+    # 1. P1-A1 + P2-E + P2-D + P2-F: deterministic XLSX ZIP bytes, no scientific notation on 0.0000001, currency_column preserved in shareable rule, .gitignore excludes draft_blueprint.json & BLUEPRINT_REPORT.md!
+    x1 = write_xlsx(tmp_path / "det1.xlsx", [("S", ["id", "amt"], [{"id": "1", "amt": "0.0000001"}], ["amt"])])
+    x2 = write_xlsx(tmp_path / "det2.xlsx", [("S", ["id", "amt"], [{"id": "1", "amt": "0.0000001"}], ["amt"])])
+    assert hashlib.sha256(x1.read_bytes()).hexdigest() == hashlib.sha256(x2.read_bytes()).hexdigest()
+    tg = run_truth_gate(
+        source_rows=[{"id": "1", "amt": "0.0000001"}],
+        output_rows=[{"id": "1", "amt": "0.0000001"}],
+        output_headers=["id", "amt"],
+        truth_config={"sum_columns": ["amt"]},
+        privacy_report={"leak_check": "PASS_ZERO_LEAK"},
+    )
+    assert tg["grand_totals"]["amt"] == "0.0000001"
+    assert verify_xlsx_sum_formulas(
+        x1, sheet_name="S", expected_headers=["id", "amt"], expected_sum_columns=["amt"],
+        expected_row_count=1, expected_totals=tg["grand_totals"],
+    )["ok"] is True
+
+    pub_r = _sanitize_rule_for_shareable({
+        "id": "R1", "type": "threshold_requires_match", "amount_column": "total", "threshold": "20000000",
+        "secondary_source": "bank", "secondary_amount_column": "amt",
+        "currency_column": "ccy", "secondary_currency_column": "bank_ccy",
+    })
+    assert pub_r["currency_column"] == "ccy" and pub_r["secondary_currency_column"] == "bank_ccy"
+
+    init_workflow(tmp_path / "wf_gi", "gi-check")
+    gi_txt = (tmp_path / "wf_gi" / "gi-check" / ".gitignore").read_text(encoding="utf-8")
+    assert "draft_blueprint.json" in gi_txt and "BLUEPRINT_REPORT.md" in gi_txt
+
+    # 2. P1-C1 + P1-C2: vn_eu CSV (`1.234,5` & `1,234`) + `.xlsx` gold auto-discovery achieves GOLD_MATCH_100!
+    vneu_dir = tmp_path / "vneu_disc"
+    vneu_dir.mkdir()
+    write_csv(vneu_dir / "hd.csv", ["so_hd", "tien_hang", "tien_thue", "tong_tien"], [
+        {"so_hd": "V1", "tien_hang": "1.000,5", "tien_thue": "100,05", "tong_tien": "1.100,55"},
+        {"so_hd": "V2", "tien_hang": "1,234", "tien_thue": "0,123", "tong_tien": "1,357"},
+    ])
+    write_xlsx(vneu_dir / "bao_cao_final.xlsx", [("Out", ["invoice_no", "subtotal", "vat", "total"], [
+        {"invoice_no": "V1", "subtotal": "1000.5", "vat": "100.05", "total": "1100.55"},
+        {"invoice_no": "V2", "subtotal": "1.234", "vat": "0.123", "total": "1.357"},
+    ], ["subtotal", "vat", "total"])])
+    d_ve = discover_workflow_from_folder(tmp_path / "wf_ve", "vneu-ok", vneu_dir, locale_number_format="vn_eu")
+    assert d_ve["ok"] is True and d_ve["backtest"]["gold_comparison"]["status"] == "GOLD_MATCH_100"
+
+    # 3. P1-E + P2-A + P2-E (OCR): equation columns are mandatory on blurry rows, tamper validation_config fails digest check, normalized_values avoids 1E-7!
+    st_eq = stage_ocr_table(
+        [{"invoice_no": "HD-1", "subtotal": "0.0000001", "vat": "0", "total": "0.0000001", "_ocr_confidence": "0.70"}],
+        source_file="s.pdf", engine="macos_vision_offline", min_confidence=Decimal("0.95"),
+        required_fields=["invoice_no"], equation=(["subtotal", "vat"], "total"),
+    )
+    assert st_eq["rows"][0]["normalized_values"]["subtotal"] == "0.0000001"
+    part_eq = apply_ocr_human_edits(st_eq, {"OCR-R001": {"invoice_no": "HD-1"}}, edited_by="chief_tu")
+    assert part_eq["ok"] is False and part_eq["can_export"] is False
+    tampered_st = dict(st_eq)
+    tampered_st["validation_config"] = dict(st_eq["validation_config"], min_confidence="0.0")
+    with pytest.raises(PermissionError, match="OCR_STAGING_DIGEST_MISMATCH"):
+        apply_ocr_human_edits(tampered_st, {"OCR-R001": {"invoice_no": "HD-1"}}, edited_by="chief_tu")
+
+    # 4. P1-D + P2-C + P1-A2 + P1-B: title changes SHA, H1->H2->H1 revert syncs disk cleanly, package=False->True syncs zip_sha256, preview cannot clobber closed out_dir!
+    ext_key = tmp_path / "ext_4e.key"
+    ext_key.write_bytes(os.urandom(48))
+    os.chmod(ext_key, 0o600)
+    dz = tmp_path / "dz_4e"
+    dz.mkdir()
+    oct_dz = _create_historical_oct_folder(dz / "oct")
+    wf_4e = tmp_path / "wf_4e"
+    comp = LocalWorkflowCompanion(workflows_root=wf_4e, dropzone_root=dz, authenticated_user="chief_tu", owner_key_path=ext_key)
+    r_d = comp.drop_files_and_check(
+        session_id="s4e", workflow_name="wf-4e",
+        dropped_files=[oct_dz / "hoa_don_thang_10.xml", oct_dz / "sao_ke_ngan_hang.csv", oct_dz / "bao_cao_vat_thang_10_final.xlsx"],
+    )
+    sha1 = r_d["intake_result"]["blueprint_sha256"]
+    assert comp.confirm_workflow_ui(session_id="s4e", workflow_name="wf-4e", export_mode="staging_replay")["ok"] is True
+
+    # Patch title -> SHA MUST change (P1-D)
+    c_t = comp.customize_workflow_ui(session_id="s4e", workflow_name="wf-4e", patch={"title": "Updated Title"})
+    assert c_t["blueprint_sha256"] != sha1
+    assert comp.confirm_workflow_ui(session_id="s4e", workflow_name="wf-4e", export_mode="staging_replay")["ok"] is True
+
+    # Revert title back to original -> full disk sync (no wedge!)
+    orig_title = json.loads((wf_4e / "wf-4e" / "draft_blueprint.json").read_text(encoding="utf-8"))["title"]
+    c_rev = comp.customize_workflow_ui(session_id="s4e", workflow_name="wf-4e", patch={"domain": "audit"})
+    assert comp.confirm_workflow_ui(session_id="s4e", workflow_name="wf-4e", export_mode="staging_replay")["ok"] is True
+    comp.customize_workflow_ui(session_id="s4e", workflow_name="wf-4e", patch={"domain": "accounting", "title": orig_title})
+    assert comp.confirm_workflow_ui(session_id="s4e", workflow_name="wf-4e", export_mode="staging_replay")["ok"] is True
+    assert json.loads((wf_4e / "wf-4e" / "draft_blueprint.json").read_text(encoding="utf-8"))["status"] == "STAGING_REPLAY_READY"
+    assert json.loads((wf_4e / "wf-4e" / "workflow.json").read_text(encoding="utf-8"))["domain"] == "accounting"
+
+    # Holdout -> production with package=False -> replay package=True syncs zip_sha256 (P2-C)!
+    nov_dz = dz / "nov"
+    nov_dz.mkdir()
+    n_inv = write_csv(nov_dz / "inv.csv", ["so_hd", "ngay_hd", "ten_ncc", "mst", "stk", "noi_dung", "trang_thai", "tien_hang", "tien_thue", "tong_tien"], [
+        {"so_hd": "HD-E1", "ngay_hd": "2026-11-05", "ten_ncc": "Cong Ty 4E", "mst": "0109996665", "stk": "1903999666555", "noi_dung": "Thue server T11", "trang_thai": "HOP_LE", "tien_hang": "10000000", "tien_thue": "1000000", "tong_tien": "11000000"},
+    ])
+    n_bnk = write_csv(nov_dz / "bnk.csv", ["ma_gd", "ngay_gd", "tham_chieu", "doi_tac", "so_tien_ck"], [
+        {"ma_gd": "CK-E1", "ngay_gd": "2026-11-06", "tham_chieu": "HD-E1", "doi_tac": "Cong Ty 4E", "so_tien_ck": "11000000"},
+    ])
+    n_gld = write_xlsx(nov_dz / "gld.xlsx", [("VAT_Report", ["invoice_no", "issue_date", "vendor_name", "tax_id", "account_code", "subtotal", "vat", "total"], [
+        {"invoice_no": "HD-E1", "issue_date": "2026-11-05", "vendor_name": "Cong Ty 4E", "tax_id": "0109996665", "account_code": "6427", "subtotal": "10000000", "vat": "1000000", "total": "11000000"},
+    ], ["subtotal", "vat", "total"])])
+    assert comp.run_holdout_ui(workflow_name="wf-4e", inputs={"primary_input": n_inv, "secondary_input_1": n_bnk}, expected_file=n_gld, out_dir=tmp_path / "h4e", period="2026-11", expected_rejected_keys=[])["ok"] is True
+    assert comp.confirm_workflow_ui(session_id="s4e", workflow_name="wf-4e", export_mode="production", package=False)["ok"] is True
+    assert comp.confirm_workflow_ui(session_id="s4e", workflow_name="wf-4e", export_mode="production", package=True)["ok"] is True
+    assert comp.download_artifact(kind="shareable_zip", workflow_name="wf-4e", requester="anyone").is_file()
+
+    # Finalize -> preview over closed out_dir MUST fail closed without clobbering (P1-B)!
+    cdir = tmp_path / "close_4e"
+    fin = comp.preview_and_finalize_period_ui(workflow_name="wf-4e", inputs={"primary_input": n_inv, "secondary_input_1": n_bnk}, out_dir=cdir, period="2026-11", user_clicked_finalize=True)
+    sealed_bytes = Path(fin["final"]["artifacts"]["report_xlsx"]).read_bytes()
+    with pytest.raises(PermissionError, match="CANNOT_PREVIEW_OVER_CLOSED_PERIOD_DIR|PERIOD_ALREADY_CLOSED_REOPEN_REQUIRED"):
+        comp.preview_and_finalize_period_ui(workflow_name="wf-4e", inputs={"primary_input": n_inv, "secondary_input_1": n_bnk}, out_dir=cdir, period="2026-11", user_clicked_finalize=True)
+    assert Path(fin["final"]["artifacts"]["report_xlsx"]).read_bytes() == sealed_bytes
+
+
+def test_v32_round4f_final_production_locks(tmp_path: Path) -> None:
+    """Round-4F regression suite locking all 5 P1 & 6 P2 edge cases closed permanently."""
+    from decimal import Decimal
+    from kintsugi.mcp_server import KintsugiMCPServer
+    from kintsugi.workflow_base import (
+        ApprovalLedger,
+        LocalWorkflowCompanion,
+        apply_ocr_human_edits,
+        assess_workflow_intake,
+        infer_privacy_policy,
+        stage_ocr_table,
+    )
+
+    # 1. P1-3 + P2-3 + P2-2: vn_eu fractional threshold_requires_match + Decimal CSV/restore no 1E-7 + blank-template vn_eu .xlsx money_columns!
+    vneu = tmp_path / "vneu_thresh"
+    vneu.mkdir()
+    write_csv(vneu / "inv.csv", ["so_hd", "tong_tien"], [
+        {"so_hd": "A1", "tong_tien": "500,25"},
+        {"so_hd": "A2", "tong_tien": "1.234,56"},
+        {"so_hd": "A3", "tong_tien": "2.500,75"},
+    ])
+    write_csv(vneu / "bank.csv", ["tx", "ref", "amt"], [{"tx": "T1", "ref": "A3", "amt": "2.500,75"}])
+    write_csv(vneu / "report_final.csv", ["invoice_no", "total"], [
+        {"invoice_no": "A1", "total": "500,25"},
+        {"invoice_no": "A3", "total": "2.500,75"},
+    ])
+    d_vt = discover_workflow_from_folder(tmp_path / "wf_vt", "vt-ok", vneu, locale_number_format="vn_eu")
+    assert d_vt["ok"] is True and d_vt["backtest"]["gold_comparison"]["status"] == "GOLD_MATCH_100"
+
+    c_small = write_csv(tmp_path / "small.csv", ["id", "amt"], [{"id": "1", "amt": Decimal("0.0000001")}])
+    assert "0.0000001" in c_small.read_text(encoding="utf-8-sig") and "1E-7" not in c_small.read_text(encoding="utf-8-sig")
+    v_sm = DocumentPrivacyVault(tmp_path / "sm.vault.json")
+    sh_sm, _ = v_sm.shield_records([{"amt": "0.0000001"}], {"tokenize_columns": {}, "money_columns": ["amt"], "scale_money": True}, scale_money=True)
+    rest_sm = DocumentPrivacyVault(tmp_path / "sm.vault.json").restore_records(sh_sm, money_quantize="0.0000001")
+    assert rest_sm[0]["amt"] == "0.0000001"
+
+    blk_vneu = tmp_path / "blk_vneu"
+    blk_vneu.mkdir()
+    bx_in = write_xlsx(blk_vneu / "invoices_raw.xlsx", [("S", ["id", "subtotal", "total"], [{"id": "1", "subtotal": "1000.5", "total": "1100.55"}], ["subtotal", "total"])])
+    bx_tpl = write_xlsx(blk_vneu / "report_template.xlsx", [("Out", ["id", "subtotal", "total"], [], ["subtotal", "total"])])
+    r_bv = assess_workflow_intake(tmp_path / "wf_bv", "bv-ok", files=[bx_in, bx_tpl], locale_number_format="vn_eu", scale_money=True)
+    bp_bv = json.loads((tmp_path / "wf_bv" / "bv-ok" / "draft_blueprint.json").read_text(encoding="utf-8"))
+    assert "total" in bp_bv["privacy_policy"]["money_columns"]
+
+    # 2. P1-5: Blurry OCR row requires ALL non-internal data_fields verified (even when equation=None or duplicate_key_column omitted from required_fields)!
+    st_noeq = stage_ocr_table(
+        [{"invoice_no": "HD-1", "vendor": "Blurry Corp", "amount": "9999999", "_ocr_confidence": "0.40"}],
+        source_file="s.pdf", engine="macos_vision_offline", min_confidence=Decimal("0.95"), required_fields=["invoice_no"],
+    )
+    e_noeq = apply_ocr_human_edits(st_noeq, {"OCR-R001": {"invoice_no": "HD-1"}}, edited_by="chief_tu")
+    assert e_noeq["ok"] is False and e_noeq["can_export"] is False
+
+    st_dup = stage_ocr_table(
+        [{"invoice_no": "HD-1", "subtotal": "100", "vat": "10", "total": "110", "_ocr_confidence": "0.40"}],
+        source_file="s2.pdf", engine="macos_vision_offline", min_confidence=Decimal("0.95"),
+        equation=(["subtotal", "vat"], "total"), duplicate_key_column="invoice_no",
+    )
+    e_dup = apply_ocr_human_edits(st_dup, {"OCR-R001": {"subtotal": "100", "vat": "10", "total": "110"}}, edited_by="chief_tu")
+    assert e_dup["ok"] is False and e_dup["can_export"] is False
+
+    # 3. P1-1 + P1-2 + P1-4 + P2-1 + P2-4 + P2-5 + P2-6:
+    #    H1->H2->H1 revert + download/package PASS; deleted private scar cleared from vault;
+    #    default MCP preview->finalize matches run_digest; PERIOD_REQUIRED_FOR_FINALIZE;
+    #    MCP error path scrubbed; ai_classifications_file symlink rejected!
+    ext_key = tmp_path / "ext_4f.key"
+    ext_key.write_bytes(os.urandom(48))
+    os.chmod(ext_key, 0o600)
+    dz = tmp_path / "dz_4f"
+    dz.mkdir()
+    oct_dz = _create_historical_oct_folder(dz / "oct")
+    wf_4f = tmp_path / "wf_4f"
+    comp = LocalWorkflowCompanion(workflows_root=wf_4f, dropzone_root=dz, authenticated_user="chief_tu", owner_key_path=ext_key)
+    comp.drop_files_and_check(
+        session_id="s4f", workflow_name="wf-4f",
+        dropped_files=[oct_dz / "hoa_don_thang_10.xml", oct_dz / "sao_ke_ngan_hang.csv", oct_dz / "bao_cao_vat_thang_10_final.xlsx"],
+    )
+    # Add private scar -> confirm H1 -> remove scar -> confirm H2 -> verify vault/private_business_scars.json is []!
+    comp.customize_workflow_ui(
+        session_id="s4f", workflow_name="wf-4f",
+        add_business_scar={"id": "SCAR_PRIV_DEL", "when": {"ten_ncc": {"contains": "Cloud Viet"}}, "set": {"account_code": "6427"}, "reason": "temp"},
+    )
+    assert comp.confirm_workflow_ui(session_id="s4f", workflow_name="wf-4f", export_mode="staging_replay")["ok"] is True
+    assert len(json.loads((wf_4f / "wf-4f" / "vault" / "private_business_scars.json").read_text(encoding="utf-8"))) == 1
+
+    nov_dz = dz / "nov"
+    nov_dz.mkdir()
+    n_inv = write_csv(nov_dz / "inv.csv", ["so_hd", "ngay_hd", "ten_ncc", "mst", "stk", "noi_dung", "trang_thai", "tien_hang", "tien_thue", "tong_tien"], [
+        {"so_hd": "HD-F1", "ngay_hd": "2026-11-05", "ten_ncc": "Cong Ty 4F", "mst": "0109995554", "stk": "1903999555444", "noi_dung": "Thue server T11", "trang_thai": "HOP_LE", "tien_hang": "10000000", "tien_thue": "1000000", "tong_tien": "11000000"},
+    ])
+    n_bnk = write_csv(nov_dz / "bnk.csv", ["ma_gd", "ngay_gd", "tham_chieu", "doi_tac", "so_tien_ck"], [
+        {"ma_gd": "CK-F1", "ngay_gd": "2026-11-06", "tham_chieu": "HD-F1", "doi_tac": "Cong Ty 4F", "so_tien_ck": "11000000"},
+    ])
+    n_gld = write_xlsx(nov_dz / "gld.xlsx", [("VAT_Report", ["invoice_no", "issue_date", "vendor_name", "tax_id", "account_code", "subtotal", "vat", "total"], [
+        {"invoice_no": "HD-F1", "issue_date": "2026-11-05", "vendor_name": "Cong Ty 4F", "tax_id": "0109995554", "account_code": "6427", "subtotal": "10000000", "vat": "1000000", "total": "11000000"},
+    ], ["subtotal", "vat", "total"])])
+    assert comp.run_holdout_ui(workflow_name="wf-4f", inputs={"primary_input": n_inv, "secondary_input_1": n_bnk}, expected_file=n_gld, out_dir=tmp_path / "h4f_1", period="2026-11", expected_rejected_keys=[])["ok"] is True
+    c_h1 = comp.confirm_workflow_ui(session_id="s4f", workflow_name="wf-4f", export_mode="production", package=True)
+    assert c_h1["ok"] is True
+
+    # Remove private scar -> H2 -> confirm -> vault/private_business_scars.json MUST be []!
+    comp.customize_workflow_ui(session_id="s4f", workflow_name="wf-4f", remove_rule_ids=["SCAR_PRIV_DEL"])
+    assert comp.confirm_workflow_ui(session_id="s4f", workflow_name="wf-4f", export_mode="staging_replay")["ok"] is True
+    assert json.loads((wf_4f / "wf-4f" / "vault" / "private_business_scars.json").read_text(encoding="utf-8")) == []
+
+    # Revert back to H1 -> confirm production -> BOTH download_artifact(shareable_zip) AND package_workflow MUST PASS!
+    comp.customize_workflow_ui(
+        session_id="s4f", workflow_name="wf-4f",
+        add_business_scar={"id": "SCAR_PRIV_DEL", "when": {"ten_ncc": {"contains": "Cloud Viet"}}, "set": {"account_code": "6427"}, "reason": "temp"},
+    )
+    c_rev_h1 = comp.confirm_workflow_ui(session_id="s4f", workflow_name="wf-4f", export_mode="production", package=True)
+    assert c_rev_h1["ok"] is True
+    assert comp.download_artifact(kind="shareable_zip", workflow_name="wf-4f", requester="anyone").is_file()
+    assert package_workflow(wf_4f, "wf-4f")["ok"] is True
+
+    # Default `preview -> finalize` (strict_truth_gate=False on preview!) MUST match run_digest cleanly!
+    prev_def = run_workflow(
+        wf_4f, "wf-4f", inputs={"primary_input": n_inv, "secondary_input_1": n_bnk},
+        out_dir=tmp_path / "def_prev", period="2026-11", run_mode="preview", owner_key_path=ext_key,
+    )
+    chg_def = prev_def["period_close_challenge"]["challenge_id"]
+    tok_def = ApprovalLedger(wf_4f / "wf-4f" / "vault" / "approvals.sqlite", key_path=ext_key).sign_human_approval(challenge_id=chg_def, approved_by="chief_tu")
+    fin_def = run_workflow(
+        wf_4f, "wf-4f", inputs={"primary_input": n_inv, "secondary_input_1": n_bnk},
+        out_dir=tmp_path / "def_fin", period="2026-11", run_mode="finalize",
+        expected_run_digest=prev_def["run_digest"], challenge_id=chg_def, approval_token=tok_def,
+        approved_by="chief_tu", owner_key_path=ext_key,
+    )
+    assert fin_def["ok"] is True and fin_def["release_status"] == "FINALIZED_FOR_BOOK_CLOSING"
+
+    # P2-4 + P2-6 + P2-5: period="" finalize rejected; symlink ai_classifications_file rejected; MCP error path scrubbed!
+    with pytest.raises(ValueError, match="PERIOD_REQUIRED_FOR_FINALIZE"):
+        run_workflow(wf_4f, "wf-4f", inputs={"primary_input": n_inv, "secondary_input_1": n_bnk}, out_dir=tmp_path / "no_per", period="", run_mode="finalize", expected_run_digest="0" * 64, owner_key_path=ext_key)
+    real_ai = tmp_path / "ai.json"
+    real_ai.write_text("{}\n", encoding="utf-8")
+    sym_ai = tmp_path / "sym_ai.json"
+    sym_ai.symlink_to(real_ai)
+    with pytest.raises(ValueError, match="SYMLINK_INPUT_REJECTED"):
+        run_workflow(wf_4f, "wf-4f", inputs={"primary_input": n_inv, "secondary_input_1": n_bnk}, out_dir=tmp_path / "sym_out", period="2026-11", ai_classifications_file=sym_ai, owner_key_path=ext_key)
+    srv = KintsugiMCPServer(tmp_path / "scars.json", profile="workflow")
+    err_resp = srv.handle_request({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {
+        "name": "kintsugi_workflow_run", "arguments": {"name": "no-such-wf", "inputs": {}, "out_dir": str(tmp_path / "o"), "workflows_root": str(wf_4f)},
+    }})
+    assert err_resp["result"]["isError"] is True and str(tmp_path) not in err_resp["result"]["content"][0]["text"]
+
+
+def test_v32_round4g_go_seal(tmp_path: Path) -> None:
+    """Round-4G regression suite closing final 2 P1 + 3 P2 blockers for >=95/100 GO."""
+    import time
+    from decimal import Decimal
+    from kintsugi.mcp_server import KintsugiMCPServer
+    from kintsugi.workflow_base import ApprovalLedger, LocalWorkflowCompanion
+
+    # 1. P2-3: write_xlsx MUST NOT emit invalid <v>NaN</v> for non-finite Decimal!
+    nan_x = write_xlsx(tmp_path / "nan.xlsx", [("S", ["a", "b"], [{"a": "x", "b": Decimal("NaN")}], [])])
+    with zipfile.ZipFile(nan_x, "r") as zf:
+        sxml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+    assert "<v>NaN</v>" not in sxml and 't="inlineStr"' in sxml
+
+    # 2. P2-1: MCP intake_check scrubs absolute host paths inside questions_for_user on unreadable file!
+    secret_dir = tmp_path / "TOP_SECRET_CLIENT_DIR"
+    secret_dir.mkdir()
+    unreadable = secret_dir / "client_data.csv"
+    unreadable.write_text("a,b\n1,2\n", encoding="utf-8")
+    os.chmod(unreadable, 0o000)
+    try:
+        srv = KintsugiMCPServer(tmp_path / "scars.json", profile="workflow")
+        r_in = json.loads(srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "kintsugi_workflow_intake_check",
+            "arguments": {"name": "leak-chk", "files": [str(unreadable)], "workflows_root": str(tmp_path / "wfs")},
+        }})["result"]["content"][0]["text"])
+        assert r_in["ok"] is False
+        assert "TOP_SECRET_CLIENT_DIR" not in json.dumps(r_in)
+    finally:
+        os.chmod(unreadable, 0o600)
+
+    # 3. P1-1 + P2-2: Tampering ai_classifications_file between preview & finalize MUST fail RUN_DIGEST_MISMATCH;
+    #                 ancestor directory symlink on ai_classifications_file MUST fail SYMLINK_INPUT_REJECTED!
+    ext_key = tmp_path / "ext_4g.key"
+    ext_key.write_bytes(os.urandom(48))
+    os.chmod(ext_key, 0o600)
+    dz = tmp_path / "dz_4g"
+    dz.mkdir()
+    oct_dz = _create_historical_oct_folder(dz / "oct")
+    wf_4g = tmp_path / "wf_4g"
+    comp = LocalWorkflowCompanion(workflows_root=wf_4g, dropzone_root=dz, authenticated_user="owner_alice", allowed_approvers=["owner_alice", "owner_bob"], owner_key_path=ext_key)
+    comp.drop_files_and_check(
+        session_id="s4g", workflow_name="wf-4g",
+        dropped_files=[oct_dz / "hoa_don_thang_10.xml", oct_dz / "sao_ke_ngan_hang.csv", oct_dz / "bao_cao_vat_thang_10_final.xlsx"],
+    )
+    comp.confirm_workflow_ui(session_id="s4g", workflow_name="wf-4g", export_mode="staging_replay")
+    nov_dz = dz / "nov"
+    nov_dz.mkdir()
+    n_inv = write_csv(nov_dz / "inv.csv", ["so_hd", "ngay_hd", "ten_ncc", "mst", "stk", "noi_dung", "trang_thai", "tien_hang", "tien_thue", "tong_tien"], [
+        {"so_hd": "HD-G1", "ngay_hd": "2026-11-05", "ten_ncc": "Cong Ty 4G", "mst": "0109994443", "stk": "1903999444333", "noi_dung": "Thue server T11", "trang_thai": "HOP_LE", "tien_hang": "10000000", "tien_thue": "1000000", "tong_tien": "11000000"},
+    ])
+    n_bnk = write_csv(nov_dz / "bnk.csv", ["ma_gd", "ngay_gd", "tham_chieu", "doi_tac", "so_tien_ck"], [
+        {"ma_gd": "CK-G1", "ngay_gd": "2026-11-06", "tham_chieu": "HD-G1", "doi_tac": "Cong Ty 4G", "so_tien_ck": "11000000"},
+    ])
+    n_gld = write_xlsx(nov_dz / "gld.xlsx", [("VAT_Report", ["invoice_no", "issue_date", "vendor_name", "tax_id", "account_code", "subtotal", "vat", "total"], [
+        {"invoice_no": "HD-G1", "issue_date": "2026-11-05", "vendor_name": "Cong Ty 4G", "tax_id": "0109994443", "account_code": "6427", "subtotal": "10000000", "vat": "1000000", "total": "11000000"},
+    ], ["subtotal", "vat", "total"])])
+    assert comp.run_holdout_ui(workflow_name="wf-4g", inputs={"primary_input": n_inv, "secondary_input_1": n_bnk}, expected_file=n_gld, out_dir=tmp_path / "h4g", period="2026-11", expected_rejected_keys=[])["ok"] is True
+
+    # P1-2: Multi-approver idempotent replay (Alice confirms -> Bob confirms 1.1s later -> Alice replays) MUST NOT break download_artifact!
+    led = ApprovalLedger(wf_4g / "wf-4g" / "vault" / "approvals.sqlite", key_path=ext_key)
+    bp_sha = json.loads((wf_4g / "wf-4g" / "draft_blueprint.json").read_text(encoding="utf-8"))["blueprint_sha256"]
+    c_a = led.issue_challenge(workflow="wf-4g", scope="blueprint_confirm", target_digest=bp_sha, export_mode="production")
+    t_a = led.sign_human_approval(challenge_id=c_a["challenge_id"], approved_by="owner_alice")
+    r_a1 = confirm_and_package_blueprint(wf_4g, "wf-4g", approved=True, expected_blueprint_sha256=bp_sha, export_mode="production", approved_by="owner_alice", challenge_id=c_a["challenge_id"], approval_token=t_a, package=True, owner_key_path=ext_key)
+    assert r_a1["ok"] is True
+    time.sleep(1.1)
+    c_b = led.issue_challenge(workflow="wf-4g", scope="blueprint_confirm", target_digest=bp_sha, export_mode="production")
+    t_b = led.sign_human_approval(challenge_id=c_b["challenge_id"], approved_by="owner_bob")
+    r_b1 = confirm_and_package_blueprint(wf_4g, "wf-4g", approved=True, expected_blueprint_sha256=bp_sha, export_mode="production", approved_by="owner_bob", challenge_id=c_b["challenge_id"], approval_token=t_b, package=True, owner_key_path=ext_key)
+    assert r_b1["ok"] is True
+    # Alice replays her original confirmation -> MUST stay idempotent & NOT promote stale zip_sha256!
+    r_a2 = confirm_and_package_blueprint(wf_4g, "wf-4g", approved=True, expected_blueprint_sha256=bp_sha, export_mode="production", approved_by="owner_alice", challenge_id=c_a["challenge_id"], approval_token=t_a, package=True, owner_key_path=ext_key)
+    assert r_a2["ok"] is True
+    assert comp.download_artifact(kind="shareable_zip", workflow_name="wf-4g", requester="anyone").is_file()
+
+    # P1-1: Unclassified invoice + ai_classifications_file tamper between preview & finalize MUST fail RUN_DIGEST_MISMATCH!
+    u_inv = write_csv(nov_dz / "unclass.csv", ["so_hd", "ngay_hd", "ten_ncc", "mst", "stk", "noi_dung", "trang_thai", "tien_hang", "tien_thue", "tong_tien"], [
+        {"so_hd": "HD-U1", "ngay_hd": "2026-11-05", "ten_ncc": "Cong Ty La", "mst": "0109991234", "stk": "1903999123456", "noi_dung": "Chi phi khac", "trang_thai": "HOP_LE", "tien_hang": "5000000", "tien_thue": "500000", "tong_tien": "5500000"},
+    ])
+    ai_f = tmp_path / "ai_cls.json"
+    ai_f.write_text(json.dumps({"HD-U1": {"account_code": "6427"}}), encoding="utf-8")
+    p_ai = run_workflow(wf_4g, "wf-4g", inputs={"primary_input": u_inv, "secondary_input_1": n_bnk}, out_dir=tmp_path / "ai_prev", period="2026-11", run_mode="preview", ai_classifications_file=ai_f, owner_key_path=ext_key)
+    c_ai = p_ai["period_close_challenge"]["challenge_id"]
+    t_ai = led.sign_human_approval(challenge_id=c_ai, approved_by="owner_alice")
+    # Tamper ai_cls.json -> MUST fail closed with RUN_DIGEST_MISMATCH!
+    ai_f.write_text(json.dumps({"HD-U1": {"account_code": "9999"}}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="RUN_DIGEST_MISMATCH"):
+        run_workflow(
+            wf_4g, "wf-4g", inputs={"primary_input": u_inv, "secondary_input_1": n_bnk},
+            out_dir=tmp_path / "ai_fin", period="2026-11", run_mode="finalize",
+            expected_run_digest=p_ai["run_digest"], challenge_id=c_ai, approval_token=t_ai,
+            approved_by="owner_alice", ai_classifications_file=ai_f, owner_key_path=ext_key,
+        )
+
+    # P2-2: Ancestor directory symlink on ai_classifications_file MUST fail SYMLINK_INPUT_REJECTED!
+    real_sub = tmp_path / "real_sub"
+    real_sub.mkdir()
+    (real_sub / "cls.json").write_text("{}", encoding="utf-8")
+    sym_sub = tmp_path / "sym_sub"
+    sym_sub.symlink_to(real_sub)
+    with pytest.raises(ValueError, match="SYMLINK_INPUT_REJECTED"):
+        run_workflow(wf_4g, "wf-4g", inputs={"primary_input": n_inv, "secondary_input_1": n_bnk}, out_dir=tmp_path / "ai_anc", period="2026-11", ai_classifications_file=sym_sub / "cls.json", owner_key_path=ext_key)
+
+
+
+
+
+
+

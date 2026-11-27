@@ -29,6 +29,24 @@ from kintsugi.scanner import KintsugiScanner
 MCP_PROTOCOL_VERSION = "2024-11-05"
 MAX_MCP_READ_BYTES = 10 * 1024 * 1024
 
+_QUOTED_POSIX_PATH_RE = re.compile(r"""(['"])(?:/[^'"\n/]+)+/([^/'"\n]+)/?\1""")
+_QUOTED_WIN_PATH_RE = re.compile(r"""(['"])(?:[A-Za-z]:\\|\\\\[^'"\n\\]+\\)(?:[^'"\n\\]+\\)*([^\\'"\n]+)\\?\1""")
+_QUOTED_WIN_FWD_PATH_RE = re.compile(r"""(['"])[A-Za-z]:/(?:[^'"\n/]+/)*([^/'"\n]+)/?\1""")
+_UNQUOTED_POSIX_PATH_RE = re.compile(r"""(?<![A-Za-z0-9._/-])(?:/[^\s:'",()\[\]<>/]+)+/([^/\s:'",()\[\]<>]+)/?""")
+_UNQUOTED_WIN_PATH_RE = re.compile(r"""(?:[A-Za-z]:\\|\\\\[^\s:'",()\[\]<>\\]+\\)(?:[^\s:'",()\[\]<>\\]+\\)*([^\\\s:'",()\[\]<>]+)\\?""")
+_UNQUOTED_WIN_FWD_PATH_RE = re.compile(r"""[A-Za-z]:/(?:[^\s:'",()\[\]<>/]+/)*([^/\s:'",()\[\]<>]+)/?""")
+
+
+def _scrub_host_paths_for_chat(err_msg: str) -> str:
+    """Defense-in-depth scrub stripping absolute POSIX/Windows path prefixes down to basenames."""
+    out = _QUOTED_POSIX_PATH_RE.sub(r"\1\2\1", err_msg)
+    out = _QUOTED_WIN_PATH_RE.sub(r"\1\2\1", out)
+    out = _QUOTED_WIN_FWD_PATH_RE.sub(r"\1\2\1", out)
+    out = _UNQUOTED_POSIX_PATH_RE.sub(r"\1", out)
+    out = _UNQUOTED_WIN_PATH_RE.sub(r"\1", out)
+    out = _UNQUOTED_WIN_FWD_PATH_RE.sub(r"\1", out)
+    return out
+
 
 def _is_macos_system_root_symlink(path: Path) -> bool:
     if sys.platform != "darwin":
@@ -710,7 +728,9 @@ def _workflow_builder_tool_definitions() -> list[Dict[str, Any]]:
                     "title": {"type": "string", "default": ""},
                     "domain": {"type": "string", "default": "general"},
                     "scale_money": {"type": "boolean", "default": False},
+                    "locale_number_format": {"type": "string", "enum": ["auto", "vn_eu", "us"], "default": "auto", "description": "Explicit decimal/thousands format (`vn_eu` for 1.234,56; `us` for 1,234.56; or `auto`)"},
                     "ignore_media_files": {"type": "boolean", "default": False, "description": "Set true ONLY after user confirms images/PDFs are reference-only and safe to skip"},
+                    "extract_media_local": {"type": "boolean", "default": False, "description": "Set true to run 100% offline local PDF text / OS Vision OCR extraction into 0600 staging for human review"},
                     "ignore_aux_files": {"type": "boolean", "default": False, "description": "Set true ONLY after user confirms auxiliary .docx/.txt files can be skipped"},
                     "language": {"type": "string", "enum": ["vi", "en"], "default": "vi"},
                     "workflows_root": {"type": "string", "default": "workflows"},
@@ -748,12 +768,14 @@ def _workflow_builder_tool_definitions() -> list[Dict[str, Any]]:
         {
             "name": "kintsugi_workflow_confirm",
             "description": (
-                "Fail-Closed Confirmation & Packaging Gate. Call with `approved=true` ONLY AFTER the user "
-                "explicitly confirms in chat that the workflow blueprint is complete. Locks rules/template/"
-                "privacy, scrubs local paths, compiles WORKFLOW_SKILL.md, and packages clean `.zip`."
+                "Fail-Closed 3-Tier Confirmation & Packaging Gate with SQLite HMAC Human-Approval Lock & "
+                "Schema-Allowlisted DLP ZIP. Requires a single-use `challenge_id` + `approval_token` signed "
+                "by the trusted local client/CLI (LLM self-approval is rejected fail-closed!). "
+                "`staging_replay` locks rules for blind Holdout testing; `production` requires a passed Holdout "
+                "receipt (`HLD-*`) for this exact `blueprint_sha256`; `unverified_template_only` is strictly for blank templates."
             ),
             "annotations": {
-                "title": "Confirm & Package Workflow (Requires Explicit User Approval)",
+                "title": "Confirm & Package Workflow (Requires Trusted Human HMAC Approval)",
                 "readOnlyHint": False,
                 "destructiveHint": False,
                 "idempotentHint": True,
@@ -761,12 +783,20 @@ def _workflow_builder_tool_definitions() -> list[Dict[str, Any]]:
             },
             "inputSchema": {
                 "type": "object",
-                "required": ["name", "approved", "expected_blueprint_sha256"],
+                "required": ["name", "approved", "expected_blueprint_sha256", "approved_by", "challenge_id", "approval_token"],
                 "properties": {
                     "name": {"type": "string"},
-                    "approved": {"type": "boolean", "description": "MUST be true only after explicit user confirmation in chat"},
-                    "expected_blueprint_sha256": {"type": "string", "description": "REQUIRED SHA-256 digest of the exact draft blueprint the user reviewed"},
-                    "allow_unverified_backtest": {"type": "boolean", "default": False, "description": "Set true ONLY when user explicitly approves a blank-template or customized-rule workflow whose historical replay intentionally differs"},
+                    "approved": {"type": "boolean", "description": "MUST be true only after explicit human owner confirmation"},
+                    "expected_blueprint_sha256": {"type": "string", "description": "REQUIRED SHA-256 digest of the exact draft blueprint reviewed"},
+                    "export_mode": {
+                        "type": "string",
+                        "enum": ["staging_replay", "production", "unverified_template_only"],
+                        "default": "staging_replay",
+                        "description": "'staging_replay' for blind Holdout prep; 'production' ONLY after Holdout passed; 'unverified_template_only' strictly for blank templates",
+                    },
+                    "approved_by": {"type": "string", "description": "Authenticated human owner/reviewer identity (never AI/bot)"},
+                    "challenge_id": {"type": "string", "description": "Single-use SQLite approval challenge ID bound to this digest & mode"},
+                    "approval_token": {"type": "string", "description": "HMAC-V1 human approval token minted by the trusted local client/CLI"},
                     "package": {"type": "boolean", "default": True},
                     "out_zip": {"type": "string"},
                     "workflows_root": {"type": "string", "default": "workflows"},
@@ -776,11 +806,13 @@ def _workflow_builder_tool_definitions() -> list[Dict[str, Any]]:
         {
             "name": "kintsugi_workflow_run",
             "description": (
-                "Execute a confirmed/packaged workflow offline on new period files with 0600 Privacy Vault, "
-                "exact Decimal filters, Business Scars, live Excel =SUM() output, and Truth Gate."
+                "Execute a confirmed workflow offline (`run_mode='preview'` or HMAC-locked `'finalize'`) on "
+                "new period files (`period='2026-11'`, `'2026-Q4'`, etc.) with strict missing/empty/wrong-period "
+                "secondary-source guards, 0600 Privacy Vault, exact Decimal rules, live Excel =SUM(), and optional "
+                "blind Holdout verification (`holdout_expected_file`). Chat outputs are automatically redacted."
             ),
             "annotations": {
-                "title": "Run Packaged Workflow on New Period Data",
+                "title": "Run Workflow Preview, Finalize Period Close, or Verify Blind Holdout",
                 "readOnlyHint": False,
                 "destructiveHint": False,
                 "idempotentHint": False,
@@ -791,11 +823,21 @@ def _workflow_builder_tool_definitions() -> list[Dict[str, Any]]:
                 "required": ["name", "inputs", "out_dir"],
                 "properties": {
                     "name": {"type": "string"},
-                    "inputs": {"type": "object", "description": "Map of source_name -> file_path"},
+                    "inputs": {"type": "object", "description": "Map of logical role (primary_input, secondary_input_1) -> file_path"},
                     "out_dir": {"type": "string"},
+                    "period": {"type": "string", "description": "Dynamic target period (e.g. '2026-11', '2026-Q4', '2026', '2026-11-01..2026-11-30')"},
+                    "locale_number_format": {"type": "string", "enum": ["auto", "vn_eu", "us"]},
+                    "run_mode": {"type": "string", "enum": ["preview", "finalize"], "default": "preview"},
+                    "expected_run_digest": {"type": "string", "description": "Required when run_mode='finalize'"},
+                    "challenge_id": {"type": "string", "description": "Required when run_mode='finalize'"},
+                    "approval_token": {"type": "string", "description": "HMAC-V1 human approval token required when run_mode='finalize'"},
+                    "approved_by": {"type": "string", "description": "Human approver required when run_mode='finalize'"},
                     "scale_money": {"type": "boolean"},
                     "ai_classifications_file": {"type": "string"},
                     "strict_truth_gate": {"type": "boolean", "default": False},
+                    "holdout_expected_file": {"type": "string", "description": "Optional independent Gold Output file for blind cross-period Holdout verification"},
+                    "expected_rejected_keys": {"type": "array", "items": {"type": "string"}},
+                    "expected_rejection_reasons": {"type": "object"},
                     "workflows_root": {"type": "string", "default": "workflows"},
                 },
             },
@@ -872,6 +914,14 @@ class KintsugiMCPServer:
             tools.extend(_workflow_builder_tool_definitions())
         return tools
 
+    def _allowed_prompt_names(self) -> set[str]:
+        if self.profile == "workflow":
+            return {"kintsugi-create-workflow"}
+        names = {"kintsugi-audit-code", "kintsugi-evolve-scar", "kintsugi-integrate-harness"}
+        if self.profile == "full":
+            names.add("kintsugi-create-workflow")
+        return names
+
     def handle_request(self, message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         method = message.get("method")
         msg_id = message.get("id")
@@ -911,6 +961,12 @@ class KintsugiMCPServer:
                 }
 
             if method == "resources/list":
+                if self.profile == "workflow":
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {"resources": []},
+                    }
                 return {
                     "jsonrpc": "2.0",
                     "id": msg_id,
@@ -934,6 +990,10 @@ class KintsugiMCPServer:
 
             if method == "resources/read":
                 uri = str(params.get("uri") or "kintsugi://posture/summary")
+                if self.profile == "workflow":
+                    raise PermissionError(
+                        f"RESOURCE_NOT_ENABLED_IN_PROFILE: '{uri}' is disabled in MCP profile='{self.profile}'"
+                    )
                 if uri == "kintsugi://ledger/scars":
                     payload = {"count": len(self.ledger.all()), "scars": [s.to_dict() for s in self.ledger.all()]}
                 else:
@@ -971,54 +1031,56 @@ class KintsugiMCPServer:
                 }
 
             if method == "prompts/list":
-                prompts = [
-                    {
-                        "name": "kintsugi-audit-code",
-                        "description": "Audit a code file or snippet against Kintsugi Golden Scars and @LOGIC/2 state-machine invariants.",
-                        "arguments": [
-                            {
-                                "name": "file_path",
-                                "description": "Path to the file to audit",
-                                "required": True,
-                            }
-                        ],
-                    },
-                    {
-                        "name": "kintsugi-evolve-scar",
-                        "description": "Evolve a runtime failure or bug traceback into a self-verified Golden Scar and domain-routed KMI/1 shard.",
-                        "arguments": [
-                            {
-                                "name": "error_summary",
-                                "description": "Concise summary of the runtime failure or security bug",
-                                "required": True,
-                            },
-                            {
-                                "name": "raw_trace",
-                                "description": "Stack trace or offending code snippet",
-                                "required": False,
-                            },
-                        ],
-                    },
-                ]
-                if self.profile in {"workflow", "full"}:
-                    prompts.append(
+                workflow_prompt = {
+                    "name": "kintsugi-create-workflow",
+                    "description": "Zero-CLI conversational workflow builder for ANY industry (asks for inputs/output/template, stops fail-closed on missing data, confirms before packaging).",
+                    "arguments": [
                         {
-                            "name": "kintsugi-create-workflow",
-                            "description": "Zero-CLI conversational workflow builder for ANY industry (asks for inputs/output/template, stops fail-closed on missing data, confirms before packaging).",
+                            "name": "industry",
+                            "description": "Industry or domain (general, accounting, audit, hr, sales, operations, legal)",
+                            "required": False,
+                        },
+                        {
+                            "name": "language",
+                            "description": "Preferred user language (vi or en)",
+                            "required": False,
+                        },
+                    ],
+                }
+                if self.profile == "workflow":
+                    prompts = [workflow_prompt]
+                else:
+                    prompts = [
+                        {
+                            "name": "kintsugi-audit-code",
+                            "description": "Audit a code file or snippet against Kintsugi Golden Scars and @LOGIC/2 state-machine invariants.",
                             "arguments": [
                                 {
-                                    "name": "industry",
-                                    "description": "Industry or domain (general, accounting, audit, hr, sales, operations, legal)",
-                                    "required": False,
+                                    "name": "file_path",
+                                    "description": "Path to the file to audit",
+                                    "required": True,
+                                }
+                            ],
+                        },
+                        {
+                            "name": "kintsugi-evolve-scar",
+                            "description": "Evolve a runtime failure or bug traceback into a self-verified Golden Scar and domain-routed KMI/1 shard.",
+                            "arguments": [
+                                {
+                                    "name": "error_summary",
+                                    "description": "Concise summary of the runtime failure or security bug",
+                                    "required": True,
                                 },
                                 {
-                                    "name": "language",
-                                    "description": "Preferred user language (vi or en)",
+                                    "name": "raw_trace",
+                                    "description": "Stack trace or offending code snippet",
                                     "required": False,
                                 },
                             ],
-                        }
-                    )
+                        },
+                    ]
+                    if self.profile == "full":
+                        prompts.append(workflow_prompt)
                 return {
                     "jsonrpc": "2.0",
                     "id": msg_id,
@@ -1026,7 +1088,13 @@ class KintsugiMCPServer:
                 }
 
             if method == "prompts/get":
-                pname = str(params.get("name") or "kintsugi-audit-code")
+                raw_pname = params.get("name")
+                default_pname = "kintsugi-create-workflow" if self.profile == "workflow" else "kintsugi-audit-code"
+                pname = str(raw_pname) if raw_pname is not None else default_pname
+                if pname not in self._allowed_prompt_names():
+                    raise PermissionError(
+                        f"PROMPT_NOT_ENABLED_IN_PROFILE: '{pname}' is disabled in MCP profile='{self.profile}'"
+                    )
                 pargs = params.get("arguments") or {}
                 if pname == "kintsugi-create-workflow":
                     ind = str(pargs.get("industry") or "general")
@@ -1096,16 +1164,29 @@ class KintsugiMCPServer:
                 "error": {"code": -32601, "message": f"Method not found: {method}"},
             }
         except Exception as exc:  # noqa: BLE001 - JSON-RPC boundary returns structured MCP tool error
+            err_msg = str(exc)
+            req_tool_name = (
+                str(params.get("name") or "")
+                if isinstance(params, dict) and method == "tools/call"
+                else ""
+            )
+            if self.profile == "workflow" or req_tool_name.startswith("kintsugi_workflow_"):
+                err_msg = _scrub_host_paths_for_chat(err_msg)
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
                 "result": {
-                    "content": [{"type": "text", "text": f"Error: {exc}"}],
+                    "content": [{"type": "text", "text": f"Error: {err_msg}"}],
                     "isError": True,
                 },
             }
 
     def _dispatch_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        allowed_tools = {t["name"] for t in self.active_tools()}
+        if name not in allowed_tools:
+            raise PermissionError(
+                f"TOOL_NOT_ENABLED_IN_PROFILE: '{name}' is disabled in MCP profile='{self.profile}'"
+            )
         if name == "kintsugi_scan_code":
             scanner = KintsugiScanner(self.ledger.all())
             code = args.get("code")
@@ -1363,7 +1444,7 @@ class KintsugiMCPServer:
                 assess_workflow_intake,
                 workflow_onboarding_guide,
             )
-            from kintsugi.workflow_base.store import run_workflow
+            from kintsugi.workflow_base.store import run_workflow, verify_holdout_period
 
             wf_root = Path(str(args.get("workflows_root") or "workflows")).resolve()
             if name == "kintsugi_workflow_intake_guide":
@@ -1385,9 +1466,12 @@ class KintsugiMCPServer:
                     output_file=Path(str(args["output_file"])) if args.get("output_file") else None,
                     primary_input_file=Path(str(args["primary_input_file"])) if args.get("primary_input_file") else None,
                     scale_money=bool(args.get("scale_money", False)),
+                    locale_number_format=str(args.get("locale_number_format") or "auto"),
                     ignore_media_files=bool(args.get("ignore_media_files", False)),
+                    extract_media_local=bool(args.get("extract_media_local", False)),
                     ignore_aux_files=bool(args.get("ignore_aux_files", False)),
                     language=str(args.get("language") or "vi"),
+                    sanitize_for_chat=True,
                 )
             if name == "kintsugi_workflow_customize":
                 return customize_blueprint(
@@ -1406,25 +1490,53 @@ class KintsugiMCPServer:
                     str(args["name"]),
                     approved=bool(args.get("approved", False)),
                     expected_blueprint_sha256=str(args.get("expected_blueprint_sha256") or ""),
-                    require_digest=True,
-                    allow_unverified_backtest=bool(args.get("allow_unverified_backtest", False)),
+                    export_mode=str(args.get("export_mode") or "staging_replay"),
+                    approved_by=str(args.get("approved_by") or ""),
+                    challenge_id=str(args.get("challenge_id") or ""),
+                    approval_token=str(args.get("approval_token") or ""),
                     package=bool(args.get("package", True)),
                     out_zip=Path(str(args["out_zip"])) if args.get("out_zip") else None,
+                    sanitize_for_chat=True,
                 )
             if name == "kintsugi_workflow_run":
                 inp_raw = args.get("inputs") or {}
                 if not isinstance(inp_raw, dict) or not inp_raw:
                     raise ValueError("INVALID_INPUTS: expected non-empty map of source_name -> file_path")
+                inp_paths = {str(k): Path(str(v)) for k, v in inp_raw.items()}
+                if args.get("holdout_expected_file"):
+                    period_val = str(args.get("period") or "").strip()
+                    if not period_val:
+                        raise ValueError("HOLDOUT_PERIOD_REQUIRED: provide `period` (e.g. '2026-11') when running holdout verification")
+                    return verify_holdout_period(
+                        wf_root,
+                        str(args["name"]),
+                        inputs=inp_paths,
+                        expected_file=Path(str(args["holdout_expected_file"])),
+                        out_dir=Path(str(args["out_dir"])),
+                        period=period_val,
+                        locale_number_format=args.get("locale_number_format"),
+                        expected_rejected_keys=args.get("expected_rejected_keys"),
+                        expected_rejection_reasons=args.get("expected_rejection_reasons"),
+                        sanitize_for_chat=True,
+                    )
                 return run_workflow(
                     wf_root,
                     str(args["name"]),
-                    inputs={str(k): Path(str(v)) for k, v in inp_raw.items()},
+                    inputs=inp_paths,
                     out_dir=Path(str(args["out_dir"])),
+                    period=args.get("period"),
+                    locale_number_format=args.get("locale_number_format"),
                     scale_money=args.get("scale_money") if "scale_money" in args else None,
                     ai_classifications_file=(
                         Path(str(args["ai_classifications_file"])) if args.get("ai_classifications_file") else None
                     ),
                     strict_truth_gate=bool(args.get("strict_truth_gate", False)),
+                    run_mode=str(args.get("run_mode") or "preview"),
+                    expected_run_digest=str(args.get("expected_run_digest") or ""),
+                    challenge_id=str(args.get("challenge_id") or ""),
+                    approval_token=str(args.get("approval_token") or ""),
+                    approved_by=str(args.get("approved_by") or ""),
+                    sanitize_for_chat=True,
                 )
 
         if self.profile in {"v3", "full"} and name == "kintsugi_delivery_telemetry":

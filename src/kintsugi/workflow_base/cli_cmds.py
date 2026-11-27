@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from kintsugi.workflow_base.approval_ledger import ApprovalLedger
 from kintsugi.workflow_base.discovery import (
     confirm_and_package_blueprint,
     customize_blueprint,
@@ -17,6 +18,7 @@ from kintsugi.workflow_base.intake import (
     workflow_onboarding_guide,
 )
 from kintsugi.workflow_base.store import (
+    _resolve_workflow_dir,
     init_workflow,
     list_workflows,
     package_workflow,
@@ -24,6 +26,7 @@ from kintsugi.workflow_base.store import (
     teach_input,
     teach_rule,
     teach_template,
+    verify_holdout_period,
     verify_workflow_gold,
     workflow_status,
 )
@@ -110,6 +113,14 @@ def register_workflow_parsers(sub: Any) -> None:
     p_run.add_argument("name", help="Workflow slug")
     p_run.add_argument("--input", action="append", required=True, help="Input binding SOURCE_NAME=PATH (repeatable)")
     p_run.add_argument("--out", required=True, help="Output directory for report (.xlsx/.csv), shielded files, vault & audit trail")
+    p_run.add_argument("--period", default=None, help="Dynamic target period (e.g. 2026-11, 2026-Q4, 2026)")
+    p_run.add_argument("--locale", choices=["auto", "vn_eu", "us"], default=None, help="Explicit number format locale")
+    p_run.add_argument("--run-mode", choices=["preview", "finalize"], default="preview", help="preview (safe) or finalize (book-closing, requires PRODUCTION_VERIFIED + HMAC)")
+    p_run.add_argument("--expected-run-digest", default="", help="Run digest from preview required for --run-mode finalize")
+    p_run.add_argument("--approved-by", default="", help="Authenticated human owner identity for --run-mode finalize")
+    p_run.add_argument("--challenge-id", default="", help="Optional explicit challenge ID")
+    p_run.add_argument("--approval-token", default="", help="Optional explicit HMAC-V1 approval token")
+    p_run.add_argument("--holdout-expected", default=None, help="Independent Gold Output file for blind cross-period Holdout verification")
     p_run.add_argument("--scale-money", action="store_true", help="Scale monetary columns by secret local factor K in shielded files")
     p_run.add_argument("--ai-classifications", default=None, help="Optional JSON file with LLM classifications for shielded review queue")
     p_run.add_argument("--strict", action="store_true", help="Fail Truth Gate if any row still needs human/AI review")
@@ -149,7 +160,9 @@ def register_workflow_parsers(sub: Any) -> None:
     p_intake.add_argument("--title", default="", help="Human-readable workflow title")
     p_intake.add_argument("--domain", default="general", help="Industry / domain tag")
     p_intake.add_argument("--scale-money", action="store_true", help="Enable secret local Decimal scaling")
+    p_intake.add_argument("--locale", choices=["auto", "vn_eu", "us"], default="auto", help="Explicit number format locale")
     p_intake.add_argument("--ignore-media-files", action="store_true", help="Skip media files after explicit user confirmation")
+    p_intake.add_argument("--extract-media-local", action="store_true", help="Run 100% offline local PDF text / OS Vision OCR staging")
     p_intake.add_argument("--ignore-aux-files", action="store_true", help="Skip auxiliary docs after explicit user confirmation")
     p_intake.add_argument("--lang", default="vi", choices=["vi", "en"], help="Response language")
     p_intake.add_argument("--root", default="workflows")
@@ -166,6 +179,7 @@ def register_workflow_parsers(sub: Any) -> None:
     p_disc.add_argument("--title", default="", help="Human-readable workflow title")
     p_disc.add_argument("--domain", default="accounting", help="Domain tag")
     p_disc.add_argument("--scale-money", action="store_true", help="Enable secret local Decimal scaling in privacy policy")
+    p_disc.add_argument("--locale", choices=["auto", "vn_eu", "us"], default="auto", help="Explicit number format locale")
     p_disc.add_argument("--root", default="workflows")
 
     # customize (Part 2: edit any part of draft blueprint before user approval)
@@ -183,15 +197,23 @@ def register_workflow_parsers(sub: Any) -> None:
     p_cust.add_argument("--resolve-questions", action="store_true", help="Mark open questions as resolved after customization")
     p_cust.add_argument("--root", default="workflows")
 
-    # confirm (Part 2: explicit user approval gate -> commit & package workflow)
+    # confirm (Part 2: explicit human HMAC approval gate -> 3-tier release)
     p_conf = wf_sub.add_parser(
         "confirm",
-        help="Confirm reviewed blueprint (--approve) and package into a clean reusable workflow",
+        help="Confirm reviewed blueprint (--approve --expected-sha256 --approved-by) under 3-tier release gate",
     )
     p_conf.add_argument("name", help="Workflow slug")
-    p_conf.add_argument("--approve", action="store_true", help="Explicit owner confirmation to lock & package blueprint")
-    p_conf.add_argument("--expected-sha256", default="", help="Optional blueprint SHA-256 digest to bind approval")
-    p_conf.add_argument("--allow-custom-delta", action="store_true", help="Allow confirming a customized/blank-template blueprint whose replay intentionally differs")
+    p_conf.add_argument("--approve", action="store_true", help="Explicit owner confirmation to lock workflow")
+    p_conf.add_argument("--expected-sha256", default="", help="REQUIRED blueprint SHA-256 digest to bind approval")
+    p_conf.add_argument(
+        "--export-mode",
+        choices=["staging_replay", "production", "unverified_template_only"],
+        default="staging_replay",
+        help="staging_replay (for blind Holdout), production (ONLY after Holdout passed), or unverified_template_only (blank template only)",
+    )
+    p_conf.add_argument("--approved-by", default="", help="Authenticated local human owner identity (required)")
+    p_conf.add_argument("--challenge-id", default="", help="Optional explicit SQLite challenge ID")
+    p_conf.add_argument("--approval-token", default="", help="Optional explicit HMAC-V1 approval token")
     p_conf.add_argument("--no-package", action="store_true", help="Commit confirmed workflow without generating .zip")
     p_conf.add_argument("--out", default=None, help="Optional output .zip path")
     p_conf.add_argument("--root", default="workflows")
@@ -254,15 +276,35 @@ def handle_workflow_command(args: argparse.Namespace) -> Optional[int]:
         res = teach_rule(Path(args.root), args.name, kind="scar", rule_spec=spec)
     elif act == "run":
         inp_map = {k: Path(v) for k, v in _parse_kv_pairs(args.input).items()}
-        res = run_workflow(
-            Path(args.root),
-            args.name,
-            inputs=inp_map,
-            out_dir=Path(args.out),
-            scale_money=True if args.scale_money else None,
-            ai_classifications_file=Path(args.ai_classifications) if args.ai_classifications else None,
-            strict_truth_gate=bool(args.strict),
-        )
+        if args.holdout_expected:
+            if not args.period:
+                raise ValueError("HOLDOUT_PERIOD_REQUIRED: pass --period (e.g. 2026-11) with --holdout-expected")
+            res = verify_holdout_period(
+                Path(args.root),
+                args.name,
+                inputs=inp_map,
+                expected_file=Path(args.holdout_expected),
+                out_dir=Path(args.out),
+                period=args.period,
+                locale_number_format=args.locale,
+            )
+        else:
+            res = run_workflow(
+                Path(args.root),
+                args.name,
+                inputs=inp_map,
+                out_dir=Path(args.out),
+                period=args.period,
+                locale_number_format=args.locale,
+                scale_money=True if args.scale_money else None,
+                ai_classifications_file=Path(args.ai_classifications) if args.ai_classifications else None,
+                strict_truth_gate=bool(args.strict),
+                run_mode=args.run_mode,
+                expected_run_digest=args.expected_run_digest,
+                challenge_id=args.challenge_id,
+                approval_token=args.approval_token,
+                approved_by=args.approved_by,
+            )
     elif act == "verify-gold":
         res = verify_workflow_gold(
             Path(args.root),
@@ -290,7 +332,9 @@ def handle_workflow_command(args: argparse.Namespace) -> Optional[int]:
             output_file=Path(args.output) if args.output else None,
             primary_input_file=Path(args.primary_input) if args.primary_input else None,
             scale_money=bool(args.scale_money),
+            locale_number_format=args.locale,
             ignore_media_files=bool(args.ignore_media_files),
+            extract_media_local=bool(args.extract_media_local),
             ignore_aux_files=bool(args.ignore_aux_files),
             language=args.lang,
         )
@@ -304,6 +348,7 @@ def handle_workflow_command(args: argparse.Namespace) -> Optional[int]:
             output_file=Path(args.output) if args.output else None,
             primary_input_file=Path(args.primary_input) if args.primary_input else None,
             scale_money=bool(args.scale_money),
+            locale_number_format=args.locale,
         )
     elif act == "customize":
         patch_obj = None
@@ -322,12 +367,31 @@ def handle_workflow_command(args: argparse.Namespace) -> Optional[int]:
             resolve_questions=bool(args.resolve_questions),
         )
     elif act == "confirm":
+        cid = str(args.challenge_id or "").strip()
+        tok = str(args.approval_token or "").strip()
+        actor = str(args.approved_by or "").strip()
+        # Local trusted OS CLI owner signing: when human runs CLI directly with --approve --expected-sha256 --approved-by,
+        # sign single-use challenge using local `0600` vault/.owner_approval.key!
+        if args.approve and args.expected_sha256.strip() and actor and (not cid or not tok):
+            wf_dir = _resolve_workflow_dir(Path(args.root), args.name)
+            ledger = ApprovalLedger(wf_dir / "vault" / "approvals.sqlite")
+            chg = ledger.issue_challenge(
+                workflow=wf_dir.name,
+                scope="blueprint_confirm",
+                target_digest=args.expected_sha256.strip(),
+                export_mode=args.export_mode,
+            )
+            cid = chg["challenge_id"]
+            tok = ledger.sign_human_approval(challenge_id=cid, approved_by=actor)
         res = confirm_and_package_blueprint(
             Path(args.root),
             args.name,
             approved=bool(args.approve),
             expected_blueprint_sha256=args.expected_sha256,
-            allow_unverified_backtest=bool(args.allow_custom_delta),
+            export_mode=args.export_mode,
+            approved_by=actor,
+            challenge_id=cid,
+            approval_token=tok,
             package=not bool(args.no_package),
             out_zip=Path(args.out) if args.out else None,
         )
