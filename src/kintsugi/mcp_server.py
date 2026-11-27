@@ -768,14 +768,15 @@ def _workflow_builder_tool_definitions() -> list[Dict[str, Any]]:
         {
             "name": "kintsugi_workflow_confirm",
             "description": (
-                "Fail-Closed 3-Tier Confirmation & Packaging Gate with SQLite HMAC Human-Approval Lock & "
+                "Fail-Closed 3-Tier Confirmation & Packaging Gate with Verify-Only Public-Key Human-Approval Lock & "
                 "Schema-Allowlisted DLP ZIP. Requires a single-use `challenge_id` + `approval_token` signed "
-                "by the trusted local client/CLI (LLM self-approval is rejected fail-closed!). "
-                "`staging_replay` locks rules for blind Holdout testing; `production` requires a passed Holdout "
-                "receipt (`HLD-*`) for this exact `blueprint_sha256`; `unverified_template_only` is strictly for blank templates."
+                "strictly outside MCP by the human owner's private key (LLM self-approval and MCP signing are forbidden!). "
+                "`staging_replay` locks rules for blind Holdout testing; `production` requires a passed owner-sealed "
+                "Holdout receipt (`HLD-*`) matching BOTH exact `blueprint_sha256` AND live `effective_rules_sha256`; "
+                "`unverified_template_only` is strictly for blank templates."
             ),
             "annotations": {
-                "title": "Confirm & Package Workflow (Requires Trusted Human HMAC Approval)",
+                "title": "Confirm & Package Workflow (Verify-Only Public-Key Owner Approval)",
                 "readOnlyHint": False,
                 "destructiveHint": False,
                 "idempotentHint": True,
@@ -796,7 +797,9 @@ def _workflow_builder_tool_definitions() -> list[Dict[str, Any]]:
                     },
                     "approved_by": {"type": "string", "description": "Authenticated human owner/reviewer identity (never AI/bot)"},
                     "challenge_id": {"type": "string", "description": "Single-use SQLite approval challenge ID bound to this digest & mode"},
-                    "approval_token": {"type": "string", "description": "HMAC-V1 human approval token minted by the trusted local client/CLI"},
+                    "approval_token": {"type": "string", "description": "Asymmetric human approval signature minted outside MCP by the owner's private key"},
+                    "owner_public_key_path": {"type": "string", "description": "Optional path to owner public verification key (verify-only)"},
+                    "owner_public_key_hex": {"type": "string", "description": "Optional hex-encoded owner public verification key (verify-only)"},
                     "package": {"type": "boolean", "default": True},
                     "out_zip": {"type": "string"},
                     "workflows_root": {"type": "string", "default": "workflows"},
@@ -806,13 +809,15 @@ def _workflow_builder_tool_definitions() -> list[Dict[str, Any]]:
         {
             "name": "kintsugi_workflow_run",
             "description": (
-                "Execute a confirmed workflow offline (`run_mode='preview'` or HMAC-locked `'finalize'`) on "
+                "Execute a confirmed workflow offline (`run_mode='preview'` or owner-signed `'finalize'`) on "
                 "new period files (`period='2026-11'`, `'2026-Q4'`, etc.) with strict missing/empty/wrong-period "
-                "secondary-source guards, 0600 Privacy Vault, exact Decimal rules, live Excel =SUM(), and optional "
-                "blind Holdout verification (`holdout_expected_file`). Chat outputs are automatically redacted."
+                "secondary-source guards, 0600 Privacy Vault, exact Decimal rules, live Excel =SUM(), atomic "
+                "crash-safe publication bundle, and optional blind Holdout verification (REQUIRES owner-signed "
+                "`holdout_oracle_envelope`; unsealed `holdout_expected_file` is rejected fail-closed!). "
+                "Chat outputs are automatically redacted."
             ),
             "annotations": {
-                "title": "Run Workflow Preview, Finalize Period Close, or Verify Blind Holdout",
+                "title": "Run Workflow Preview, Finalize Period Close, or Verify Owner-Sealed Blind Holdout",
                 "readOnlyHint": False,
                 "destructiveHint": False,
                 "idempotentHint": False,
@@ -830,14 +835,18 @@ def _workflow_builder_tool_definitions() -> list[Dict[str, Any]]:
                     "run_mode": {"type": "string", "enum": ["preview", "finalize"], "default": "preview"},
                     "expected_run_digest": {"type": "string", "description": "Required when run_mode='finalize'"},
                     "challenge_id": {"type": "string", "description": "Required when run_mode='finalize'"},
-                    "approval_token": {"type": "string", "description": "HMAC-V1 human approval token required when run_mode='finalize'"},
+                    "approval_token": {"type": "string", "description": "Owner-signed asymmetric approval token required when run_mode='finalize'"},
                     "approved_by": {"type": "string", "description": "Human approver required when run_mode='finalize'"},
+                    "owner_public_key_path": {"type": "string", "description": "Optional path to owner public verification key (verify-only)"},
+                    "owner_public_key_hex": {"type": "string", "description": "Optional hex-encoded owner public verification key (verify-only)"},
                     "scale_money": {"type": "boolean"},
                     "ai_classifications_file": {"type": "string"},
                     "strict_truth_gate": {"type": "boolean", "default": False},
-                    "holdout_expected_file": {"type": "string", "description": "Optional independent Gold Output file for blind cross-period Holdout verification"},
-                    "expected_rejected_keys": {"type": "array", "items": {"type": "string"}},
-                    "expected_rejection_reasons": {"type": "object"},
+                    "holdout_expected_file": {"type": "string", "description": "Independent Gold Output file for blind Holdout (REQUIRES `holdout_oracle_envelope`)"},
+                    "holdout_oracle_envelope": {
+                        "oneOf": [{"type": "object"}, {"type": "string"}],
+                        "description": "Owner-signed holdout oracle envelope (JSON object or file path) REQUIRED for blind cross-period Holdout verification",
+                    },
                     "workflows_root": {"type": "string", "default": "workflows"},
                 },
             },
@@ -1485,6 +1494,8 @@ class KintsugiMCPServer:
                     resolve_questions=bool(args.get("resolve_questions", False)),
                 )
             if name == "kintsugi_workflow_confirm":
+                pub_path_raw = args.get("owner_public_key_path")
+                pub_hex_raw = str(args.get("owner_public_key_hex") or "").strip() or None
                 return confirm_and_package_blueprint(
                     wf_root,
                     str(args["name"]),
@@ -1494,6 +1505,8 @@ class KintsugiMCPServer:
                     approved_by=str(args.get("approved_by") or ""),
                     challenge_id=str(args.get("challenge_id") or ""),
                     approval_token=str(args.get("approval_token") or ""),
+                    owner_public_key_path=Path(str(pub_path_raw)) if pub_path_raw else None,
+                    owner_public_key_hex=pub_hex_raw,
                     package=bool(args.get("package", True)),
                     out_zip=Path(str(args["out_zip"])) if args.get("out_zip") else None,
                     sanitize_for_chat=True,
@@ -1503,10 +1516,28 @@ class KintsugiMCPServer:
                 if not isinstance(inp_raw, dict) or not inp_raw:
                     raise ValueError("INVALID_INPUTS: expected non-empty map of source_name -> file_path")
                 inp_paths = {str(k): Path(str(v)) for k, v in inp_raw.items()}
-                if args.get("holdout_expected_file"):
+                pub_path_raw = args.get("owner_public_key_path")
+                pub_path = Path(str(pub_path_raw)) if pub_path_raw else None
+                pub_hex = str(args.get("owner_public_key_hex") or "").strip() or None
+                raw_oracle = args.get("holdout_oracle_envelope")
+                if args.get("holdout_expected_file") or raw_oracle is not None:
+                    if raw_oracle is None or (isinstance(raw_oracle, str) and not raw_oracle.strip()):
+                        raise PermissionError(
+                            "HOLDOUT_ORACLE_SEAL_REQUIRED: owner-signed `holdout_oracle_envelope` is mandatory "
+                            "for blind Holdout verification; unsealed `holdout_expected_file` is rejected fail-closed."
+                        )
+                    if not args.get("holdout_expected_file"):
+                        raise ValueError(
+                            "HOLDOUT_EXPECTED_FILE_REQUIRED: provide `holdout_expected_file` alongside `holdout_oracle_envelope`."
+                        )
                     period_val = str(args.get("period") or "").strip()
                     if not period_val:
-                        raise ValueError("HOLDOUT_PERIOD_REQUIRED: provide `period` (e.g. '2026-11') when running holdout verification")
+                        raise ValueError(
+                            "HOLDOUT_PERIOD_REQUIRED: provide `period` (e.g. '2026-11') when running holdout verification"
+                        )
+                    oracle_arg: Any = raw_oracle
+                    if isinstance(raw_oracle, str) and not raw_oracle.strip().startswith("{"):
+                        oracle_arg = Path(raw_oracle)
                     return verify_holdout_period(
                         wf_root,
                         str(args["name"]),
@@ -1515,8 +1546,12 @@ class KintsugiMCPServer:
                         out_dir=Path(str(args["out_dir"])),
                         period=period_val,
                         locale_number_format=args.get("locale_number_format"),
+                        holdout_oracle_envelope=oracle_arg,
+                        owner_public_key_path=pub_path,
+                        owner_public_key_hex=pub_hex,
                         expected_rejected_keys=args.get("expected_rejected_keys"),
                         expected_rejection_reasons=args.get("expected_rejection_reasons"),
+                        expected_matched_secondary_pairs=args.get("expected_matched_secondary_pairs"),
                         sanitize_for_chat=True,
                     )
                 return run_workflow(
@@ -1536,6 +1571,8 @@ class KintsugiMCPServer:
                     challenge_id=str(args.get("challenge_id") or ""),
                     approval_token=str(args.get("approval_token") or ""),
                     approved_by=str(args.get("approved_by") or ""),
+                    owner_public_key_path=pub_path,
+                    owner_public_key_hex=pub_hex,
                     sanitize_for_chat=True,
                 )
 

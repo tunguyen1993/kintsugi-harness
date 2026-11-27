@@ -13,6 +13,10 @@ import re as _re
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from kintsugi.workflow_base.tabular_io import (
+    EXCEL_MAX_SIGNIFICANT_DIGITS,
+    count_significant_digits,
+)
 from kintsugi.workflow_base.vault import fold_vietnamese_ascii, parse_decimal_strict
 
 _ISO_TS_RE = _re.compile(
@@ -620,6 +624,8 @@ def run_truth_gate(
     truth_config: Dict[str, Any],
     privacy_report: Optional[Dict[str, Any]] = None,
     locale_number_format: str = "auto",
+    allow_blank_sum_columns: Sequence[str] = (),
+    allow_precision_exceeding_excel_15_digits: bool = False,
 ) -> Dict[str, Any]:
     """Deterministic Accounting & Deliverable Truth Gate (fail-closed)."""
     checks: List[Dict[str, Any]] = []
@@ -661,19 +667,96 @@ def run_truth_gate(
             "detail": f"required={len(req_cols)}, missing={missing_cols}",
         })
 
-    # 4. Exact Decimal grand totals reconciliation
-    sum_cols = list(truth_config.get("sum_columns") or [])
+    # 4. Exact Decimal grand totals reconciliation (strict blank-money & Excel 15-sig-digit contract)
+    cfg_allow_blank = truth_config.get("allow_blank_sum_columns") or ()
+    allow_blank_set: Set[str] = {str(c) for c in cfg_allow_blank} | {str(c) for c in allow_blank_sum_columns}
+    allow_gt15 = bool(allow_precision_exceeding_excel_15_digits) or bool(
+        truth_config.get("allow_precision_exceeding_excel_15_digits", False)
+    )
+    sum_cols = list(
+        dict.fromkeys(
+            [
+                *(truth_config.get("sum_columns") or ()),
+                *(truth_config.get("check_totals_columns") or ()),
+            ]
+        )
+    )
     grand_totals: Dict[str, str] = {}
+    blank_money_violations: List[str] = []
+    invalid_money_violations: List[str] = []
+    precision_violations: List[str] = []
+
     for col in sum_cols:
         total = Decimal("0")
-        for r in output_rows:
-            total += parse_decimal_strict(r.get(col, "0"), locale=locale_number_format)
+        for row_idx, r in enumerate(output_rows, start=1):
+            raw_val = r.get(col, None)
+            raw_s = "" if raw_val is None else str(raw_val).strip()
+            if not raw_s:
+                if col not in allow_blank_set:
+                    blank_money_violations.append(
+                        f"BLANK_MANDATORY_MONEY_CELL: row {row_idx} col '{col}'"
+                    )
+                continue
+            try:
+                val = parse_decimal_strict(raw_val, locale=locale_number_format, blank_as_zero=False)
+            except ValueError as exc:
+                invalid_money_violations.append(
+                    f"INVALID_MONEY_CELL: row {row_idx} col '{col}' ({exc})"
+                )
+                continue
+            if not allow_gt15:
+                sig = count_significant_digits(val)
+                if sig > EXCEL_MAX_SIGNIFICANT_DIGITS:
+                    precision_violations.append(
+                        f"EXCEL_15_SIG_DIGIT_PRECISION_EXCEEDED: row {row_idx} col '{col}' (sig={sig} > {EXCEL_MAX_SIGNIFICANT_DIGITS})"
+                    )
+            total += val
+        if not allow_gt15:
+            tot_sig = count_significant_digits(total)
+            if tot_sig > EXCEL_MAX_SIGNIFICANT_DIGITS:
+                precision_violations.append(
+                    f"EXCEL_15_SIG_DIGIT_PRECISION_EXCEEDED: SUM({col}) (sig={tot_sig} > {EXCEL_MAX_SIGNIFICANT_DIGITS})"
+                )
         grand_totals[col] = _format_exact_decimal(total)
+
     if sum_cols:
+        if blank_money_violations:
+            checks.append({
+                "check": "BLANK_MANDATORY_MONEY_CELL",
+                "passed": False,
+                "detail": "; ".join(blank_money_violations[:10]),
+                "violations": blank_money_violations[:25],
+            })
+        if invalid_money_violations:
+            checks.append({
+                "check": "VALID_MONEY_CELLS",
+                "passed": False,
+                "detail": "; ".join(invalid_money_violations[:10]),
+                "violations": invalid_money_violations[:25],
+            })
+        if precision_violations:
+            checks.append({
+                "check": "EXCEL_15_SIG_DIGIT_PRECISION_EXCEEDED",
+                "passed": False,
+                "detail": "; ".join(precision_violations[:10]),
+                "violations": precision_violations[:25],
+            })
+        sum_ok = (
+            (not blank_money_violations)
+            and (not invalid_money_violations)
+            and (not precision_violations)
+        )
         checks.append({
             "check": "EXACT_SUM_RECONCILIATION",
-            "passed": True,
-            "detail": f"MATCH_EXACT totals={grand_totals}",
+            "passed": sum_ok,
+            "detail": (
+                f"MATCH_EXACT totals={grand_totals}"
+                if sum_ok
+                else (
+                    f"FAIL_SUM_CONTRACT: blank={len(blank_money_violations)}, "
+                    f"invalid={len(invalid_money_violations)}, precision_gt15={len(precision_violations)}"
+                )
+            ),
             "totals": grand_totals,
         })
 

@@ -17,15 +17,18 @@ raw documents to external cloud services:
     `OCR_FAILED` / `EMPTY_TEXT`, fails closed (`OCR_PAGE_FAILED` / `NEEDS_OCR_HUMAN_CHECK`).
   - Intermediate OCR staging table (`stage_ocr_table`) preserving `raw_text`, `page`, `bbox`,
     `fields`, `field_confidences`, `normalized_values`, `flags`, `edited_by`, `_human_verified_fields`,
-    and SHA-256 `staging_digest`.
+    immutable `source_file_sha256`, immutable `baseline_staging_digest`, deterministic
+    `edit_audit_log` / `edits_audit_sha256`, and post-edit SHA-256 `staging_digest`.
   - Human review & correction loop (`apply_ocr_human_edits`) rejecting AI/bot editors, rejecting
-    empty/partial edit bypasses, re-running exact `Decimal` validation, issuing a fresh
-    `staging_digest`, and fail-closed `export_verified_ocr_csv`.
+    empty/partial edit bypasses, preserving `baseline_staging_digest` + `source_file_sha256`,
+    appending deterministic edit audit records, re-running exact `Decimal` validation, issuing a fresh
+    `staging_digest`, and fail-closed Ed25519-signed `export_verified_ocr_csv`.
 """
 
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import hmac
 import json
@@ -33,12 +36,13 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import zlib
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from kintsugi.workflow_base.tabular_io import write_csv
 from kintsugi.workflow_base.vault import parse_decimal_strict
@@ -210,6 +214,72 @@ def _check_safe_media_path(path: Path) -> Path:
     if rp.stat().st_size > _MAX_MEDIA_BYTES:
         raise ValueError(f"MEDIA_FILE_TOO_LARGE: {rp.stat().st_size} > {_MAX_MEDIA_BYTES}")
     return rp
+
+
+def _read_media_bytes_bounded(path: Path, max_bytes: int = _MAX_MEDIA_BYTES) -> bytes:
+    """Safely read local media bytes with O_NOFOLLOW, regular-file check, and hard size cap."""
+    raw = Path(path)
+    if raw.is_symlink():
+        raise ValueError(f"SYMLINK_REJECTED: {raw}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(raw), flags)
+    except FileNotFoundError:
+        raise FileNotFoundError(f"MEDIA_FILE_NOT_FOUND: {raw}")
+    except OSError as exc:
+        if raw.is_symlink() or exc.errno == getattr(errno, "ELOOP", -1):
+            raise ValueError(f"SYMLINK_REJECTED: {raw}") from exc
+        raise
+    chunks: List[bytes] = []
+    total = 0
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"NOT_REGULAR_MEDIA_FILE: {raw}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"MEDIA_FILE_TOO_LARGE: {st.st_size} > {max_bytes}")
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"MEDIA_FILE_TOO_LARGE: {total} > {max_bytes}")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _sha256_media_file_bounded(path: Path, max_bytes: int = _MAX_MEDIA_BYTES) -> str:
+    """Compute exact SHA-256 of a local media file via bounded O_NOFOLLOW streaming read."""
+    raw = Path(path)
+    if raw.is_symlink():
+        raise ValueError(f"SYMLINK_REJECTED: {raw}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(raw), flags)
+    except FileNotFoundError:
+        raise FileNotFoundError(f"MEDIA_FILE_NOT_FOUND: {raw}")
+    except OSError as exc:
+        if raw.is_symlink() or exc.errno == getattr(errno, "ELOOP", -1):
+            raise ValueError(f"SYMLINK_REJECTED: {raw}") from exc
+        raise
+    h = hashlib.sha256()
+    total = 0
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"NOT_REGULAR_MEDIA_FILE: {raw}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"MEDIA_FILE_TOO_LARGE: {st.st_size} > {max_bytes}")
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"MEDIA_FILE_TOO_LARGE: {total} > {max_bytes}")
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def detect_local_ocr_capabilities() -> Dict[str, Any]:
@@ -457,7 +527,8 @@ def extract_pdf_text_local(pdf_path: Path) -> Dict[str, Any]:
     if rp.suffix.lower() != ".pdf":
         raise ValueError(f"EXPECTED_PDF_FILE: {rp.name}")
 
-    raw_bytes = rp.read_bytes()
+    raw_bytes = _read_media_bytes_bounded(rp)
+    source_file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     total_pages = _count_pdf_pages_stdlib(raw_bytes)
     pdftotext = shutil.which("pdftotext")
     if pdftotext:
@@ -489,6 +560,7 @@ def extract_pdf_text_local(pdf_path: Path) -> Dict[str, Any]:
                     "status": "PDF_TEXT_LAYER_EXTRACTED",
                     "engine": "poppler_pdftotext_offline",
                     "file": rp.name,
+                    "source_file_sha256": source_file_sha256,
                     "total_pages": eff_total,
                     "pages_without_text": [],
                     "page_statuses": p_statuses,
@@ -503,6 +575,7 @@ def extract_pdf_text_local(pdf_path: Path) -> Dict[str, Any]:
                     "status": "HYBRID_PDF_NEEDS_OCR",
                     "engine": "poppler_pdftotext_offline",
                     "file": rp.name,
+                    "source_file_sha256": source_file_sha256,
                     "total_pages": eff_total,
                     "pages_without_text": pages_without_text,
                     "page_statuses": p_statuses,
@@ -530,6 +603,7 @@ def extract_pdf_text_local(pdf_path: Path) -> Dict[str, Any]:
             "status": "PDF_TEXT_LAYER_EXTRACTED",
             "engine": "stdlib_pdf_text_layer",
             "file": rp.name,
+            "source_file_sha256": source_file_sha256,
             "total_pages": stdlib_pages,
             "pages_without_text": [],
             "page_statuses": p_statuses,
@@ -544,6 +618,7 @@ def extract_pdf_text_local(pdf_path: Path) -> Dict[str, Any]:
             "status": "HYBRID_PDF_NEEDS_OCR",
             "engine": "stdlib_pdf_text_layer",
             "file": rp.name,
+            "source_file_sha256": source_file_sha256,
             "total_pages": stdlib_pages,
             "pages_without_text": pages_without_text,
             "page_statuses": p_statuses,
@@ -559,6 +634,7 @@ def extract_pdf_text_local(pdf_path: Path) -> Dict[str, Any]:
         "status": "SCAN_PDF_NEEDS_OCR",
         "engine": "none_text_layer",
         "file": rp.name,
+        "source_file_sha256": source_file_sha256,
         "total_pages": stdlib_pages,
         "pages_without_text": list(range(1, stdlib_pages + 1)),
         "page_statuses": p_statuses,
@@ -630,6 +706,7 @@ def extract_image_text_local(
 ) -> Dict[str, Any]:
     """Run local OS-native offline OCR (macOS Apple Vision or local Tesseract CLI) with Decimal confidences."""
     rp = _check_safe_media_path(media_path)
+    source_file_sha256 = _sha256_media_file_bounded(rp)
     sys_name = platform.system()
     vision_err = ""
 
@@ -684,6 +761,7 @@ def extract_image_text_local(
                     "status": status,
                     "engine": "macos_vision_offline",
                     "file": rp.name,
+                    "source_file_sha256": source_file_sha256,
                     "pages": pages_done,
                     "total_pages": total_p,
                     "truncated_pages": truncated,
@@ -764,6 +842,7 @@ def extract_image_text_local(
                     "status": "OCR_PAGE_FAILED" if any_page_failed else "OCR_EXTRACTED_LOCAL",
                     "engine": "tesseract_ocr_offline",
                     "file": rp.name,
+                    "source_file_sha256": source_file_sha256,
                     "pages": 1,
                     "total_pages": 1,
                     "truncated_pages": 0,
@@ -780,6 +859,7 @@ def extract_image_text_local(
         "status": "NEEDS_OCR_HUMAN_CHECK",
         "engine": "unavailable",
         "file": rp.name,
+        "source_file_sha256": source_file_sha256,
         "pages": 0,
         "total_pages": 0,
         "truncated_pages": 0,
@@ -1044,16 +1124,112 @@ def validate_ocr_extracted_rows(
     return verified, flagged
 
 
+def build_ocr_edits_audit_sha256(edit_audit_log: Sequence[Dict[str, Any]]) -> str:
+    """Compute canonical SHA-256 digest over a deterministic OCR human edit audit log."""
+    if not isinstance(edit_audit_log, (list, tuple)):
+        raise ValueError("INVALID_OCR_EDIT_AUDIT_LOG: expected list or tuple of edit entries")
+    normalized: List[Dict[str, Any]] = []
+    for entry in edit_audit_log:
+        if not isinstance(entry, dict):
+            raise ValueError("INVALID_OCR_EDIT_AUDIT_LOG: each edit entry must be a dict")
+        normalized.append(dict(entry))
+    canonical = json.dumps(
+        normalized,
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def _compute_ocr_staging_digest(
     staged_rows: Sequence[Dict[str, Any]],
     validation_config: Optional[Dict[str, Any]] = None,
+    *,
+    source_file_sha256: str = "",
+    baseline_staging_digest: str = "",
+    edits_audit_sha256: str = "",
 ) -> str:
+    """Compute canonical SHA-256 staging digest binding rows, validation_config, source hash, baseline & edit audit."""
+    eff_edits_sha = str(edits_audit_sha256 or "").strip() or build_ocr_edits_audit_sha256([])
     payload: Dict[str, Any] = {
         "rows": list(staged_rows),
         "validation_config": validation_config if isinstance(validation_config, dict) else {},
+        "source_file_sha256": str(source_file_sha256 or ""),
+        "edits_audit_sha256": eff_edits_sha,
     }
+    if str(baseline_staging_digest or "").strip():
+        payload["baseline_staging_digest"] = str(baseline_staging_digest).strip()
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def _verify_ocr_staging_integrity(
+    staged: Dict[str, Any],
+    *,
+    context: str = "export",
+) -> Tuple[str, str, str, str, List[Dict[str, Any]]]:
+    """Fail-closed integrity verification for an OCR staging payload (baseline + edit log + final digest)."""
+    if not isinstance(staged, dict):
+        raise PermissionError(
+            f"OCR_STAGING_DIGEST_MISMATCH: staged OCR payload must be a dict ({context})."
+        )
+    vcfg = staged.get("validation_config")
+    rows = staged.get("rows")
+    expected_digest = str(staged.get("staging_digest") or "").strip()
+    baseline_digest = str(staged.get("baseline_staging_digest") or "").strip()
+    src_sha = str(staged.get("source_file_sha256") or "")
+    raw_audit_log = staged.get("edit_audit_log")
+    stored_edits_sha = str(staged.get("edits_audit_sha256") or "").strip()
+
+    if (
+        not isinstance(vcfg, dict)
+        or not vcfg
+        or not isinstance(rows, list)
+        or not expected_digest
+        or not baseline_digest
+        or not isinstance(raw_audit_log, list)
+        or not stored_edits_sha
+    ):
+        raise PermissionError(
+            f"OCR_STAGING_DIGEST_MISMATCH: staged OCR payload lacks required digest/baseline/audit fields ({context})."
+        )
+    try:
+        computed_edits_sha = build_ocr_edits_audit_sha256(raw_audit_log)
+    except ValueError as exc:
+        raise PermissionError(f"OCR_STAGING_DIGEST_MISMATCH: invalid edit_audit_log ({context}): {exc}") from exc
+
+    if not hmac.compare_digest(computed_edits_sha, stored_edits_sha):
+        raise PermissionError(
+            f"OCR_STAGING_DIGEST_MISMATCH: edit_audit_log does not match edits_audit_sha256 ({context})."
+        )
+
+    if len(raw_audit_log) == 0:
+        actual_base = _compute_ocr_staging_digest(
+            rows,
+            vcfg,
+            source_file_sha256=src_sha,
+            baseline_staging_digest="",
+            edits_audit_sha256=computed_edits_sha,
+        )
+        if not hmac.compare_digest(baseline_digest, actual_base) or not hmac.compare_digest(expected_digest, actual_base):
+            raise PermissionError(
+                f"OCR_STAGING_DIGEST_MISMATCH: baseline OCR staging payload was tampered ({context})."
+            )
+    else:
+        actual_post = _compute_ocr_staging_digest(
+            rows,
+            vcfg,
+            source_file_sha256=src_sha,
+            baseline_staging_digest=baseline_digest,
+            edits_audit_sha256=computed_edits_sha,
+        )
+        if not hmac.compare_digest(expected_digest, actual_post):
+            raise PermissionError(
+                f"OCR_STAGING_DIGEST_MISMATCH: post-edit OCR staging payload was tampered ({context})."
+            )
+
+    return expected_digest, baseline_digest, src_sha, computed_edits_sha, [dict(e) for e in raw_audit_log]
 
 
 def _is_candidate_numeric_field(field_name: str, raw_val: Any, eq_cols: set[str]) -> bool:
@@ -1188,12 +1364,27 @@ def ocr_result_to_staging_rows(
     ocr_result: Dict[str, Any],
     *,
     required_fields: Sequence[str] = ("invoice_no", "subtotal", "vat", "total"),
+    source_file_sha256: Optional[str] = None,
+    source_path: Optional[Union[Path, str]] = None,
 ) -> List[Dict[str, Any]]:
     """Parse real OCR lines from `extract_document_local`/`extract_image_text_local` into staging rows.
 
-    Preserves REAL `_page`, `_bbox`, `_raw_text`, `_ocr_confidence`, and `_ocr_field_confidences`
-    from the OCR engine's observations, and emits fail-closed placeholder rows for any failed/empty page.
+    Preserves REAL `_page`, `_bbox`, `_raw_text`, `_ocr_confidence`, `_ocr_field_confidences`,
+    and `_source_file_sha256` from the OCR engine's observations, and emits fail-closed placeholder
+    rows for any failed/empty page.
     """
+    resolved_src_sha = str(source_file_sha256 or "").strip()
+    if not resolved_src_sha:
+        resolved_src_sha = str(ocr_result.get("source_file_sha256") or "").strip()
+    if not resolved_src_sha and source_path is not None:
+        resolved_src_sha = _sha256_media_file_bounded(Path(source_path))
+    if not resolved_src_sha and ocr_result.get("source_path"):
+        sp = Path(str(ocr_result["source_path"]))
+        if sp.is_symlink():
+            raise ValueError(f"SYMLINK_REJECTED: {sp}")
+        if sp.is_file():
+            resolved_src_sha = _sha256_media_file_bounded(sp)
+
     lines = ocr_result.get("lines") or []
     lines_by_page: Dict[int, List[Dict[str, Any]]] = {}
     for ln in lines:
@@ -1245,6 +1436,8 @@ def ocr_result_to_staging_rows(
             row["_ocr_page_status"] = "TRUNCATED_PAGE"
             row["_edited_by"] = ""
             row["_human_verified_fields"] = []
+            if resolved_src_sha:
+                row["_source_file_sha256"] = resolved_src_sha
             rows_out.append(row)
             continue
 
@@ -1304,6 +1497,8 @@ def ocr_result_to_staging_rows(
         row["_ocr_page_status"] = p_status
         row["_edited_by"] = ""
         row["_human_verified_fields"] = []
+        if resolved_src_sha:
+            row["_source_file_sha256"] = resolved_src_sha
         rows_out.append(row)
 
     return rows_out
@@ -1320,8 +1515,24 @@ def stage_ocr_table(
     required_fields: Sequence[str] = (),
     duplicate_key_column: Optional[str] = None,
     locale_number_format: str = "auto",
+    source_file_sha256: Optional[str] = None,
+    baseline_staging_digest: Optional[str] = None,
+    edit_audit_log: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Build a verifiable intermediate OCR staging table preserving raw text, page, bbox, normalized_values, flags & digest."""
+    """Build a verifiable intermediate OCR staging table preserving immutable baseline digest, source SHA-256 & edit audit."""
+    resolved_src_sha = str(source_file_sha256 or "").strip()
+    if not resolved_src_sha:
+        for src in rows:
+            if isinstance(src, dict) and str(src.get("_source_file_sha256") or "").strip():
+                resolved_src_sha = str(src.get("_source_file_sha256")).strip()
+                break
+    if not resolved_src_sha and str(source_file or "").strip():
+        sp = Path(str(source_file))
+        if sp.is_symlink():
+            raise ValueError(f"SYMLINK_REJECTED: {sp}")
+        if sp.exists() and sp.is_file():
+            resolved_src_sha = _sha256_media_file_bounded(sp)
+
     staged_rows: List[Dict[str, Any]] = []
     for idx, src in enumerate(rows, start=1):
         rec = copy.deepcopy(src)
@@ -1360,18 +1571,48 @@ def stage_ocr_table(
         "duplicate_key_column": duplicate_key_column,
         "locale_number_format": locale_number_format,
     }
-    digest = _compute_ocr_staging_digest(ordered_rows, validation_config)
+    audit_list: List[Dict[str, Any]] = [dict(e) for e in (edit_audit_log or ())]
+    edits_audit_sha256 = build_ocr_edits_audit_sha256(audit_list)
+    explicit_baseline = str(baseline_staging_digest or "").strip()
+    if len(audit_list) == 0 and not explicit_baseline:
+        base_digest = _compute_ocr_staging_digest(
+            ordered_rows,
+            validation_config,
+            source_file_sha256=resolved_src_sha,
+            baseline_staging_digest="",
+            edits_audit_sha256=edits_audit_sha256,
+        )
+        final_digest = base_digest
+    else:
+        base_digest = explicit_baseline or _compute_ocr_staging_digest(
+            ordered_rows,
+            validation_config,
+            source_file_sha256=resolved_src_sha,
+            baseline_staging_digest="",
+            edits_audit_sha256=build_ocr_edits_audit_sha256([]),
+        )
+        final_digest = _compute_ocr_staging_digest(
+            ordered_rows,
+            validation_config,
+            source_file_sha256=resolved_src_sha,
+            baseline_staging_digest=base_digest,
+            edits_audit_sha256=edits_audit_sha256,
+        )
     return {
         "ok": len(f2) == 0 and len(ordered_rows) > 0,
         "status": "OCR_STAGING_READY" if (len(f2) == 0 and ordered_rows) else "NEEDS_OCR_HUMAN_CHECK",
         "source_file": Path(source_file).name,
+        "source_file_sha256": resolved_src_sha,
         "engine": engine,
         "locale_number_format": locale_number_format,
         "total_rows": len(ordered_rows),
         "verified_count": len(v2),
         "flagged_count": len(f2),
         "can_export": len(f2) == 0 and len(ordered_rows) > 0,
-        "staging_digest": digest,
+        "baseline_staging_digest": base_digest,
+        "staging_digest": final_digest,
+        "edit_audit_log": audit_list,
+        "edits_audit_sha256": edits_audit_sha256,
         "rows": ordered_rows,
         "validation_config": validation_config,
     }
@@ -1384,24 +1625,13 @@ def apply_ocr_human_edits(
     edited_by: str,
     confirm_unchanged_fields: Optional[Dict[str, Sequence[str]]] = None,
 ) -> Dict[str, Any]:
-    """Apply authenticated human corrections to flagged OCR staging rows, re-validate exact Decimal math, and emit new digest."""
-    if not isinstance(staged, dict):
-        raise PermissionError(
-            "OCR_STAGING_DIGEST_MISMATCH: staged OCR payload or validation_config was tampered prior to human edit."
-        )
-    vcfg_in = staged.get("validation_config")
-    rows_in = staged.get("rows")
-    expected_digest = str(staged.get("staging_digest") or "")
-    if (
-        not isinstance(vcfg_in, dict)
-        or not vcfg_in
-        or not isinstance(rows_in, list)
-        or not expected_digest
-        or not hmac.compare_digest(_compute_ocr_staging_digest(rows_in, vcfg_in), expected_digest)
-    ):
-        raise PermissionError(
-            "OCR_STAGING_DIGEST_MISMATCH: staged OCR payload or validation_config was tampered prior to human edit."
-        )
+    """Apply authenticated human corrections to OCR staging rows, preserving immutable baseline & audit trail."""
+    _, orig_baseline, orig_src_sha, _, orig_audit_log = _verify_ocr_staging_integrity(
+        staged,
+        context="pre-edit",
+    )
+    vcfg_in = staged["validation_config"]
+    rows_in = staged["rows"]
 
     editor = str(edited_by or "").strip()
     if editor.lower() in _FORBIDDEN_EDITORS:
@@ -1416,7 +1646,7 @@ def apply_ocr_human_edits(
         )
 
     cleaned_edits: Dict[str, Dict[str, Any]] = {}
-    cleaned_confirms: Dict[str, set[str]] = {}
+    cleaned_confirms: Dict[str, Set[str]] = {}
     for rid in target_rids:
         raw_changes = edits_map.get(rid) or {}
         if not isinstance(raw_changes, dict):
@@ -1431,13 +1661,13 @@ def apply_ocr_human_edits(
             raise ValueError(
                 f"EMPTY_OCR_HUMAN_EDIT_REJECTED: row {rid} must specify edited fields or explicit confirm_unchanged_fields"
             )
-        cleaned_edits[rid] = changes
-        cleaned_confirms[rid] = confirmed
+        cleaned_edits[str(rid)] = changes
+        cleaned_confirms[str(rid)] = confirmed
 
     vcfg = vcfg_in
     eq_raw = vcfg.get("equation")
     eq_tuple = (eq_raw[0], eq_raw[1]) if eq_raw else None
-    eq_cols: set[str] = set()
+    eq_cols: Set[str] = set()
     if eq_tuple is not None:
         eq_cols.update(str(c).strip() for c in eq_tuple[0] if str(c).strip())
         rhs_col_name = str(eq_tuple[1]).strip()
@@ -1454,18 +1684,46 @@ def apply_ocr_human_edits(
     )
 
     rows_copy = copy.deepcopy(rows_in)
-    for r in rows_copy:
+    new_audit_log: List[Dict[str, Any]] = copy.deepcopy(orig_audit_log)
+    known_rids = {str(r.get("_row_id") or "") for r in rows_copy}
+    for rid in cleaned_edits:
+        if rid not in known_rids:
+            raise ValueError(f"UNKNOWN_OCR_ROW_ID: {rid}")
+
+    for row_idx, r in enumerate(rows_copy):
         rid = str(r.get("_row_id") or "")
         if rid not in cleaned_edits:
             continue
         changes = cleaned_edits[rid]
         confirmed = cleaned_confirms[rid]
-        for k, v in changes.items():
+        for k in sorted(changes.keys()):
+            v = changes[k]
+            old_val = r.get(k, "")
+            old_str = "" if old_val is None else str(old_val)
+            new_str = "" if v is None else str(v)
             r[k] = v
+            new_audit_log.append({
+                "row_index": row_idx,
+                "field": str(k),
+                "old_value": old_str,
+                "new_value": new_str,
+                "reviewed_by": editor,
+            })
+
+        for cf in sorted(confirmed - set(changes.keys())):
+            cur_val = r.get(cf, "")
+            cur_str = "" if cur_val is None else str(cur_val)
+            new_audit_log.append({
+                "row_index": row_idx,
+                "field": str(cf),
+                "old_value": cur_str,
+                "new_value": cur_str,
+                "reviewed_by": editor,
+            })
 
         prior_editor = str(r.get("_edited_by") or "").strip()
         prior_valid = bool(prior_editor) and prior_editor.lower() not in _FORBIDDEN_EDITORS
-        verified_set: set[str] = (
+        verified_set: Set[str] = (
             {str(x).strip() for x in (r.get("_human_verified_fields") or []) if str(x).strip()}
             if prior_valid
             else set()
@@ -1495,6 +1753,9 @@ def apply_ocr_human_edits(
         required_fields=req_fields,
         duplicate_key_column=vcfg.get("duplicate_key_column"),
         locale_number_format=str(vcfg.get("locale_number_format") or "auto"),
+        source_file_sha256=orig_src_sha,
+        baseline_staging_digest=orig_baseline,
+        edit_audit_log=new_audit_log,
     )
 
 
@@ -1503,8 +1764,18 @@ def export_verified_ocr_csv(
     out_csv: Path,
     *,
     mode_0600: bool = True,
+    require_signed_review: bool = True,
+    review_signature: Optional[Union[str, Dict[str, Any]]] = None,
+    review_envelope: Optional[Dict[str, Any]] = None,
+    reviewed_by: Optional[str] = None,
+    session_id: str = "",
+    staging_id: str = "",
+    expected_source_sha256: Optional[str] = None,
+    owner_public_key_path: Optional[Path] = None,
+    owner_public_key_hex: Optional[str] = None,
+    ledger_db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Fail-closed export of verified OCR staging rows into a clean CSV (stripping internal `_ocr_*`/`_bbox` metadata)."""
+    """Fail-closed export of verified OCR staging rows with Ed25519 owner review verification."""
     if not isinstance(staged, dict):
         raise ValueError("INVALID_OCR_STAGING_PAYLOAD")
     rows = staged.get("rows")
@@ -1524,10 +1795,19 @@ def export_verified_ocr_csv(
     if not isinstance(vcfg, dict) or not vcfg:
         raise PermissionError("MISSING_STAGING_VALIDATION_CONFIG: staged payload lacks validation_config")
 
-    expected_digest = str(staged.get("staging_digest") or "").strip()
-    actual_digest = _compute_ocr_staging_digest(rows, vcfg)
-    if not expected_digest or not hmac.compare_digest(actual_digest, expected_digest):
-        raise PermissionError("OCR_STAGING_DIGEST_MISMATCH: staged rows or validation_config modified after validation")
+    # 1. Verify full staging_digest + immutable baseline_staging_digest + edit_audit_log integrity FIRST.
+    actual_digest, baseline_digest, actual_src_sha, edits_audit_sha, _ = _verify_ocr_staging_integrity(
+        staged,
+        context="export",
+    )
+
+    # 2. If expected_source_sha256 is supplied, enforce exact constant-time match against source_file_sha256.
+    if expected_source_sha256 is not None and str(expected_source_sha256).strip():
+        exp_src = str(expected_source_sha256).strip()
+        if not actual_src_sha or not hmac.compare_digest(actual_src_sha, exp_src):
+            raise PermissionError(
+                "OCR_SOURCE_SHA256_MISMATCH: staging payload source_file_sha256 does not match expected source file digest"
+            )
 
     for r in rows:
         if str(r.get("review_status") or "") not in ("OCR_VERIFIED_EXACT", "HUMAN_CORRECTED_EXACT"):
@@ -1550,12 +1830,127 @@ def export_verified_ocr_csv(
     if reflagged:
         raise PermissionError(f"OCR_EXPORT_BLOCKED: re-validation flagged {len(reflagged)} row(s)")
 
+    # 3. Require and cryptographically verify Ed25519 owner review signature when require_signed_review=True.
+    raw_sig: Optional[Union[str, Dict[str, Any]]] = (
+        review_envelope if review_envelope is not None else review_signature
+    )
+    reviewer = str(
+        reviewed_by
+        if reviewed_by is not None
+        else (raw_sig.get("reviewed_by") if isinstance(raw_sig, dict) else "")
+        or ""
+    ).strip()
+    review_verification: Optional[Dict[str, Any]] = None
+    if require_signed_review:
+        if (
+            raw_sig is None
+            or (isinstance(raw_sig, str) and not raw_sig.strip())
+            or (isinstance(raw_sig, dict) and not raw_sig)
+            or not reviewer
+        ):
+            raise PermissionError(
+                "OCR_REVIEW_SIGNATURE_REQUIRED: export requires owner Ed25519 review signature bound to baseline + edits"
+            )
+        if reviewer.lower() in _FORBIDDEN_EDITORS:
+            raise PermissionError(f"UNAUTHORIZED_OCR_EDITOR: human reviewer identity required, got {reviewed_by!r}")
+
+        eff_pub_path: Optional[Path] = None
+        if owner_public_key_path is not None:
+            raw_pk = Path(owner_public_key_path)
+            if raw_pk.is_symlink():
+                raise PermissionError(f"SYMLINK_OWNER_PUBLIC_KEY_REJECTED: {raw_pk.name}")
+            eff_pub_path = raw_pk.resolve()
+        elif not str(owner_public_key_hex or "").strip():
+            env_pk = os.environ.get("KINTSUGI_OWNER_PUBLIC_KEY_FILE", "").strip()
+            if env_pk:
+                raw_epk = Path(env_pk)
+                if raw_epk.is_symlink():
+                    raise PermissionError(f"SYMLINK_OWNER_PUBLIC_KEY_REJECTED: {raw_epk.name}")
+                eff_pub_path = raw_epk.resolve()
+
+        eff_pub_hex = str(owner_public_key_hex or "").strip() or None
+        if ledger_db_path is None and eff_pub_path is None and eff_pub_hex is None:
+            raise PermissionError(
+                "OWNER_PUBLIC_KEY_REQUIRED: export requires owner_public_key_path, owner_public_key_hex, "
+                "ledger_db_path, or KINTSUGI_OWNER_PUBLIC_KEY_FILE"
+            )
+
+        from kintsugi.workflow_base.approval_ledger import (
+            ApprovalLedger,
+            _build_ocr_review_payload,
+            _canonical_json_bytes,
+        )
+
+        if isinstance(raw_sig, dict):
+            envelope: Dict[str, Any] = dict(raw_sig)
+        elif isinstance(raw_sig, str):
+            sig_clean = raw_sig.strip()
+            if sig_clean.upper().startswith("ED25519-V1:"):
+                sig_clean = sig_clean.split(":", 1)[1].strip()
+            payload_obj = _build_ocr_review_payload(
+                session_id=str(session_id or ""),
+                staging_id=str(staging_id or ""),
+                source_file_sha256=actual_src_sha,
+                baseline_staging_digest=baseline_digest,
+                final_staging_digest=actual_digest,
+                edits_audit_sha256=edits_audit_sha,
+                reviewed_by=reviewer,
+            )
+            exp_rev_digest = hashlib.sha256(_canonical_json_bytes(payload_obj)).hexdigest()
+            envelope = {
+                "algorithm": "ed25519",
+                "review_digest": exp_rev_digest,
+                "signature": sig_clean,
+                "reviewed_by": reviewer,
+            }
+        else:
+            raise PermissionError(
+                "OCR_REVIEW_SIGNATURE_REQUIRED: review_signature must be a signed dict envelope or Ed25519 hex string"
+            )
+
+        def _verify_with_ledger(db_p: Path) -> Dict[str, Any]:
+            ledger = ApprovalLedger(
+                db_p,
+                public_key_path=eff_pub_path,
+                public_key_hex=eff_pub_hex,
+                verify_only=True,
+            )
+            return ledger.verify_ocr_review_signature(
+                envelope,
+                session_id=str(session_id or ""),
+                staging_id=str(staging_id or ""),
+                source_file_sha256=actual_src_sha,
+                baseline_staging_digest=baseline_digest,
+                final_staging_digest=actual_digest,
+                edits_audit_sha256=edits_audit_sha,
+                expected_reviewed_by=reviewer,
+            )
+
+        try:
+            if ledger_db_path is not None:
+                raw_db = Path(ledger_db_path)
+                if raw_db.is_symlink():
+                    raise PermissionError(f"SYMLINK_LEDGER_REJECTED: {raw_db.name}")
+                review_verification = _verify_with_ledger(raw_db)
+            else:
+                with tempfile.TemporaryDirectory(prefix="kintsugi_ocr_verify_") as td:
+                    review_verification = _verify_with_ledger(Path(td) / "approvals.sqlite")
+        except PermissionError:
+            raise
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise PermissionError(f"OCR_REVIEW_SIGNATURE_INVALID: {exc}") from exc
+
+        if not isinstance(review_verification, dict) or not review_verification.get("ok"):
+            raise PermissionError(
+                f"OCR_REVIEW_SIGNATURE_INVALID: Ed25519 review signature failed verification ({review_verification!r})"
+            )
+
     out_p = Path(out_csv)
     if out_p.is_symlink():
         raise PermissionError(f"SYMLINK_OUTPUT_REJECTED: {out_p.name}")
 
     clean_headers: List[str] = []
-    seen_h: set[str] = set()
+    seen_h: Set[str] = set()
     for r in rows:
         for k in r.keys():
             ks = str(k)
@@ -1585,7 +1980,14 @@ def export_verified_ocr_csv(
         "status": "OCR_CSV_EXPORTED",
         "csv_path": str(out_p),
         "csv_sha256": csv_sha,
+        "source_file_sha256": actual_src_sha,
+        "baseline_staging_digest": baseline_digest,
         "staging_digest": actual_digest,
+        "edits_audit_sha256": edits_audit_sha,
+        "review_verified": bool(require_signed_review),
+        "reviewed_by": reviewer if require_signed_review else "",
+        "session_id": str(session_id or ""),
+        "staging_id": str(staging_id or ""),
         "rows_exported": len(clean_records),
         "headers": clean_headers,
         "mode_0600": bool(mode_0600),

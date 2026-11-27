@@ -19,6 +19,7 @@ from __future__ import annotations
 import copy
 import datetime as _dt
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -28,7 +29,7 @@ import tempfile
 import zipfile
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from kintsugi.workflow_base.approval_ledger import ApprovalLedger, _ensure_private_vault_dir
 from kintsugi.workflow_base.engine import (
@@ -45,6 +46,7 @@ from kintsugi.workflow_base.tabular_io import (
     _safe_read_bytes,
     inspect_template,
     read_records,
+    read_records_with_sha256,
     verify_xlsx_sum_formulas,
     write_csv,
     write_xlsx,
@@ -97,6 +99,8 @@ _PUBLIC_TEMPLATE_KEYS = (
     "data_start_row",
     "column_mapping",
     "sum_columns",
+    "allow_blank_sum_columns",
+    "allow_precision_exceeding_excel_15_digits",
 )
 _PUBLIC_RULE_KEYS = {
     "id", "type", "column", "key_columns", "lhs_sum", "rhs", "tolerance",
@@ -140,6 +144,8 @@ def _write_json(path: Path, data: Any, *, mode_0600: bool = False) -> None:
                 os.fchmod(fd, 0o600)
             with os.fdopen(fd, "wb") as fh:
                 fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
             os.replace(tmp_str, p)
             if os.name == "posix":
                 os.chmod(p, 0o600)
@@ -214,6 +220,237 @@ def _resolve_workflow_dir(root: Path, name: str) -> Path:
     if wf_dir.parent != base:
         raise ValueError(f"PATH_ESCAPE_REJECTED: {name!r}")
     return wf_dir
+
+
+def _fsync_dir(dir_path: Path) -> None:
+    """Best-effort POSIX directory fsync to make atomic renames crash-safe."""
+    if os.name != "posix":
+        return
+    try:
+        fd = os.open(str(dir_path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        return
+    finally:
+        os.close(fd)
+
+
+def _read_config_no_symlink(path: Path, default: Any) -> Any:
+    p = Path(path)
+    if p.is_symlink():
+        raise PermissionError(f"SYMLINK_CONFIG_REJECTED: {p}")
+    return _read_json(p, default)
+
+
+def compute_effective_rules_sha256(
+    wf_dir: Path,
+    *,
+    overrides: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Compute canonical SHA-256 over the exact executed runtime configuration of `wf_dir`.
+
+    Covers:
+      - `inputs_schema.json`
+      - `privacy_policy.json`
+      - `templates/template_contract.json`
+      - `rules/filter_rules.json`
+      - `rules/mapping_rules.json`
+      - `rules/business_scars.json`
+      - `vault/private_mapping_rules.json`
+      - `vault/private_business_scars.json`
+      - `checks/truth_gate.json` (excluding ephemeral `allow_pending_review`)
+      - `locale_number_format` and `timezone_offset_hours` from `workflow.json`
+    """
+    wf_path = Path(wf_dir)
+    ov = overrides or {}
+
+    def _get(rel_key: str, disk_path: Path, default: Any) -> Any:
+        if rel_key in ov and ov[rel_key] is not None:
+            return ov[rel_key]
+        return _read_config_no_symlink(disk_path, default)
+
+    meta_raw = _get("workflow.json", wf_path / "workflow.json", {})
+    meta = meta_raw if isinstance(meta_raw, dict) else {}
+    raw_truth = _get("checks/truth_gate.json", wf_path / "checks" / "truth_gate.json", {})
+    truth_clean = (
+        {k: v for k, v in raw_truth.items() if k != "allow_pending_review"}
+        if isinstance(raw_truth, dict)
+        else {}
+    )
+    canonical = {
+        "schema_version": "1.0",
+        "locale_number_format": str(meta.get("locale_number_format") or "auto").strip().lower(),
+        "timezone_offset_hours": int(meta.get("timezone_offset_hours", 7)),
+        "inputs_schema": _get("inputs_schema.json", wf_path / "inputs_schema.json", {}),
+        "privacy_policy": _get("privacy_policy.json", wf_path / "privacy_policy.json", {}),
+        "template_contract": _get(
+            "templates/template_contract.json",
+            wf_path / "templates" / "template_contract.json",
+            {},
+        ),
+        "filter_rules": _get("rules/filter_rules.json", wf_path / "rules" / "filter_rules.json", []),
+        "mapping_rules": _get("rules/mapping_rules.json", wf_path / "rules" / "mapping_rules.json", []),
+        "business_scars": _get("rules/business_scars.json", wf_path / "rules" / "business_scars.json", []),
+        "private_mapping_rules": _get(
+            "vault/private_mapping_rules.json",
+            wf_path / "vault" / "private_mapping_rules.json",
+            [],
+        ),
+        "private_business_scars": _get(
+            "vault/private_business_scars.json",
+            wf_path / "vault" / "private_business_scars.json",
+            [],
+        ),
+        "truth_gate": truth_clean,
+    }
+    raw = json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _open_verify_ledger(
+    db_path: Path,
+    *,
+    owner_public_key_path: Optional[Path] = None,
+    owner_public_key_hex: Optional[str] = None,
+    owner_key_path: Optional[Path] = None,
+) -> ApprovalLedger:
+    """Open ApprovalLedger strictly in verify-only public-key mode."""
+    eff_pub_path = owner_public_key_path if owner_public_key_path is not None else owner_key_path
+    return ApprovalLedger(
+        db_path,
+        public_key_path=eff_pub_path,
+        public_key_hex=owner_public_key_hex,
+        verify_only=True,
+    )
+
+
+def _extract_xlsx_gate_options(
+    tpl: Dict[str, Any],
+    truth_cfg: Dict[str, Any],
+) -> Tuple[Tuple[str, ...], bool]:
+    """Extract allow_blank_sum_columns & allow_precision_exceeding_excel_15_digits from workflow config."""
+    raw_blank = (
+        tpl.get("allow_blank_sum_columns")
+        if isinstance(tpl, dict) and tpl.get("allow_blank_sum_columns")
+        else (truth_cfg.get("allow_blank_sum_columns") if isinstance(truth_cfg, dict) else None)
+    )
+    if isinstance(raw_blank, (list, tuple, set)):
+        blank_cols = tuple(str(c).strip() for c in raw_blank if str(c).strip())
+    else:
+        blank_cols = ()
+    allow_gt15 = bool(
+        (tpl.get("allow_precision_exceeding_excel_15_digits") if isinstance(tpl, dict) else False)
+        or (truth_cfg.get("allow_precision_exceeding_excel_15_digits") if isinstance(truth_cfg, dict) else False)
+    )
+    return blank_cols, allow_gt15
+
+
+def _record_holdout_receipt(
+    ledger: ApprovalLedger,
+    *,
+    workflow: str,
+    blueprint_sha256: str,
+    holdout_period: str,
+    passed: bool,
+    cells_matched: int,
+    cells_checked: int,
+    summary: Dict[str, Any],
+    period_bounds: str,
+    inputs_digest: str,
+    oracle_digest: str,
+    oracle_verified: bool,
+    effective_rules_sha256: str,
+    oracle_manifest_json: str,
+) -> Dict[str, Any]:
+    """Record a verified Holdout result into ApprovalLedger (supporting both record_holdout_result & record_holdout_verification)."""
+    fn = getattr(ledger, "record_holdout_result", None) or getattr(ledger, "record_holdout_verification")
+    params = inspect.signature(fn).parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: Dict[str, Any] = {
+        "workflow": workflow,
+        "blueprint_sha256": blueprint_sha256,
+        "passed": passed,
+        "cells_matched": int(cells_matched),
+        "cells_checked": int(cells_checked),
+        "summary": summary,
+        "period_bounds": period_bounds,
+        "inputs_digest": inputs_digest,
+        "oracle_digest": oracle_digest,
+        "oracle_verified": bool(oracle_verified),
+        "effective_rules_sha256": effective_rules_sha256,
+        "oracle_manifest_json": oracle_manifest_json,
+    }
+    if "holdout_period" in params or has_var_kw:
+        kwargs["holdout_period"] = holdout_period
+    elif "period" in params:
+        kwargs["period"] = holdout_period
+    if not has_var_kw:
+        kwargs = {k: v for k, v in kwargs.items() if k in params}
+    return fn(**kwargs)
+
+
+def _record_period_close_receipt(
+    ledger: ApprovalLedger,
+    *,
+    close_id: str,
+    workflow: str,
+    blueprint_sha256: str,
+    period: str,
+    run_digest: str,
+    inputs_digest: str,
+    rules_digest: str,
+    approved_by: str,
+    challenge_id: str,
+    report_xlsx_sha256: str,
+    report_csv_sha256: str,
+    bundle_dir: str,
+    publication_manifest_sha256: str,
+    bundle_files_json: str,
+    audit_summary_sha256: str,
+    metadata: Dict[str, Any],
+    period_bounds: str,
+    verify_challenge: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Commit atomic period close receipt into ApprovalLedger (supporting record_period_close & record_or_get_period_close)."""
+    fn_new = getattr(ledger, "record_period_close", None)
+    fn_old = getattr(ledger, "record_or_get_period_close", None)
+    fn = fn_new or fn_old
+    if fn_old is not None and fn_new is not None:
+        old_params = inspect.signature(fn_old).parameters
+        if "publication_manifest_sha256" in old_params:
+            fn = fn_old
+    assert fn is not None
+    params = inspect.signature(fn).parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    meta_full = dict(metadata)
+    meta_full.setdefault("report_csv_sha256", report_csv_sha256)
+    meta_full.setdefault("pre_close_id", close_id)
+    kwargs: Dict[str, Any] = {
+        "close_id": close_id,
+        "workflow": workflow,
+        "blueprint_sha256": blueprint_sha256,
+        "period": period,
+        "run_digest": run_digest,
+        "inputs_digest": inputs_digest,
+        "rules_digest": rules_digest,
+        "approved_by": approved_by,
+        "challenge_id": challenge_id,
+        "report_xlsx_sha256": report_xlsx_sha256,
+        "report_csv_sha256": report_csv_sha256,
+        "bundle_dir": bundle_dir,
+        "publication_manifest_sha256": publication_manifest_sha256,
+        "bundle_files_json": bundle_files_json,
+        "audit_summary_sha256": audit_summary_sha256,
+        "metadata": meta_full,
+        "period_bounds": period_bounds,
+        "verify_challenge": verify_challenge,
+    }
+    if not has_var_kw:
+        kwargs = {k: v for k, v in kwargs.items() if k in params}
+    return fn(**kwargs)
 
 
 def render_workflow_skill_md(
@@ -701,10 +938,12 @@ def run_workflow(
     approval_token: str = "",
     approved_by: str = "",
     allowed_approvers: Optional[Sequence[str]] = None,
+    owner_public_key_path: Optional[Path] = None,
+    owner_public_key_hex: Optional[str] = None,
     owner_key_path: Optional[Path] = None,
     sanitize_for_chat: bool = False,
 ) -> Dict[str, Any]:
-    """Execute the full 5-step workflow offline with Privacy Vault, Decimal Rules, Truth Gate & Period Close Lock."""
+    """Execute the full 5-step workflow offline with Privacy Vault, Decimal Rules, Truth Gate & Crash-Safe Period Close Lock."""
     wf_dir = _resolve_workflow_dir(root, name)
     if not (wf_dir / "workflow.json").exists():
         raise FileNotFoundError(f"WORKFLOW_NOT_FOUND: {_err_path(wf_dir, sanitize_for_chat)}")
@@ -715,6 +954,8 @@ def run_workflow(
 
     meta = _read_json(wf_dir / "workflow.json", {})
     conf_sha = str(meta.get("confirmed_blueprint_sha256") or "")
+    live_rules_sha = compute_effective_rules_sha256(wf_dir)
+
     # Fail-closed guard: discovery workflows MUST be confirmed AND backed by a valid SQLite approval receipt!
     draft_bp_path = _find_draft_blueprint_path(wf_dir)
     draft_bp = _read_json(draft_bp_path) if draft_bp_path is not None else None
@@ -723,7 +964,12 @@ def run_workflow(
             raise RuntimeError(
                 f"WORKFLOW_NOT_CONFIRMED_YET: '{wf_dir.name}' is still in status '{draft_bp.get('status')}' — explicit human confirmation is required before execution"
             )
-        ledger_chk = ApprovalLedger(wf_dir / "vault" / "approvals.sqlite", key_path=owner_key_path)
+        ledger_chk = _open_verify_ledger(
+            wf_dir / "vault" / "approvals.sqlite",
+            owner_public_key_path=owner_public_key_path,
+            owner_public_key_hex=owner_public_key_hex,
+            owner_key_path=owner_key_path,
+        )
         if not conf_sha or ledger_chk.find_approval(workflow=wf_dir.name, blueprint_sha256=conf_sha) is None:
             raise RuntimeError(
                 f"MISSING_APPROVAL_LEDGER_RECEIPT: '{wf_dir.name}' lacks a valid SQLite approval receipt matching '{conf_sha[:12]}'"
@@ -742,20 +988,43 @@ def run_workflow(
                 f"HOLDOUT_VERIFICATION_REQUIRED_FOR_BOOK_CLOSING: '{wf_dir.name}' has tier '{tier}' — "
                 "must pass blind cross-period Holdout and receive PRODUCTION_VERIFIED release before finalizing a period."
             )
-        ledger_fin = ApprovalLedger(wf_dir / "vault" / "approvals.sqlite", key_path=owner_key_path)
+        ledger_fin = _open_verify_ledger(
+            wf_dir / "vault" / "approvals.sqlite",
+            owner_public_key_path=owner_public_key_path,
+            owner_public_key_hex=owner_public_key_hex,
+            owner_key_path=owner_key_path,
+        )
         prod_rec = (
             ledger_fin.find_approval(workflow=wf_dir.name, blueprint_sha256=conf_sha, export_mode="production")
             if conf_sha
             else None
         )
-        if (
-            prod_rec is None
-            or str(prod_rec.get("verification_tier") or "") != "PRODUCTION_VERIFIED"
-            or ledger_fin.has_passed_holdout(wf_dir.name, conf_sha) is None
-        ):
+        if prod_rec is None or str(prod_rec.get("verification_tier") or "") != "PRODUCTION_VERIFIED":
             raise RuntimeError(
                 f"MISSING_PRODUCTION_APPROVAL_OR_HOLDOUT_RECEIPT: '{wf_dir.name}' lacks a verified SQLite "
-                "PRODUCTION_VERIFIED approval and passed Holdout receipt matching its confirmed blueprint."
+                "PRODUCTION_VERIFIED approval matching its confirmed blueprint."
+            )
+        holdout_rec = ledger_fin.has_passed_holdout(
+            wf_dir.name,
+            conf_sha,
+            required_effective_rules_sha256=live_rules_sha,
+            require_verified_oracle=True,
+        )
+        prod_eff_sha = str(prod_rec.get("effective_rules_sha256") or "").strip()
+        prod_oracle_dig = str(prod_rec.get("holdout_oracle_digest") or "").strip()
+        hld_oracle_dig = str((holdout_rec or {}).get("oracle_digest") or "").strip()
+        if (
+            holdout_rec is None
+            or not prod_eff_sha
+            or prod_eff_sha != live_rules_sha
+            or not prod_oracle_dig
+            or not hld_oracle_dig
+            or prod_oracle_dig != hld_oracle_dig
+        ):
+            raise RuntimeError(
+                f"EFFECTIVE_RULES_DRIFT_FROM_HOLDOUT: '{wf_dir.name}' live runtime rules digest "
+                f"({live_rules_sha[:12]}) or sealed holdout oracle binding does not match verified "
+                "PRODUCTION_VERIFIED approval and Holdout receipt; re-run owner-sealed Holdout and re-approve."
             )
         if not str(expected_run_digest or "").strip():
             raise ValueError("MISSING_RUN_DIGEST: `expected_run_digest` from preview is required to finalize book closing.")
@@ -785,11 +1054,14 @@ def run_workflow(
     truth_cfg = dict(raw_truth_cfg)
     if strict_truth_gate or rmode == "finalize":
         truth_cfg["allow_pending_review"] = False
+    allow_blank_sum_cols, allow_prec_gt15 = _extract_xlsx_gate_options(tpl, raw_truth_cfg)
 
     out_path = Path(out_dir).resolve()
     vault_path = out_path / "private_vault.0600.json"
     shielded_csv_path = out_path / "step1_shielded_for_ai.csv"
     rq_path = out_path / "step3_ai_review_queue_shielded.json"
+    summary_path = out_path / "audit_summary.json"
+    manifest_path = out_path / "publication_manifest.json"
     if rmode != "finalize":
         out_path.mkdir(parents=True, exist_ok=True)
 
@@ -871,7 +1143,7 @@ def run_workflow(
         except ValueError:
             period_bounds = ""
 
-    # Step 1: Ingest all sources, hash raw input bytes, check schema/role & secondary period coverage
+    # Step 1: Single-read byte snapshot ingest for ALL sources (zero second open — eliminates P1-2 TOCTOU!)
     raw_sources: Dict[str, List[Dict[str, str]]] = {}
     raw_headers: Dict[str, Set[str]] = {}
     inputs_digests: Dict[str, str] = {}
@@ -886,8 +1158,8 @@ def run_workflow(
                 raise ValueError(f"SYMLINK_INPUT_REJECTED: {_err_path(p_in, sanitize_for_chat)}")
         if not p_in.is_file():
             raise FileNotFoundError(f"INPUT_FILE_NOT_FOUND: {_err_path(p_in, sanitize_for_chat)}")
-        inputs_digests[sname] = hashlib.sha256(_safe_read_bytes(p_in)).hexdigest()
-        s_hdrs, srows, _ = read_records(p_in)
+        s_hdrs, srows, _, file_sha, _ = read_records_with_sha256(p_in)
+        inputs_digests[sname] = file_sha
         raw_sources[sname] = srows
         raw_headers[sname] = set(s_hdrs)
 
@@ -915,7 +1187,12 @@ def run_workflow(
         ledger_db = wf_dir / "vault" / "approvals.sqlite"
         if not ledger_db.is_file():
             return
-        ledger_close_chk = ApprovalLedger(ledger_db, key_path=owner_key_path)
+        ledger_close_chk = _open_verify_ledger(
+            ledger_db,
+            owner_public_key_path=owner_public_key_path,
+            owner_public_key_hex=owner_public_key_hex,
+            owner_key_path=owner_key_path,
+        )
         active_close = ledger_close_chk.get_active_period_close(
             wf_dir.name,
             eff_period,
@@ -950,8 +1227,13 @@ def run_workflow(
     )
 
     # In `finalize` mode, stage vault & intermediate artifacts offline so ZERO files in `out_path`
-    # are mutated before eligibility, workbook formula gate & atomic SQLite commit all succeed!
+    # are mutated before eligibility, workbook formula gate & atomic write-ahead bundle publish all succeed!
     finalize_tmp_dir: Optional[tempfile.TemporaryDirectory[str]] = None
+    publication_manifest_sha256 = ""
+    audit_summary_sha256 = ""
+    report_csv_sha = ""
+    published_bundle_dir = ""
+    summary: Dict[str, Any] = {}
     try:
         if rmode == "finalize":
             finalize_tmp_dir = tempfile.TemporaryDirectory(prefix="kintsugi_finalize_")
@@ -964,6 +1246,7 @@ def run_workflow(
             if vault_path.is_file():
                 _write_bytes_0600(work_vault_path, vault_path.read_bytes())
         else:
+            stage_tmp_root = out_path
             work_vault_path = vault_path
 
         vault = DocumentPrivacyVault(vault_path=work_vault_path)
@@ -1070,6 +1353,8 @@ def run_workflow(
             truth_config=truth_cfg,
             privacy_report=priv_report,
             locale_number_format=primary_locale,
+            allow_blank_sum_columns=allow_blank_sum_cols,
+            allow_precision_exceeding_excel_15_digits=allow_prec_gt15,
         )
         rules_digest = hashlib.sha256(
             json.dumps(
@@ -1097,6 +1382,22 @@ def run_workflow(
             output_rows_digest=output_rows_digest,
         )
 
+        # Track matched secondary pairs & rejection reasons cleanly BEFORE finalize commit!
+        matched_secondary_pairs = {
+            str(r.get(pk_col or "", "")).strip(): str(r.get("_matched_secondary_rows", "")).strip()
+            for r in classified
+            if pk_col and r.get("_matched_secondary") and str(r.get(pk_col, "")).strip()
+        }
+        rejected_details = [
+            {
+                "key": str(r.get(pk_col or "", "")).strip(),
+                "rule_id": str(r.get("_reject_rule", "")).strip(),
+                "reason": str(r.get("_reject_reason", "")).strip(),
+            }
+            for r in rejected
+        ]
+        run_utc = _utc_now()
+
         audit_sheet_headers = ["source_row", "rule_id", "action", "reason"]
         rejected_sheet_headers = [
             k for k in (rejected[0].keys() if rejected else ["_source_row", "_reject_rule", "_reject_reason"])
@@ -1109,7 +1410,12 @@ def run_workflow(
         if rejected:
             sheets.append(("Rejected_Rows", rejected_sheet_headers, rejected, []))
 
-        ledger = ApprovalLedger(wf_dir / "vault" / "approvals.sqlite", key_path=owner_key_path)
+        ledger = _open_verify_ledger(
+            wf_dir / "vault" / "approvals.sqlite",
+            owner_public_key_path=owner_public_key_path,
+            owner_public_key_hex=owner_public_key_hex,
+            owner_key_path=owner_key_path,
+        )
         period_close_challenge: Optional[Dict[str, Any]] = None
         period_close_receipt: Optional[Dict[str, Any]] = None
         xlsx_audit: Optional[Dict[str, Any]] = None
@@ -1122,64 +1428,87 @@ def run_workflow(
                     f"RUN_DIGEST_MISMATCH: inputs, rules, or totals changed since preview "
                     f"(expected {expected_run_digest[:12]}, computed {run_digest[:12]}); re-preview and re-approve."
                 )
-            # Fail-closed period-close eligibility check BEFORE writing ANY file or burning the HMAC challenge!
-            ledger.check_period_close_eligibility(
+            # Fail-closed period-close eligibility check BEFORE writing ANY file or burning the signature challenge!
+            elig = ledger.check_period_close_eligibility(
                 workflow=wf_dir.name,
                 period=eff_period,
                 run_digest=run_digest,
                 period_bounds=period_bounds,
             )
 
-            out_path.mkdir(parents=True, exist_ok=True)
-            for target_p in (final_csv, final_xlsx, shielded_csv_path, rq_path, vault_path):
+            # Build & verify ALL output files inside private 0700 temp staging dir FIRST (zero mutation to out_path yet!)
+            tmp_csv = stage_tmp_root / final_csv.name
+            tmp_xlsx = stage_tmp_root / final_xlsx.name
+            tmp_shielded_csv = stage_tmp_root / shielded_csv_path.name
+            tmp_rq = stage_tmp_root / rq_path.name
+
+            write_csv(tmp_csv, out_headers, out_rows, mode_0600=True)
+            write_xlsx(
+                tmp_xlsx,
+                sheets,
+                locale_number_format=primary_locale,
+                mode_0600=True,
+                allow_blank_sum_columns=allow_blank_sum_cols,
+                allow_precision_exceeding_excel_15_digits=allow_prec_gt15,
+            )
+            # Mandatory Workbook Acceptance Gate BEFORE publishing bundle or burning challenge!
+            xlsx_audit = verify_xlsx_sum_formulas(
+                tmp_xlsx,
+                sheet_name=report_sheet_name,
+                expected_headers=out_headers,
+                expected_sum_columns=sum_cols,
+                expected_row_count=len(out_rows),
+                expected_totals=truth_result.get("grand_totals") or {},
+                locale_number_format="us",
+                allow_blank_sum_columns=allow_blank_sum_cols,
+                allow_precision_exceeding_excel_15_digits=allow_prec_gt15,
+            )
+            if not xlsx_audit["ok"]:
+                raise RuntimeError(
+                    f"FINALIZE_WORKBOOK_FORMULA_GATE_FAILED: {xlsx_audit['errors']}"
+                )
+
+            write_csv(tmp_shielded_csv, sh_headers, shielded_primary, mode_0600=True)
+            _write_json(tmp_rq, review_queue_shielded, mode_0600=True)
+
+            xlsx_bytes = tmp_xlsx.read_bytes()
+            csv_bytes = tmp_csv.read_bytes()
+            shielded_csv_bytes = tmp_shielded_csv.read_bytes()
+            rq_bytes = tmp_rq.read_bytes()
+            vault_bytes = work_vault_path.read_bytes() if work_vault_path.is_file() else b"{}\n"
+
+            report_xlsx_sha = hashlib.sha256(xlsx_bytes).hexdigest()
+            report_csv_sha = hashlib.sha256(csv_bytes).hexdigest()
+
+            bundles_root = out_path / ".bundles"
+            for target_p in (
+                out_path,
+                bundles_root,
+                final_csv,
+                final_xlsx,
+                shielded_csv_path,
+                rq_path,
+                vault_path,
+                summary_path,
+                manifest_path,
+            ):
                 if target_p.is_symlink():
                     raise PermissionError(f"SYMLINK_OUTPUT_REJECTED: {_err_path(target_p, sanitize_for_chat)}")
 
-            stage_tok = f"{os.getpid()}.{secrets.token_hex(6)}"
-            staged_csv = out_path / f".{final_csv.name}.{stage_tok}.stage.csv"
-            staged_xlsx = out_path / f".{final_xlsx.name}.{stage_tok}.stage.xlsx"
-            staged_shielded_csv = out_path / f".{shielded_csv_path.name}.{stage_tok}.stage.csv"
-            staged_rq = out_path / f".{rq_path.name}.{stage_tok}.stage.json"
-            staged_vault = out_path / f".{vault_path.name}.{stage_tok}.stage.json"
-            staged_files: List[Path] = []
-            try:
-                write_csv(staged_csv, out_headers, out_rows, mode_0600=True)
-                staged_files.append(staged_csv)
-                write_xlsx(
-                    staged_xlsx,
-                    sheets,
-                    locale_number_format=primary_locale,
-                    mode_0600=True,
-                )
-                staged_files.append(staged_xlsx)
+            existing_replay = elig.get("existing") if elig.get("idempotent_replay") else None
+            if isinstance(existing_replay, dict):
+                # Idempotent replay: verify challenge in SQLite without mutating the already-committed bundle!
+                ex_close_id = str(existing_replay.get("close_id") or "")
+                ex_bundle_dir = str(existing_replay.get("bundle_dir") or "")
+                ex_manifest_sha = str(existing_replay.get("publication_manifest_sha256") or "")
+                ex_bundle_files_json = str(existing_replay.get("bundle_files_json") or "{}")
+                ex_audit_sha = str(existing_replay.get("audit_summary_sha256") or "")
+                ex_xlsx_sha = str(existing_replay.get("report_xlsx_sha256") or report_xlsx_sha)
+                ex_csv_sha = str(existing_replay.get("report_csv_sha256") or report_csv_sha)
 
-                # Mandatory Workbook Acceptance Gate BEFORE burning challenge or touching finalized files!
-                xlsx_audit = verify_xlsx_sum_formulas(
-                    staged_xlsx,
-                    sheet_name=report_sheet_name,
-                    expected_headers=out_headers,
-                    expected_sum_columns=sum_cols,
-                    expected_row_count=len(out_rows),
-                    expected_totals=truth_result.get("grand_totals") or {},
-                    locale_number_format="us",
-                )
-                if not xlsx_audit["ok"]:
-                    raise RuntimeError(
-                        f"FINALIZE_WORKBOOK_FORMULA_GATE_FAILED: {xlsx_audit['errors']}"
-                    )
-
-                report_xlsx_sha = _sha256_file_bytes(staged_xlsx)
-
-                write_csv(staged_shielded_csv, sh_headers, shielded_primary, mode_0600=True)
-                staged_files.append(staged_shielded_csv)
-                _write_json(staged_rq, review_queue_shielded, mode_0600=True)
-                staged_files.append(staged_rq)
-                if work_vault_path.is_file():
-                    _write_bytes_0600(staged_vault, work_vault_path.read_bytes())
-                    staged_files.append(staged_vault)
-
-                # Atomic single-transaction challenge verification/consumption + CLS-* receipt insert!
-                period_close_receipt = ledger.record_or_get_period_close(
+                period_close_receipt = _record_period_close_receipt(
+                    ledger,
+                    close_id=ex_close_id,
                     workflow=wf_dir.name,
                     blueprint_sha256=str(meta.get("confirmed_blueprint_sha256") or ""),
                     period=eff_period,
@@ -1188,7 +1517,12 @@ def run_workflow(
                     rules_digest=rules_digest,
                     approved_by=str(approved_by).strip(),
                     challenge_id=challenge_id,
-                    report_xlsx_sha256=report_xlsx_sha,
+                    report_xlsx_sha256=ex_xlsx_sha,
+                    report_csv_sha256=ex_csv_sha,
+                    bundle_dir=ex_bundle_dir,
+                    publication_manifest_sha256=ex_manifest_sha,
+                    bundle_files_json=ex_bundle_files_json,
+                    audit_summary_sha256=ex_audit_sha,
                     metadata={"accepted_rows": len(out_rows), "rejected_rows": len(rejected)},
                     period_bounds=period_bounds,
                     verify_challenge={
@@ -1198,55 +1532,283 @@ def run_workflow(
                         "allowed_approvers": allowed_approvers,
                     },
                 )
-
-                # SQLite commit succeeded -> preserve exact sealed files on idempotent replay, else publish atomically!
-                receipt_xlsx_sha = str(period_close_receipt.get("report_xlsx_sha256") or "").strip()
-                preserve_sealed = (
-                    bool(period_close_receipt.get("idempotent_replay"))
-                    and bool(receipt_xlsx_sha)
-                    and final_xlsx.is_file()
-                    and _sha256_file_bytes(final_xlsx) == receipt_xlsx_sha
+                publication_manifest_sha256 = str(
+                    period_close_receipt.get("publication_manifest_sha256") or ex_manifest_sha
                 )
-                if preserve_sealed:
-                    for staged_p, target_p in (
-                        (staged_xlsx, final_xlsx),
-                        (staged_csv, final_csv),
-                        (staged_shielded_csv, shielded_csv_path),
-                        (staged_rq, rq_path),
-                    ):
-                        if target_p.is_file():
-                            if staged_p.exists():
-                                staged_p.unlink()
-                        else:
-                            os.replace(staged_p, target_p)
-                        staged_files.remove(staged_p)
-                    if staged_vault in staged_files:
-                        if vault_path.is_file():
-                            if staged_vault.exists():
-                                staged_vault.unlink()
-                        else:
-                            os.replace(staged_vault, vault_path)
-                        staged_files.remove(staged_vault)
-                    report_xlsx_sha = receipt_xlsx_sha
-                else:
-                    os.replace(staged_csv, final_csv)
-                    staged_files.remove(staged_csv)
-                    os.replace(staged_xlsx, final_xlsx)
-                    staged_files.remove(staged_xlsx)
-                    os.replace(staged_shielded_csv, shielded_csv_path)
-                    staged_files.remove(staged_shielded_csv)
-                    os.replace(staged_rq, rq_path)
-                    staged_files.remove(staged_rq)
-                    if staged_vault in staged_files:
-                        os.replace(staged_vault, vault_path)
-                        staged_files.remove(staged_vault)
+                audit_summary_sha256 = str(
+                    period_close_receipt.get("audit_summary_sha256") or ex_audit_sha
+                )
+                published_bundle_dir = str(
+                    period_close_receipt.get("bundle_dir") or ex_bundle_dir
+                )
+                report_xlsx_sha = str(
+                    period_close_receipt.get("report_xlsx_sha256") or ex_xlsx_sha
+                )
+                report_csv_sha = str(
+                    period_close_receipt.get("report_csv_sha256") or ex_csv_sha
+                )
+                if publication_manifest_sha256 and period_close_receipt.get("bundle_files_json"):
+                    b_check = verify_published_period_bundle(out_path, period_close_receipt)
+                    if not b_check["ok"]:
+                        recover_published_period_bundle(out_path, period_close_receipt)
                 report_csv = final_csv
                 report_xlsx = final_xlsx
-            except Exception:
-                for sp in staged_files:
-                    if sp.exists():
-                        sp.unlink()
-                raise
+                summary = {
+                    "ok": truth_result["ok"],
+                    "workflow": wf_dir.name,
+                    "run_mode": rmode,
+                    "release_status": "FINALIZED_FOR_BOOK_CLOSING",
+                    "period": eff_period,
+                    "period_bounds": period_bounds,
+                    "close_id": str(period_close_receipt.get("close_id") or ex_close_id),
+                    "effective_rules_sha256": live_rules_sha,
+                    "locale_number_format": eff_locale,
+                    "timezone_offset_hours": tz_off,
+                    "verification_tier": tier,
+                    "not_for_book_closing": False,
+                    "run_digest": run_digest,
+                    "inputs_digests": inputs_digests,
+                    "rules_digest": rules_digest,
+                    "period_close_challenge": None,
+                    "period_close_receipt": period_close_receipt,
+                    "publication_manifest_sha256": publication_manifest_sha256,
+                    "audit_summary_sha256": audit_summary_sha256,
+                    "bundle_dir": published_bundle_dir,
+                    "run_utc": run_utc,
+                    "inputs_count": {k: len(v) for k, v in raw_sources.items()},
+                    "accepted_rows": len(out_rows),
+                    "rejected_rows": len(rejected),
+                    "rejected_keys": [d["key"] for d in rejected_details if d["key"]],
+                    "rejected_details": rejected_details,
+                    "matched_secondary_pairs": matched_secondary_pairs,
+                    "ai_review_queue_count": len(review_queue_shielded),
+                    "privacy_report": priv_report,
+                    "truth_gate": truth_result,
+                    "xlsx_formula_audit": xlsx_audit,
+                    "artifacts": {
+                        "report_xlsx": str(report_xlsx),
+                        "report_xlsx_sha256": report_xlsx_sha,
+                        "report_csv": str(report_csv),
+                        "report_csv_sha256": report_csv_sha,
+                        "shielded_for_ai_csv": str(shielded_csv_path),
+                        "ai_review_queue_shielded_json": str(rq_path),
+                        "private_vault_0600": str(vault_path),
+                        "audit_summary_json": str(summary_path),
+                        "audit_summary_sha256": audit_summary_sha256,
+                        "publication_manifest_json": str(manifest_path),
+                        "publication_manifest_sha256": publication_manifest_sha256,
+                        "bundle_dir": published_bundle_dir,
+                    },
+                    "audit_events": audit_events,
+                }
+            else:
+                # Fresh book-closing finalize: Write-Ahead Crash-Safe Bundle Publication!
+                det_close_id = (
+                    "CLS-"
+                    + hashlib.sha256(f"{wf_dir.name}|{eff_period}|{run_digest}".encode("utf-8"))
+                    .hexdigest()[:16]
+                    .upper()
+                )
+                prior_close_ids = {
+                    str(c.get("close_id") or "") for c in ledger.list_period_closes(wf_dir.name)
+                }
+                if det_close_id in prior_close_ids or (bundles_root / det_close_id).exists():
+                    pre_close_id = "CLS-" + secrets.token_hex(8).upper()
+                else:
+                    pre_close_id = det_close_id
+                bundle_dest = bundles_root / pre_close_id
+                published_bundle_dir = str(bundle_dest)
+
+                # Build audit_summary.json BEFORE SQLite commit so its exact SHA-256 is sealed in manifest & SQLite!
+                summary_for_bundle: Dict[str, Any] = {
+                    "ok": truth_result["ok"],
+                    "workflow": wf_dir.name,
+                    "run_mode": rmode,
+                    "release_status": "FINALIZED_FOR_BOOK_CLOSING",
+                    "period": eff_period,
+                    "period_bounds": period_bounds,
+                    "close_id": pre_close_id,
+                    "effective_rules_sha256": live_rules_sha,
+                    "locale_number_format": eff_locale,
+                    "timezone_offset_hours": tz_off,
+                    "verification_tier": tier,
+                    "not_for_book_closing": False,
+                    "run_digest": run_digest,
+                    "inputs_digests": inputs_digests,
+                    "rules_digest": rules_digest,
+                    "approved_by": str(approved_by).strip(),
+                    "challenge_id": str(challenge_id).strip(),
+                    "run_utc": run_utc,
+                    "inputs_count": {k: len(v) for k, v in raw_sources.items()},
+                    "accepted_rows": len(out_rows),
+                    "rejected_rows": len(rejected),
+                    "rejected_keys": [d["key"] for d in rejected_details if d["key"]],
+                    "rejected_details": rejected_details,
+                    "matched_secondary_pairs": matched_secondary_pairs,
+                    "ai_review_queue_count": len(review_queue_shielded),
+                    "privacy_report": priv_report,
+                    "truth_gate": truth_result,
+                    "xlsx_formula_audit": xlsx_audit,
+                    "artifacts": {
+                        "report_xlsx": str(final_xlsx),
+                        "report_xlsx_sha256": report_xlsx_sha,
+                        "report_csv": str(final_csv),
+                        "report_csv_sha256": report_csv_sha,
+                        "shielded_for_ai_csv": str(shielded_csv_path),
+                        "ai_review_queue_shielded_json": str(rq_path),
+                        "private_vault_0600": str(vault_path),
+                        "audit_summary_json": str(summary_path),
+                        "publication_manifest_json": str(manifest_path),
+                        "bundle_dir": str(bundle_dest),
+                    },
+                    "audit_events": audit_events,
+                }
+                audit_summary_bytes = (
+                    json.dumps(summary_for_bundle, indent=2, ensure_ascii=False) + "\n"
+                ).encode("utf-8")
+                audit_summary_sha256 = hashlib.sha256(audit_summary_bytes).hexdigest()
+
+                bundle_payloads: Dict[str, bytes] = {
+                    final_xlsx.name: xlsx_bytes,
+                    final_csv.name: csv_bytes,
+                    "audit_summary.json": audit_summary_bytes,
+                    "private_vault.0600.json": vault_bytes,
+                    "step1_shielded_for_ai.csv": shielded_csv_bytes,
+                    "step3_ai_review_queue_shielded.json": rq_bytes,
+                }
+                bundle_files: Dict[str, Dict[str, Any]] = {
+                    fname: {
+                        "filename": fname,
+                        "sha256": hashlib.sha256(fbytes).hexdigest(),
+                        "bytes": len(fbytes),
+                    }
+                    for fname, fbytes in sorted(bundle_payloads.items())
+                }
+                pub_manifest: Dict[str, Any] = {
+                    "schema_version": "1.0",
+                    "close_id": pre_close_id,
+                    "workflow": wf_dir.name,
+                    "period": eff_period,
+                    "period_bounds": period_bounds,
+                    "run_digest": run_digest,
+                    "effective_rules_sha256": live_rules_sha,
+                    "report_xlsx_sha256": report_xlsx_sha,
+                    "report_csv_sha256": report_csv_sha,
+                    "audit_summary_sha256": audit_summary_sha256,
+                    "created_utc": run_utc,
+                    "files": bundle_files,
+                }
+                pub_manifest_bytes = (
+                    json.dumps(pub_manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+                ).encode("utf-8")
+                publication_manifest_sha256 = hashlib.sha256(pub_manifest_bytes).hexdigest()
+                bundle_files_json = json.dumps(bundle_files, sort_keys=True, ensure_ascii=False)
+
+                out_path.mkdir(parents=True, exist_ok=True)
+                bundles_root.mkdir(parents=True, exist_ok=True)
+                if os.name == "posix":
+                    os.chmod(bundles_root, 0o700)
+
+                stage_bundle_dir = bundles_root / f".stage_{pre_close_id}_{os.getpid()}_{secrets.token_hex(6)}"
+                stage_bundle_dir.mkdir(mode=0o700)
+                if os.name == "posix":
+                    os.chmod(stage_bundle_dir, 0o700)
+
+                committed_sqlite = False
+                moved_bundle = False
+                try:
+                    # Write-Ahead Step 1: write + fsync every file in staged bundle dir, then atomically publish `.bundles/<close_id>` BEFORE SQLite commit!
+                    for fname, fbytes in sorted(bundle_payloads.items()):
+                        _write_bytes_0600(stage_bundle_dir / fname, fbytes)
+                    _write_bytes_0600(stage_bundle_dir / "publication_manifest.json", pub_manifest_bytes)
+                    _fsync_dir(stage_bundle_dir)
+                    os.rename(stage_bundle_dir, bundle_dest)
+                    moved_bundle = True
+                    if os.name == "posix":
+                        os.chmod(bundle_dest, 0o700)
+                    _fsync_dir(bundles_root)
+
+                    # Write-Ahead Step 2: Atomic single-transaction challenge verification/consumption + period_close SQLite commit!
+                    period_close_receipt = _record_period_close_receipt(
+                        ledger,
+                        close_id=pre_close_id,
+                        workflow=wf_dir.name,
+                        blueprint_sha256=str(meta.get("confirmed_blueprint_sha256") or ""),
+                        period=eff_period,
+                        run_digest=run_digest,
+                        inputs_digest=inputs_digest_all,
+                        rules_digest=rules_digest,
+                        approved_by=str(approved_by).strip(),
+                        challenge_id=challenge_id,
+                        report_xlsx_sha256=report_xlsx_sha,
+                        report_csv_sha256=report_csv_sha,
+                        bundle_dir=str(bundle_dest),
+                        publication_manifest_sha256=publication_manifest_sha256,
+                        bundle_files_json=bundle_files_json,
+                        audit_summary_sha256=audit_summary_sha256,
+                        metadata={
+                            "accepted_rows": len(out_rows),
+                            "rejected_rows": len(rejected),
+                            "effective_rules_sha256": live_rules_sha,
+                            "report_csv_sha256": report_csv_sha,
+                        },
+                        period_bounds=period_bounds,
+                        verify_challenge={
+                            "challenge_id": challenge_id,
+                            "approval_token": approval_token,
+                            "approved_by": approved_by,
+                            "allowed_approvers": allowed_approvers,
+                        },
+                    )
+                    committed_sqlite = True
+
+                    # Write-Ahead Step 3: Atomically publish top-level convenience outputs from verified bundle bytes!
+                    if bool(period_close_receipt.get("idempotent_replay")):
+                        # Concurrent replay race won earlier -> discard our unused staged bundle if different & recover winner!
+                        rec_bdir = str(period_close_receipt.get("bundle_dir") or "")
+                        if rec_bdir and rec_bdir != str(bundle_dest) and bundle_dest.is_dir():
+                            shutil.rmtree(bundle_dest, ignore_errors=True)
+                        published_bundle_dir = rec_bdir or str(bundle_dest)
+                        publication_manifest_sha256 = str(
+                            period_close_receipt.get("publication_manifest_sha256") or publication_manifest_sha256
+                        )
+                        audit_summary_sha256 = str(
+                            period_close_receipt.get("audit_summary_sha256") or audit_summary_sha256
+                        )
+                        report_xlsx_sha = str(
+                            period_close_receipt.get("report_xlsx_sha256") or report_xlsx_sha
+                        )
+                        report_csv_sha = str(
+                            period_close_receipt.get("report_csv_sha256") or report_csv_sha
+                        )
+                        b_check = verify_published_period_bundle(out_path, period_close_receipt)
+                        if not b_check["ok"]:
+                            recover_published_period_bundle(out_path, period_close_receipt)
+                    else:
+                        for fname in (*sorted(bundle_payloads.keys()), "publication_manifest.json"):
+                            src_b = (bundle_dest / fname).read_bytes()
+                            _write_bytes_0600(out_path / fname, src_b)
+                        _fsync_dir(out_path)
+                except Exception:
+                    if stage_bundle_dir.exists():
+                        shutil.rmtree(stage_bundle_dir, ignore_errors=True)
+                    if moved_bundle and not committed_sqlite and bundle_dest.exists():
+                        shutil.rmtree(bundle_dest, ignore_errors=True)
+                    raise
+
+                report_csv = final_csv
+                report_xlsx = final_xlsx
+                summary = copy.deepcopy(summary_for_bundle)
+                summary["period_close_challenge"] = None
+                summary["period_close_receipt"] = period_close_receipt
+                summary["publication_manifest_sha256"] = publication_manifest_sha256
+                summary["audit_summary_sha256"] = audit_summary_sha256
+                summary["bundle_dir"] = published_bundle_dir
+                summary["artifacts"]["report_xlsx_sha256"] = report_xlsx_sha
+                summary["artifacts"]["report_csv_sha256"] = report_csv_sha
+                summary["artifacts"]["audit_summary_sha256"] = audit_summary_sha256
+                summary["artifacts"]["publication_manifest_sha256"] = publication_manifest_sha256
+                summary["artifacts"]["bundle_dir"] = published_bundle_dir
         else:
             _guard_preview_over_closed_period_dir()
             report_csv = write_csv(final_csv, out_headers, out_rows, mode_0600=True)
@@ -1255,8 +1817,11 @@ def run_workflow(
                 sheets,
                 locale_number_format=primary_locale,
                 mode_0600=True,
+                allow_blank_sum_columns=allow_blank_sum_cols,
+                allow_precision_exceeding_excel_15_digits=allow_prec_gt15,
             )
             report_xlsx_sha = _sha256_file_bytes(report_xlsx)
+            report_csv_sha = _sha256_file_bytes(report_csv)
             period_close_challenge = ledger.issue_challenge(
                 workflow=wf_dir.name,
                 scope="period_close",
@@ -1264,67 +1829,50 @@ def run_workflow(
                 export_mode="finalize",
                 period=eff_period,
             )
+            summary = {
+                "ok": truth_result["ok"],
+                "workflow": wf_dir.name,
+                "run_mode": rmode,
+                "release_status": "PREVIEW_ONLY",
+                "period": eff_period or None,
+                "period_bounds": period_bounds,
+                "effective_rules_sha256": live_rules_sha,
+                "locale_number_format": eff_locale,
+                "timezone_offset_hours": tz_off,
+                "verification_tier": tier,
+                "not_for_book_closing": True,
+                "run_digest": run_digest,
+                "inputs_digests": inputs_digests,
+                "rules_digest": rules_digest,
+                "period_close_challenge": period_close_challenge,
+                "period_close_receipt": None,
+                "run_utc": run_utc,
+                "inputs_count": {k: len(v) for k, v in raw_sources.items()},
+                "accepted_rows": len(out_rows),
+                "rejected_rows": len(rejected),
+                "rejected_keys": [d["key"] for d in rejected_details if d["key"]],
+                "rejected_details": rejected_details,
+                "matched_secondary_pairs": matched_secondary_pairs,
+                "ai_review_queue_count": len(review_queue_shielded),
+                "privacy_report": priv_report,
+                "truth_gate": truth_result,
+                "artifacts": {
+                    "report_xlsx": str(report_xlsx),
+                    "report_xlsx_sha256": report_xlsx_sha,
+                    "report_csv": str(report_csv),
+                    "report_csv_sha256": report_csv_sha,
+                    "shielded_for_ai_csv": str(shielded_csv_path),
+                    "ai_review_queue_shielded_json": str(rq_path),
+                    "private_vault_0600": str(vault_path),
+                },
+                "audit_events": audit_events,
+            }
+            _write_json(summary_path, summary, mode_0600=True)
+            for priv_art in (report_xlsx, report_csv, summary_path, vault_path, shielded_csv_path, rq_path):
+                _chmod_0600_if_posix(priv_art)
     finally:
         if finalize_tmp_dir is not None:
             finalize_tmp_dir.cleanup()
-
-    # Track matched secondary pairs & rejection reasons cleanly for Holdout verification
-    matched_secondary_pairs = {
-        str(r.get(pk_col or "", "")).strip(): str(r.get("_matched_secondary_rows", "")).strip()
-        for r in classified
-        if pk_col and r.get("_matched_secondary") and str(r.get(pk_col, "")).strip()
-    }
-    rejected_details = [
-        {
-            "key": str(r.get(pk_col or "", "")).strip(),
-            "rule_id": str(r.get("_reject_rule", "")).strip(),
-            "reason": str(r.get("_reject_reason", "")).strip(),
-        }
-        for r in rejected
-    ]
-
-    run_utc = _utc_now()
-    summary: Dict[str, Any] = {
-        "ok": truth_result["ok"],
-        "workflow": wf_dir.name,
-        "run_mode": rmode,
-        "release_status": "FINALIZED_FOR_BOOK_CLOSING" if rmode == "finalize" else "PREVIEW_ONLY",
-        "period": eff_period or None,
-        "locale_number_format": eff_locale,
-        "timezone_offset_hours": tz_off,
-        "verification_tier": tier,
-        "not_for_book_closing": bool(meta.get("not_for_book_closing", False)) or (rmode != "finalize"),
-        "run_digest": run_digest,
-        "inputs_digests": inputs_digests,
-        "rules_digest": rules_digest,
-        "period_close_challenge": period_close_challenge,
-        "period_close_receipt": period_close_receipt,
-        "run_utc": run_utc,
-        "inputs_count": {k: len(v) for k, v in raw_sources.items()},
-        "accepted_rows": len(out_rows),
-        "rejected_rows": len(rejected),
-        "rejected_keys": [d["key"] for d in rejected_details if d["key"]],
-        "rejected_details": rejected_details,
-        "matched_secondary_pairs": matched_secondary_pairs,
-        "ai_review_queue_count": len(review_queue_shielded),
-        "privacy_report": priv_report,
-        "truth_gate": truth_result,
-        "artifacts": {
-            "report_xlsx": str(report_xlsx),
-            "report_xlsx_sha256": report_xlsx_sha,
-            "report_csv": str(report_csv),
-            "shielded_for_ai_csv": str(shielded_csv_path),
-            "ai_review_queue_shielded_json": str(rq_path),
-            "private_vault_0600": str(vault_path),
-        },
-        "audit_events": audit_events,
-    }
-    if xlsx_audit is not None:
-        summary["xlsx_formula_audit"] = xlsx_audit
-    summary_path = out_path / "audit_summary.json"
-    _write_json(summary_path, summary, mode_0600=True)
-    for priv_art in (report_xlsx, report_csv, summary_path, vault_path, shielded_csv_path, rq_path):
-        _chmod_0600_if_posix(priv_art)
 
     if sanitize_for_chat:
         return _build_chat_safe_run_summary(
@@ -1340,6 +1888,7 @@ def run_workflow(
             run_digest=run_digest,
             inputs_digests=inputs_digests,
             rules_digest=rules_digest,
+            effective_rules_sha256=live_rules_sha,
             period_close_challenge=period_close_challenge,
             period_close_receipt=period_close_receipt,
             run_utc=run_utc,
@@ -1353,9 +1902,12 @@ def run_workflow(
             report_xlsx=report_xlsx,
             report_xlsx_sha256=report_xlsx_sha,
             report_csv=report_csv,
+            report_csv_sha256=report_csv_sha,
             shielded_csv=shielded_csv_path,
             review_queue_json=rq_path,
             xlsx_formula_audit=xlsx_audit,
+            publication_manifest_sha256=publication_manifest_sha256,
+            audit_summary_sha256=audit_summary_sha256,
         )
     return summary
 
@@ -1374,6 +1926,7 @@ def _build_chat_safe_run_summary(
     run_digest: str,
     inputs_digests: Dict[str, str],
     rules_digest: str,
+    effective_rules_sha256: str = "",
     period_close_challenge: Optional[Dict[str, Any]],
     period_close_receipt: Optional[Dict[str, Any]],
     run_utc: str,
@@ -1387,9 +1940,12 @@ def _build_chat_safe_run_summary(
     report_xlsx: Path,
     report_xlsx_sha256: str,
     report_csv: Path,
+    report_csv_sha256: str = "",
     shielded_csv: Path,
     review_queue_json: Path,
     xlsx_formula_audit: Optional[Dict[str, Any]] = None,
+    publication_manifest_sha256: str = "",
+    audit_summary_sha256: str = "",
 ) -> Dict[str, Any]:
     """Strict positive-allowlist chat summary builder (NEVER leaks raw IDs, scaled money, or vault paths)."""
     money_scaled = bool(privacy_report.get("money_scaled", False))
@@ -1429,6 +1985,9 @@ def _build_chat_safe_run_summary(
                 "challenge_id",
                 "approved_utc",
                 "report_xlsx_sha256",
+                "report_csv_sha256",
+                "publication_manifest_sha256",
+                "audit_summary_sha256",
             )
             if k in period_close_receipt
         }
@@ -1528,6 +2087,7 @@ def _build_chat_safe_run_summary(
         "run_digest": run_digest,
         "inputs_digests": {str(k): str(v) for k, v in inputs_digests.items()},
         "rules_digest": rules_digest,
+        "effective_rules_sha256": effective_rules_sha256,
         "period_close_challenge": safe_challenge,
         "period_close_receipt": safe_receipt,
         "run_utc": run_utc,
@@ -1542,10 +2102,18 @@ def _build_chat_safe_run_summary(
             "report_xlsx": report_xlsx.name,
             "report_xlsx_sha256": report_xlsx_sha256,
             "report_csv": report_csv.name,
+            "report_csv_sha256": report_csv_sha256,
             "shielded_for_ai_csv": shielded_csv.name,
             "ai_review_queue_shielded_json": review_queue_json.name,
         },
     }
+    if publication_manifest_sha256:
+        chat_summary["publication_manifest_sha256"] = publication_manifest_sha256
+        chat_summary["artifacts"]["publication_manifest_json"] = "publication_manifest.json"
+        chat_summary["artifacts"]["publication_manifest_sha256"] = publication_manifest_sha256
+    if audit_summary_sha256:
+        chat_summary["audit_summary_sha256"] = audit_summary_sha256
+        chat_summary["artifacts"]["audit_summary_sha256"] = audit_summary_sha256
     if xlsx_formula_audit is not None:
         chat_summary["xlsx_formula_audit"] = {
             "ok": bool(xlsx_formula_audit.get("ok", False)),
@@ -1632,7 +2200,7 @@ def _sanitize_truth_gate_for_shareable(raw_tg: Any) -> Dict[str, Any]:
     out: Dict[str, Any] = {
         "schema_version": str(raw_tg.get("schema_version") or "1.0"),
     }
-    for list_key in ("required_output_columns", "sum_columns"):
+    for list_key in ("required_output_columns", "sum_columns", "allow_blank_sum_columns"):
         if list_key in raw_tg and isinstance(raw_tg[list_key], list):
             out[list_key] = [str(c) for c in raw_tg[list_key] if isinstance(c, str)]
     for str_key in ("output_key_column", "source_key_column"):
@@ -1640,6 +2208,10 @@ def _sanitize_truth_gate_for_shareable(raw_tg: Any) -> Dict[str, Any]:
             out[str_key] = str(raw_tg[str_key])
     if "allow_pending_review" in raw_tg:
         out["allow_pending_review"] = bool(raw_tg["allow_pending_review"])
+    if "allow_precision_exceeding_excel_15_digits" in raw_tg:
+        out["allow_precision_exceeding_excel_15_digits"] = bool(
+            raw_tg["allow_precision_exceeding_excel_15_digits"]
+        )
     bal = raw_tg.get("balance_equation")
     if isinstance(bal, dict):
         clean_bal: Dict[str, str] = {}
@@ -1910,7 +2482,15 @@ def _collect_forbidden_paths_from_blueprint(bp: Dict[str, Any]) -> List[str]:
     return sorted(forbidden_paths)
 
 
-def package_workflow(root: Path, name: str, *, out_zip: Optional[Path] = None) -> Dict[str, Any]:
+def package_workflow(
+    root: Path,
+    name: str,
+    *,
+    out_zip: Optional[Path] = None,
+    owner_public_key_path: Optional[Path] = None,
+    owner_public_key_hex: Optional[str] = None,
+    owner_key_path: Optional[Path] = None,
+) -> Dict[str, Any]:
     """Package clean schema-allowlisted shareable `.zip` with mandatory approval, stale-draft & DLP enforcement."""
     wf_dir = _resolve_workflow_dir(root, name)
     if not (wf_dir / "workflow.json").exists():
@@ -1930,7 +2510,12 @@ def package_workflow(root: Path, name: str, *, out_zip: Optional[Path] = None) -
     # SQLite approval receipt for `confirmed_blueprint_sha256` AND have zero unconfirmed draft modifications!
     if bp_path is not None:
         tier = str(meta.get("verification_tier") or "DRAFT")
-        ledger = ApprovalLedger(wf_dir / "vault" / "approvals.sqlite")
+        ledger = _open_verify_ledger(
+            wf_dir / "vault" / "approvals.sqlite",
+            owner_public_key_path=owner_public_key_path,
+            owner_public_key_hex=owner_public_key_hex,
+            owner_key_path=owner_key_path,
+        )
         rec = ledger.find_approval(workflow=wf_dir.name, blueprint_sha256=conf_sha) if conf_sha else None
         if conf_sha:
             latest_ap = (
@@ -1952,7 +2537,7 @@ def package_workflow(root: Path, name: str, *, out_zip: Optional[Path] = None) -
         ):
             raise PermissionError(
                 f"UNCONFIRMED_WORKFLOW_CANNOT_PACKAGE: '{wf_dir.name}' has tier '{tier}'; "
-                "must complete Holdout + human HMAC confirmation before packaging shareable release."
+                "must complete Holdout + human owner confirmation before packaging shareable release."
             )
 
         from kintsugi.workflow_base.discovery import (
@@ -1993,7 +2578,12 @@ def package_workflow(root: Path, name: str, *, out_zip: Optional[Path] = None) -
         raise
 
     if ledger is None and conf_sha and (wf_dir / "vault" / "approvals.sqlite").is_file():
-        ledger = ApprovalLedger(wf_dir / "vault" / "approvals.sqlite")
+        ledger = _open_verify_ledger(
+            wf_dir / "vault" / "approvals.sqlite",
+            owner_public_key_path=owner_public_key_path,
+            owner_public_key_hex=owner_public_key_hex,
+            owner_key_path=owner_key_path,
+        )
     if ledger is not None and conf_sha:
         if latest_ap is None:
             latest_ap = (
@@ -2017,6 +2607,390 @@ def package_workflow(root: Path, name: str, *, out_zip: Optional[Path] = None) -
     return pkg_info
 
 
+def _parse_expected_bundle_files(raw_bf: Any) -> Tuple[Dict[str, Tuple[str, Optional[int]]], List[str]]:
+    """Parse SQLite `bundle_files_json` into `{filename: (sha256, optional_bytes)}` with strict filename validation."""
+    errors: List[str] = []
+    out: Dict[str, Tuple[str, Optional[int]]] = {}
+    parsed: Any = raw_bf
+    if isinstance(raw_bf, str):
+        raw_s = raw_bf.strip()
+        if not raw_s:
+            return {}, ["MISSING_OR_INVALID_BUNDLE_FILES_JSON"]
+        try:
+            parsed = json.loads(raw_s)
+        except json.JSONDecodeError:
+            return {}, ["INVALID_BUNDLE_FILES_JSON_SYNTAX"]
+    if not isinstance(parsed, dict) or not parsed:
+        return {}, ["MISSING_OR_INVALID_BUNDLE_FILES_JSON"]
+    for raw_fname, entry in parsed.items():
+        fname = str(raw_fname or "")
+        if not fname or "/" in fname or "\\" in fname or fname in (".", "..") or Path(fname).name != fname:
+            errors.append(f"INVALID_BUNDLE_FILENAME:{fname}")
+            continue
+        if isinstance(entry, dict):
+            sha = str(entry.get("sha256") or "").strip().lower()
+            raw_b = entry.get("bytes")
+            size_b = int(raw_b) if raw_b is not None else None
+        elif isinstance(entry, str):
+            sha = entry.strip().lower()
+            size_b = None
+        else:
+            sha = ""
+            size_b = None
+        if not sha:
+            errors.append(f"MISSING_FILE_SHA256:{fname}")
+            continue
+        out[fname] = (sha, size_b)
+    return out, errors
+
+
+def _verify_bundle_directory(
+    target_dir: Path,
+    *,
+    expected_manifest_sha: str,
+    expected_files: Dict[str, Tuple[str, Optional[int]]],
+    check_manifest_entries: bool = True,
+) -> Tuple[List[str], List[str], List[str], List[str]]:
+    """Verify `publication_manifest.json` + every expected file inside `target_dir` (rejecting symlinks)."""
+    verified: List[str] = []
+    missing: List[str] = []
+    corrupted: List[str] = []
+    errors: List[str] = []
+
+    if target_dir.is_symlink():
+        return [], [], [], [f"SYMLINK_DIR_REJECTED:{target_dir.name}"]
+    if not target_dir.is_dir():
+        return [], sorted([*expected_files.keys(), "publication_manifest.json"]), [], [f"BUNDLE_DIR_NOT_FOUND:{target_dir.name}"]
+
+    man_p = target_dir / "publication_manifest.json"
+    if man_p.is_symlink():
+        corrupted.append("publication_manifest.json")
+        errors.append("SYMLINK_FILE_REJECTED:publication_manifest.json")
+    elif not man_p.is_file():
+        missing.append("publication_manifest.json")
+    else:
+        try:
+            man_bytes = _safe_read_bytes(man_p)
+            man_sha = hashlib.sha256(man_bytes).hexdigest()
+            if expected_manifest_sha and man_sha != expected_manifest_sha:
+                corrupted.append("publication_manifest.json")
+                errors.append("MANIFEST_SHA256_MISMATCH")
+            else:
+                verified.append("publication_manifest.json")
+                if check_manifest_entries:
+                    man_obj = json.loads(man_bytes.decode("utf-8"))
+                    man_files = man_obj.get("files") if isinstance(man_obj, dict) else None
+                    if not isinstance(man_files, dict) or set(man_files.keys()) != set(expected_files.keys()):
+                        corrupted.append("publication_manifest.json")
+                        errors.append("MANIFEST_FILE_SET_MISMATCH")
+                    else:
+                        for fn, (exp_sha, exp_sz) in expected_files.items():
+                            me = man_files.get(fn)
+                            m_sha = str(me.get("sha256") or "").strip().lower() if isinstance(me, dict) else str(me or "").strip().lower()
+                            if m_sha != exp_sha:
+                                corrupted.append("publication_manifest.json")
+                                errors.append(f"MANIFEST_ENTRY_SHA_MISMATCH:{fn}")
+                                break
+                            if exp_sz is not None and isinstance(me, dict) and me.get("bytes") is not None and int(me["bytes"]) != exp_sz:
+                                corrupted.append("publication_manifest.json")
+                                errors.append(f"MANIFEST_ENTRY_SIZE_MISMATCH:{fn}")
+                                break
+        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            corrupted.append("publication_manifest.json")
+            errors.append(f"MANIFEST_READ_ERROR:{exc}")
+
+    for fname, (exp_sha, exp_sz) in sorted(expected_files.items()):
+        fp = target_dir / fname
+        if fp.is_symlink():
+            corrupted.append(fname)
+            errors.append(f"SYMLINK_FILE_REJECTED:{fname}")
+            continue
+        if not fp.is_file():
+            missing.append(fname)
+            continue
+        try:
+            raw = _safe_read_bytes(fp)
+        except (OSError, ValueError) as exc:
+            corrupted.append(fname)
+            errors.append(f"FILE_READ_ERROR:{fname}:{exc}")
+            continue
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        if actual_sha != exp_sha or (exp_sz is not None and len(raw) != exp_sz):
+            corrupted.append(fname)
+        else:
+            verified.append(fname)
+    return verified, missing, corrupted, errors
+
+
+def verify_published_period_bundle(out_dir: Path, close_record: Dict[str, Any]) -> Dict[str, Any]:
+    """Fail-closed verifier for finalized period-close outputs + immutable `.bundles/<close_id>` archive against SQLite."""
+    out_path = Path(out_dir)
+    if not isinstance(close_record, dict):
+        return {
+            "ok": False,
+            "status": "BUNDLE_VERIFICATION_FAILED",
+            "out_dir": str(out_path),
+            "bundle_dir": "",
+            "close_id": "",
+            "publication_manifest_sha256": "",
+            "verified_files": [],
+            "missing_files": [],
+            "corrupted_files": [],
+            "bundle_missing_files": [],
+            "bundle_corrupted_files": [],
+            "errors": ["INVALID_CLOSE_RECORD"],
+        }
+
+    close_id = str(close_record.get("close_id") or "").strip()
+    expected_manifest_sha = str(close_record.get("publication_manifest_sha256") or "").strip().lower()
+    errors: List[str] = []
+    if not expected_manifest_sha:
+        errors.append("MISSING_EXPECTED_MANIFEST_SHA256")
+
+    expected_files, bf_errors = _parse_expected_bundle_files(close_record.get("bundle_files_json"))
+    errors.extend(bf_errors)
+
+    # Cross-check top-level SHA columns from SQLite close_record against bundle_files_json entries
+    audit_sha_col = str(close_record.get("audit_summary_sha256") or "").strip().lower()
+    if audit_sha_col and "audit_summary.json" in expected_files:
+        if expected_files["audit_summary.json"][0] != audit_sha_col:
+            errors.append("SQLITE_AUDIT_SUMMARY_SHA_MISMATCH")
+    xlsx_sha_col = str(close_record.get("report_xlsx_sha256") or "").strip().lower()
+    if xlsx_sha_col:
+        xlsx_entries = [sha for fn, (sha, _) in expected_files.items() if fn.endswith(".xlsx")]
+        if xlsx_entries and xlsx_sha_col not in xlsx_entries:
+            errors.append("SQLITE_REPORT_XLSX_SHA_MISMATCH")
+    csv_sha_col = str(close_record.get("report_csv_sha256") or "").strip().lower()
+    if csv_sha_col:
+        csv_entries = [sha for fn, (sha, _) in expected_files.items() if fn.endswith("_report.csv")]
+        if csv_entries and csv_sha_col not in csv_entries:
+            errors.append("SQLITE_REPORT_CSV_SHA_MISMATCH")
+
+    verified_top, missing_top, corrupted_top, top_errors = _verify_bundle_directory(
+        out_path,
+        expected_manifest_sha=expected_manifest_sha,
+        expected_files=expected_files,
+        check_manifest_entries=True,
+    )
+    errors.extend(top_errors)
+
+    bundle_missing: List[str] = []
+    bundle_corrupted: List[str] = []
+    bundle_dir_str = str(close_record.get("bundle_dir") or "").strip()
+    archive_candidates: List[Path] = []
+    if bundle_dir_str:
+        archive_candidates.append(Path(bundle_dir_str))
+    if close_id:
+        fallback_b = out_path / ".bundles" / close_id
+        if not archive_candidates or fallback_b != archive_candidates[0]:
+            archive_candidates.append(fallback_b)
+
+    checked_bundle_dir = ""
+    for cand in archive_candidates:
+        if cand.exists() or cand.is_symlink():
+            checked_bundle_dir = str(cand)
+            _, b_miss, b_corr, b_errs = _verify_bundle_directory(
+                cand,
+                expected_manifest_sha=expected_manifest_sha,
+                expected_files=expected_files,
+                check_manifest_entries=True,
+            )
+            bundle_missing.extend(b_miss)
+            bundle_corrupted.extend(b_corr)
+            errors.extend(f"ARCHIVE:{e}" for e in b_errs)
+
+    ok = (
+        not errors
+        and not missing_top
+        and not corrupted_top
+        and not bundle_missing
+        and not bundle_corrupted
+        and bool(expected_files)
+    )
+    return {
+        "ok": ok,
+        "status": "BUNDLE_VERIFIED" if ok else "BUNDLE_VERIFICATION_FAILED",
+        "out_dir": str(out_path),
+        "bundle_dir": checked_bundle_dir or bundle_dir_str,
+        "close_id": close_id,
+        "publication_manifest_sha256": expected_manifest_sha,
+        "verified_files": sorted(set(verified_top)),
+        "missing_files": sorted(set(missing_top)),
+        "corrupted_files": sorted(set(corrupted_top)),
+        "bundle_missing_files": sorted(set(bundle_missing)),
+        "bundle_corrupted_files": sorted(set(bundle_corrupted)),
+        "errors": errors,
+    }
+
+
+def recover_published_period_bundle(out_dir: Path, close_record: Dict[str, Any]) -> Dict[str, Any]:
+    """Verify immutable `.bundles/<close_id>` archive against SQLite and atomically restore missing/partial top-level outputs."""
+    out_path = Path(out_dir)
+    if not isinstance(close_record, dict):
+        return {
+            "ok": False,
+            "status": "RECOVERY_FAILED_INVALID_CLOSE_RECORD",
+            "out_dir": str(out_path),
+            "recovered": False,
+            "recovered_files": [],
+            "errors": ["INVALID_CLOSE_RECORD"],
+        }
+
+    close_id = str(close_record.get("close_id") or "").strip()
+    expected_manifest_sha = str(close_record.get("publication_manifest_sha256") or "").strip().lower()
+    expected_files, bf_errors = _parse_expected_bundle_files(close_record.get("bundle_files_json"))
+    if not expected_manifest_sha or bf_errors or not expected_files:
+        return {
+            "ok": False,
+            "status": "RECOVERY_ABORTED_INVALID_METADATA",
+            "out_dir": str(out_path),
+            "close_id": close_id,
+            "recovered": False,
+            "recovered_files": [],
+            "errors": bf_errors or ["MISSING_EXPECTED_MANIFEST_SHA256"],
+        }
+
+    bundle_dir_str = str(close_record.get("bundle_dir") or "").strip()
+    b_dir: Optional[Path] = None
+    for cand in (
+        *( [Path(bundle_dir_str)] if bundle_dir_str else [] ),
+        *( [out_path / ".bundles" / close_id] if close_id else [] ),
+    ):
+        if cand.is_symlink():
+            return {
+                "ok": False,
+                "status": "RECOVERY_ABORTED_SYMLINK_ARCHIVE",
+                "out_dir": str(out_path),
+                "bundle_dir": str(cand),
+                "close_id": close_id,
+                "recovered": False,
+                "recovered_files": [],
+                "errors": ["SYMLINK_BUNDLE_DIR_REJECTED"],
+            }
+        if cand.is_dir():
+            b_dir = cand
+            break
+
+    if b_dir is None:
+        return {
+            "ok": False,
+            "status": "RECOVERY_FAILED_ARCHIVE_MISSING",
+            "out_dir": str(out_path),
+            "bundle_dir": bundle_dir_str,
+            "close_id": close_id,
+            "recovered": False,
+            "recovered_files": [],
+            "errors": ["IMMUTABLE_BUNDLE_ARCHIVE_MISSING"],
+        }
+
+    # Step 1: Cryptographically verify the immutable archive BEFORE touching any file in `out_path`!
+    _, b_miss, b_corr, b_errs = _verify_bundle_directory(
+        b_dir,
+        expected_manifest_sha=expected_manifest_sha,
+        expected_files=expected_files,
+        check_manifest_entries=True,
+    )
+    if b_miss or b_corr or b_errs:
+        return {
+            "ok": False,
+            "status": "RECOVERY_ABORTED_ARCHIVE_CORRUPTED",
+            "out_dir": str(out_path),
+            "bundle_dir": str(b_dir),
+            "close_id": close_id,
+            "recovered": False,
+            "recovered_files": [],
+            "bundle_missing_files": sorted(set(b_miss)),
+            "bundle_corrupted_files": sorted(set(b_corr)),
+            "errors": b_errs or ["ARCHIVE_INTEGRITY_FAILED"],
+        }
+
+    if out_path.is_symlink():
+        raise PermissionError(f"SYMLINK_OUTPUT_REJECTED: {out_path}")
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    # Step 2: Atomically restore every missing or mismatched top-level convenience file from verified archive bytes!
+    recovered_files: List[str] = []
+    restore_map: Dict[str, str] = {fn: sha for fn, (sha, _) in expected_files.items()}
+    restore_map["publication_manifest.json"] = expected_manifest_sha
+    for fname, exp_sha in sorted(restore_map.items()):
+        dst = out_path / fname
+        if dst.is_symlink():
+            raise PermissionError(f"SYMLINK_OUTPUT_REJECTED: {dst}")
+        needs_restore = True
+        if dst.is_file():
+            try:
+                if hashlib.sha256(_safe_read_bytes(dst)).hexdigest() == exp_sha:
+                    needs_restore = False
+            except (OSError, ValueError):
+                needs_restore = True
+        if needs_restore:
+            src_bytes = _safe_read_bytes(b_dir / fname)
+            if hashlib.sha256(src_bytes).hexdigest() != exp_sha:
+                raise RuntimeError(f"ARCHIVE_TOCTOU_SHA_MISMATCH: {fname}")
+            _write_bytes_0600(dst, src_bytes)
+            recovered_files.append(fname)
+    if recovered_files:
+        _fsync_dir(out_path)
+
+    # Step 3: Full fail-closed post-recovery verification!
+    ver = verify_published_period_bundle(out_path, close_record)
+    ver["recovered"] = bool(ver["ok"])
+    ver["recovered_files"] = sorted(recovered_files)
+    return ver
+
+
+def _load_holdout_oracle_envelope(
+    oracle_envelope: Optional[Union[Dict[str, Any], Path, str]],
+    *,
+    sanitize_for_chat: bool = False,
+) -> Dict[str, Any]:
+    """Load owner-signed holdout oracle envelope from dict, JSON string, or file path (fail-closed)."""
+    if oracle_envelope is None:
+        raise PermissionError(
+            "HOLDOUT_ORACLE_SEAL_REQUIRED: an owner-signed `holdout_oracle_envelope` is mandatory for blind Holdout verification."
+        )
+    if isinstance(oracle_envelope, dict):
+        if not oracle_envelope:
+            raise PermissionError("HOLDOUT_ORACLE_SEAL_REQUIRED: empty holdout oracle envelope.")
+        return copy.deepcopy(oracle_envelope)
+    if isinstance(oracle_envelope, str):
+        raw_s = oracle_envelope.strip()
+        if not raw_s:
+            raise PermissionError("HOLDOUT_ORACLE_SEAL_REQUIRED: empty holdout oracle envelope.")
+        if raw_s.startswith("{"):
+            try:
+                parsed = json.loads(raw_s)
+            except json.JSONDecodeError as exc:
+                raise PermissionError(f"HOLDOUT_ORACLE_SEAL_REQUIRED: invalid oracle JSON: {exc}") from exc
+            if not isinstance(parsed, dict) or not parsed:
+                raise PermissionError("HOLDOUT_ORACLE_SEAL_REQUIRED: oracle JSON must be a non-empty object.")
+            return parsed
+        p_env = Path(raw_s)
+    elif isinstance(oracle_envelope, Path):
+        p_env = oracle_envelope
+    else:
+        raise PermissionError("HOLDOUT_ORACLE_SEAL_REQUIRED: expected dict or Path for holdout_oracle_envelope.")
+
+    if p_env.is_symlink():
+        raise PermissionError(f"HOLDOUT_ORACLE_SEAL_REQUIRED: SYMLINK_REJECTED: {_err_path(p_env, sanitize_for_chat)}")
+    for anc in p_env.parents:
+        if str(anc) in ("/", "/var", "/tmp", "/etc"):
+            continue
+        if anc.is_symlink():
+            raise PermissionError(f"HOLDOUT_ORACLE_SEAL_REQUIRED: SYMLINK_REJECTED: {_err_path(p_env, sanitize_for_chat)}")
+    if not p_env.is_file():
+        raise PermissionError(
+            f"HOLDOUT_ORACLE_SEAL_REQUIRED: oracle envelope file not found: {_err_path(p_env, sanitize_for_chat)}"
+        )
+    try:
+        parsed = json.loads(_safe_read_bytes(p_env).decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        raise PermissionError(f"HOLDOUT_ORACLE_SEAL_REQUIRED: unreadable oracle envelope: {exc}") from exc
+    if not isinstance(parsed, dict) or not parsed:
+        raise PermissionError("HOLDOUT_ORACLE_SEAL_REQUIRED: oracle envelope must be a non-empty JSON object.")
+    return parsed
+
+
 def verify_holdout_period(
     root: Path,
     name: str,
@@ -2026,19 +3000,33 @@ def verify_holdout_period(
     out_dir: Path,
     period: str,
     locale_number_format: Optional[str] = None,
+    holdout_oracle_envelope: Optional[Union[Dict[str, Any], Path, str]] = None,
+    owner_public_key_path: Optional[Path] = None,
+    owner_public_key_hex: Optional[str] = None,
+    owner_key_path: Optional[Path] = None,
     expected_rejected_keys: Optional[Sequence[str]] = None,
     expected_rejection_reasons: Optional[Dict[str, str]] = None,
     expected_matched_secondary_pairs: Optional[Dict[str, str]] = None,
     currency_column: Optional[str] = None,
     sanitize_for_chat: bool = False,
 ) -> Dict[str, Any]:
-    """Blind cross-period Holdout verifier: anti-training-replay, canonical anti-contamination, XLSX formula audit, multiset rejects, exact reasons & pairs!"""
+    """Blind cross-period Holdout verifier: owner-sealed oracle, single-read byte snapshots, anti-training-replay, anti-contamination, XLSX formula audit, unconditional rejects/reasons/pairs & effective-rules binding!"""
     wf_dir = _resolve_workflow_dir(root, name)
     meta = _read_json(wf_dir / "workflow.json")
     if not meta:
         raise FileNotFoundError(f"WORKFLOW_NOT_FOUND: {_err_path(wf_dir, sanitize_for_chat)}")
+
+    # Fail-closed: owner-signed Holdout oracle envelope is MANDATORY!
+    oracle_env = _load_holdout_oracle_envelope(holdout_oracle_envelope, sanitize_for_chat=sanitize_for_chat)
+
     bp_sha = str(meta.get("confirmed_blueprint_sha256") or "")
-    ledger = ApprovalLedger(wf_dir / "vault" / "approvals.sqlite")
+    eff_rules_sha = compute_effective_rules_sha256(wf_dir)
+    ledger = _open_verify_ledger(
+        wf_dir / "vault" / "approvals.sqlite",
+        owner_public_key_path=owner_public_key_path,
+        owner_public_key_hex=owner_public_key_hex,
+        owner_key_path=owner_key_path,
+    )
 
     filter_rules = _read_json(wf_dir / "rules" / "filter_rules.json", [])
     fy_start: Optional[int] = None
@@ -2048,11 +3036,13 @@ def verify_holdout_period(
                 fy_start = int(r["fiscal_year_start_month"])
                 break
 
-    d_start, d_end = resolve_period_bounds(str(period).strip(), fiscal_year_start_month=fy_start)
+    period_clean = str(period).strip()
+    d_start, d_end = resolve_period_bounds(period_clean, fiscal_year_start_month=fy_start)
     period_bounds = f"{d_start.isoformat()}..{d_end.isoformat()}"
 
-    # Hash holdout input files (rejecting symlinks) to compute canonical inputs_digest & check anti-training replay
+    # Single-read byte snapshot of EVERY holdout input AND expected_file (caller's files opened EXACTLY ONCE!)
     holdout_input_digests: Dict[str, str] = {}
+    input_snapshots: Dict[str, Tuple[str, bytes, str]] = {}
     for sname, spath in sorted(inputs.items()):
         p_in = Path(spath)
         if p_in.is_symlink():
@@ -2064,7 +3054,12 @@ def verify_holdout_period(
                 raise ValueError(f"SYMLINK_INPUT_REJECTED: {_err_path(p_in, sanitize_for_chat)}")
         if not p_in.is_file():
             raise FileNotFoundError(f"INPUT_FILE_NOT_FOUND: {_err_path(p_in, sanitize_for_chat)}")
-        holdout_input_digests[str(sname)] = hashlib.sha256(_safe_read_bytes(p_in)).hexdigest()
+        _, _, _, file_sha, raw_bytes = read_records_with_sha256(p_in)
+        if hashlib.sha256(raw_bytes).hexdigest() != file_sha:
+            raise RuntimeError(f"SNAPSHOT_DIGEST_MISMATCH: {_err_path(p_in, sanitize_for_chat)}")
+        holdout_input_digests[str(sname)] = file_sha
+        input_snapshots[str(sname)] = (p_in.name, raw_bytes, file_sha)
+
     exp_path = Path(expected_file)
     if exp_path.is_symlink():
         raise ValueError(f"SYMLINK_INPUT_REJECTED: {_err_path(exp_path, sanitize_for_chat)}")
@@ -2075,7 +3070,88 @@ def verify_holdout_period(
             raise ValueError(f"SYMLINK_INPUT_REJECTED: {_err_path(exp_path, sanitize_for_chat)}")
     if not exp_path.is_file():
         raise FileNotFoundError(f"EXPECTED_FILE_NOT_FOUND: {_err_path(exp_path, sanitize_for_chat)}")
-    _safe_read_bytes(exp_path)
+    _, exp_rows, _, exp_sha, exp_raw_bytes = read_records_with_sha256(exp_path)
+    if hashlib.sha256(exp_raw_bytes).hexdigest() != exp_sha:
+        raise RuntimeError(f"SNAPSHOT_DIGEST_MISMATCH: {_err_path(exp_path, sanitize_for_chat)}")
+
+    # Cryptographically verify owner-sealed Holdout oracle envelope against exact expected_file & input SHA-256s!
+    try:
+        oracle_ver = ledger.verify_sealed_holdout_oracle(
+            oracle_env,
+            expected_workflow=wf_dir.name,
+            expected_period=period_clean,
+            expected_period_bounds=period_bounds,
+            actual_expected_file_sha256=exp_sha,
+            actual_inputs_sha256=holdout_input_digests,
+        )
+    except (PermissionError, ValueError) as exc:
+        raise PermissionError(f"HOLDOUT_ORACLE_SEAL_REQUIRED: {exc}") from exc
+    if not isinstance(oracle_ver, dict) or not oracle_ver.get("ok"):
+        status_msg = str((oracle_ver or {}).get("status") or (oracle_ver or {}).get("error") or "INVALID_ORACLE")
+        detail_msg = str((oracle_ver or {}).get("message") or "Owner-sealed holdout oracle verification failed.")
+        raise PermissionError(f"HOLDOUT_ORACLE_SEAL_REQUIRED: {status_msg}: {detail_msg}")
+
+    oracle_manifest = (
+        oracle_ver.get("manifest")
+        or oracle_ver.get("oracle_manifest")
+        or (oracle_env.get("manifest") if isinstance(oracle_env.get("manifest"), dict) else None)
+    )
+    if not isinstance(oracle_manifest, dict):
+        raise PermissionError("HOLDOUT_ORACLE_SEAL_REQUIRED: verified oracle missing canonical manifest object.")
+
+    for req_field, req_type in (
+        ("expected_rejected_keys", list),
+        ("expected_rejection_reasons", dict),
+        ("expected_matched_secondary_pairs", dict),
+    ):
+        if req_field not in oracle_manifest or not isinstance(oracle_manifest[req_field], req_type):
+            raise PermissionError(
+                f"HOLDOUT_ORACLE_SEAL_REQUIRED: sealed oracle manifest missing valid '{req_field}'."
+            )
+
+    oracle_rej_keys = [str(x).strip() for x in oracle_manifest["expected_rejected_keys"]]
+    oracle_rej_reasons = {
+        str(k).strip(): str(v).strip()
+        for k, v in oracle_manifest["expected_rejection_reasons"].items()
+    }
+    oracle_matched_pairs = {
+        str(k).strip(): str(v).strip()
+        for k, v in oracle_manifest["expected_matched_secondary_pairs"].items()
+    }
+
+    # Reject any caller attempt to override expectations from the verified sealed oracle!
+    if expected_rejected_keys is not None:
+        caller_rej_keys = [str(x).strip() for x in expected_rejected_keys]
+        if Counter(caller_rej_keys) != Counter(oracle_rej_keys):
+            raise PermissionError(
+                "HOLDOUT_ORACLE_OVERRIDE_REJECTED: caller expected_rejected_keys differs from owner-sealed oracle."
+            )
+    if expected_rejection_reasons is not None:
+        caller_reasons = {
+            str(k).strip(): str(v).strip().upper()
+            for k, v in expected_rejection_reasons.items()
+        }
+        oracle_reasons_up = {k: v.upper() for k, v in oracle_rej_reasons.items()}
+        if caller_reasons != oracle_reasons_up:
+            raise PermissionError(
+                "HOLDOUT_ORACLE_OVERRIDE_REJECTED: caller expected_rejection_reasons differs from owner-sealed oracle."
+            )
+    if expected_matched_secondary_pairs is not None:
+        caller_pairs = {
+            str(k).strip(): str(v).strip()
+            for k, v in expected_matched_secondary_pairs.items()
+        }
+        if caller_pairs != oracle_matched_pairs:
+            raise PermissionError(
+                "HOLDOUT_ORACLE_OVERRIDE_REJECTED: caller expected_matched_secondary_pairs differs from owner-sealed oracle."
+            )
+
+    oracle_manifest_json = json.dumps(oracle_manifest, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    oracle_digest = str(
+        oracle_ver.get("oracle_digest")
+        or hashlib.sha256(oracle_manifest_json.encode("utf-8")).hexdigest()
+    ).strip()
+
     inputs_digest = hashlib.sha256(
         json.dumps(sorted(holdout_input_digests.values()), separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -2102,12 +3178,12 @@ def verify_holdout_period(
                     "ok": False,
                     "status": "HOLDOUT_SAME_AS_TRAINING_DATA",
                     "workflow": wf_dir.name,
-                    "period": period,
+                    "period": period_clean,
                     "period_bounds": period_bounds,
                     "blueprint_sha256": bp_sha,
                     "verification_tier": meta.get("verification_tier", "STAGING_REPLAY_ONLY"),
                     "message": (
-                        f"Holdout period '{period}' ({period_bounds}) overlaps training period "
+                        f"Holdout period '{period_clean}' ({period_bounds}) overlaps training period "
                         f"'{train_default_period}' ({train_period_bounds}); supply an independent unseen period."
                     ),
                 }
@@ -2117,15 +3193,14 @@ def verify_holdout_period(
             if str(v or "").strip()
         }
         if train_digests:
-            exp_digest = _sha256_file_bytes(exp_path) if exp_path.is_file() else ""
             if any(d.lower() in train_digests for d in holdout_input_digests.values()) or (
-                exp_digest and exp_digest.lower() in train_digests
+                exp_sha.lower() in train_digests
             ):
                 return {
                     "ok": False,
                     "status": "HOLDOUT_SAME_AS_TRAINING_DATA",
                     "workflow": wf_dir.name,
-                    "period": period,
+                    "period": period_clean,
                     "period_bounds": period_bounds,
                     "blueprint_sha256": bp_sha,
                     "verification_tier": meta.get("verification_tier", "STAGING_REPLAY_ONLY"),
@@ -2138,89 +3213,121 @@ def verify_holdout_period(
     # Canonical Anti-contamination guard: refusing to re-verify on a period/bounds/inputs that FAILED a prior blueprint!
     if bp_sha and ledger.is_holdout_period_contaminated(
         wf_dir.name,
-        period,
+        period_clean,
         bp_sha,
         period_bounds=period_bounds,
         inputs_digest=inputs_digest,
     ):
         raise RuntimeError(
-            f"HOLDOUT_PERIOD_CONTAMINATED: period '{period}' ({period_bounds}) already failed on a prior blueprint revision; "
+            f"HOLDOUT_PERIOD_CONTAMINATED: period '{period_clean}' ({period_bounds}) already failed on a prior blueprint revision; "
             "you must evaluate on a fresh, unseen holdout period (never tune rules on the same holdout set!)."
         )
 
     eff_locale = str(locale_number_format or meta.get("locale_number_format") or "auto").strip().lower()
-    run_res = run_workflow(
-        root,
-        name,
-        inputs=inputs,
-        out_dir=out_dir,
-        period=period,
-        locale_number_format=eff_locale,
-        strict_truth_gate=True,
-        run_mode="preview",
-    )
-
     truth = _read_json(wf_dir / "checks" / "truth_gate.json", {})
     tpl = _read_json(wf_dir / "templates" / "template_contract.json", {})
-    pk = truth.get("output_key_column") or truth.get("source_key_column") or "id"
-    # Verify ACTUAL generated XLSX workbook (NOT just CSV!), using LOCKED template_contract headers!
-    xlsx_path = Path(run_res["artifacts"]["report_xlsx"])
-    act_headers, act_rows, _ = read_records(xlsx_path)
-    _, exp_rows, _ = read_records(exp_path)
-    tpl_headers = list(tpl.get("headers") or truth.get("required_output_columns") or act_headers)
-    sum_cols = list(tpl.get("sum_columns") or truth.get("sum_columns") or [])
-    cur_col = currency_column or next((c for c in tpl_headers if c.lower() in ("currency", "ccy", "tien_te", "loai_tien")), None)
+    allow_blank_sum_cols, allow_prec_gt15 = _extract_xlsx_gate_options(tpl, truth)
 
-    gold = verify_against_gold(
-        act_rows,
-        exp_rows,
-        key_column=pk,
-        compare_columns=tpl_headers,
-        numeric_columns=sum_cols,
-        currency_column=cur_col,
-        locale_number_format=eff_locale,
-        actual_locale="us" if xlsx_path.suffix.lower() == ".xlsx" else eff_locale,
-        expected_locale="us" if exp_path.suffix.lower() == ".xlsx" else eff_locale,
-    )
+    # Write immutable verified byte snapshots into private 0700 TemporaryDirectory and pass ONLY those snapshots inward!
+    with tempfile.TemporaryDirectory(prefix="kintsugi_holdout_snap_") as snap_dir_str:
+        snap_dir = Path(snap_dir_str)
+        if os.name == "posix":
+            os.chmod(snap_dir, 0o700)
 
-    # Exact multiset (Counter) rejected-keys verification + empty-key reject check!
-    actual_rej_details = list(run_res.get("rejected_details") or [])
-    actual_rej_list = list(run_res.get("rejected_keys") or [])
-    if expected_rejected_keys is None:
-        rej_ok = (len(actual_rej_list) == 0) and (len(actual_rej_details) == 0)
-        expected_rej_counter: Optional[Dict[str, int]] = {}
-    else:
-        exp_rej_list = list(expected_rejected_keys)
-        expected_rej_counter = dict(Counter(exp_rej_list))
-        rej_ok = (Counter(actual_rej_list) == Counter(exp_rej_list)) and (
-            len(actual_rej_details) == len(exp_rej_list)
+        sealed_inputs: Dict[str, Path] = {}
+        for idx, (sname, (orig_name, raw_bytes, file_sha)) in enumerate(sorted(input_snapshots.items())):
+            sub_d = snap_dir / f"src_{idx:02d}"
+            sub_d.mkdir(mode=0o700)
+            if os.name == "posix":
+                os.chmod(sub_d, 0o700)
+            safe_fname = Path(orig_name).name or f"input_{idx}.dat"
+            snap_p = sub_d / safe_fname
+            _write_bytes_0600(snap_p, raw_bytes)
+            if hashlib.sha256(snap_p.read_bytes()).hexdigest() != file_sha:
+                raise RuntimeError(f"SNAPSHOT_WRITE_MISMATCH: {sname}")
+            sealed_inputs[sname] = snap_p
+
+        exp_snap_dir = snap_dir / "expected"
+        exp_snap_dir.mkdir(mode=0o700)
+        if os.name == "posix":
+            os.chmod(exp_snap_dir, 0o700)
+        exp_snap_path = exp_snap_dir / (exp_path.name or f"expected{exp_path.suffix.lower()}")
+        _write_bytes_0600(exp_snap_path, exp_raw_bytes)
+        if hashlib.sha256(exp_snap_path.read_bytes()).hexdigest() != exp_sha:
+            raise RuntimeError("SNAPSHOT_WRITE_MISMATCH: expected_file")
+
+        run_res = run_workflow(
+            root,
+            name,
+            inputs=sealed_inputs,
+            out_dir=out_dir,
+            period=period_clean,
+            locale_number_format=eff_locale,
+            strict_truth_gate=True,
+            run_mode="preview",
+            owner_public_key_path=owner_public_key_path,
+            owner_public_key_hex=owner_public_key_hex,
+            owner_key_path=owner_key_path,
         )
 
-    # Strict exact case-insensitive rule_id match per rejected key (NO loose substring!)
-    reasons_ok = True
+        pk = truth.get("output_key_column") or truth.get("source_key_column") or "id"
+        # Verify ACTUAL generated XLSX workbook against sealed expected snapshot using LOCKED template_contract headers!
+        xlsx_path = Path(run_res["artifacts"]["report_xlsx"])
+        act_headers, act_rows, _, _, _ = read_records_with_sha256(xlsx_path)
+        _, exp_rows_snap, _, exp_snap_sha, _ = read_records_with_sha256(exp_snap_path)
+        if exp_snap_sha != exp_sha:
+            raise RuntimeError("SNAPSHOT_VERIFY_MISMATCH: expected_file")
+
+        tpl_headers = list(tpl.get("headers") or truth.get("required_output_columns") or act_headers)
+        sum_cols = list(tpl.get("sum_columns") or truth.get("sum_columns") or [])
+        cur_col = currency_column or next((c for c in tpl_headers if c.lower() in ("currency", "ccy", "tien_te", "loai_tien")), None)
+
+        gold = verify_against_gold(
+            act_rows,
+            exp_rows_snap,
+            key_column=pk,
+            compare_columns=tpl_headers,
+            numeric_columns=sum_cols,
+            currency_column=cur_col,
+            locale_number_format=eff_locale,
+            actual_locale="us" if xlsx_path.suffix.lower() == ".xlsx" else eff_locale,
+            expected_locale="us" if exp_snap_path.suffix.lower() == ".xlsx" else eff_locale,
+        )
+
+    # Check 1 (UNCONDITIONAL): Exact multiset (Counter) rejected-keys verification + keyless reject check!
+    actual_rej_details = list(run_res.get("rejected_details") or [])
+    actual_rej_list = [str(x).strip() for x in (run_res.get("rejected_keys") or [])]
+    expected_rej_counter = dict(Counter(oracle_rej_keys))
+    rej_ok = (Counter(actual_rej_list) == Counter(oracle_rej_keys)) and (
+        len(actual_rej_details) == len(oracle_rej_keys)
+    )
+
+    # Check 2 (UNCONDITIONAL): Exact full-map case-insensitive rule_id match per rejected key (even when `{}`!)
     actual_rule_ids_by_key: Dict[str, List[str]] = {}
+    has_keyless_reject = False
     for d in actual_rej_details:
         k = str(d.get("key") or "").strip()
-        if k:
-            actual_rule_ids_by_key.setdefault(k, []).append(str(d.get("rule_id") or "").strip())
-    if expected_rejection_reasons:
-        for k, exp_reason in expected_rejection_reasons.items():
+        if not k:
+            has_keyless_reject = True
+            continue
+        actual_rule_ids_by_key.setdefault(k, []).append(str(d.get("rule_id") or "").strip())
+    reasons_ok = (not has_keyless_reject) and (
+        set(actual_rule_ids_by_key.keys()) == set(oracle_rej_reasons.keys())
+    )
+    if reasons_ok:
+        for k, exp_reason in oracle_rej_reasons.items():
             exp_norm = str(exp_reason or "").strip().upper()
-            got_ids = actual_rule_ids_by_key.get(str(k).strip(), [])
+            got_ids = actual_rule_ids_by_key.get(k, [])
             if not exp_norm or not got_ids or not all(rid.strip().upper() == exp_norm for rid in got_ids):
                 reasons_ok = False
                 break
 
-    # Strict exact full dict equality on matched secondary reconciliation pairs (catches extra unexpected pairs too!)
-    pairs_ok = True
+    # Check 3 (UNCONDITIONAL): Exact full dict equality on matched secondary reconciliation pairs (even when `{}`!)
     actual_pairs = {
-        str(k): str(v) for k, v in (run_res.get("matched_secondary_pairs") or {}).items()
+        str(k).strip(): str(v).strip()
+        for k, v in (run_res.get("matched_secondary_pairs") or {}).items()
     }
-    if expected_matched_secondary_pairs is not None:
-        expected_pairs_norm = {
-            str(k): str(v) for k, v in expected_matched_secondary_pairs.items()
-        }
-        pairs_ok = expected_pairs_norm == actual_pairs
+    pairs_ok = (oracle_matched_pairs == actual_pairs)
 
     # Workbook Acceptance Gate: audit exact XLSX sheet, headers, live =SUM(...) ranges & cached totals!
     xlsx_formula_audit = verify_xlsx_sum_formulas(
@@ -2231,6 +3338,8 @@ def verify_holdout_period(
         expected_row_count=len(act_rows),
         expected_totals=gold.get("expected_totals") or {},
         locale_number_format="us",
+        allow_blank_sum_columns=allow_blank_sum_cols,
+        allow_precision_exceeding_excel_15_digits=allow_prec_gt15,
     )
     formulas_ok = bool(xlsx_formula_audit["ok"])
 
@@ -2247,10 +3356,11 @@ def verify_holdout_period(
         and formulas_ok
     )
 
-    rec = ledger.record_holdout_verification(
+    rec = _record_holdout_receipt(
+        ledger,
         workflow=wf_dir.name,
         blueprint_sha256=bp_sha,
-        holdout_period=period,
+        holdout_period=period_clean,
         passed=passed,
         cells_matched=int(gold.get("cells_matched", 0)),
         cells_checked=int(gold.get("cells_checked", 0)),
@@ -2267,18 +3377,28 @@ def verify_holdout_period(
             "xlsx_formulas_verified": formulas_ok,
             "period_bounds": period_bounds,
             "inputs_digest": inputs_digest,
+            "oracle_digest": oracle_digest,
+            "oracle_verified": True,
+            "effective_rules_sha256": eff_rules_sha,
         },
         period_bounds=period_bounds,
         inputs_digest=inputs_digest,
+        oracle_digest=oracle_digest,
+        oracle_verified=True,
+        effective_rules_sha256=eff_rules_sha,
+        oracle_manifest_json=oracle_manifest_json,
     )
 
     out_payload: Dict[str, Any] = {
         "ok": passed,
         "status": "HOLDOUT_PASSED_READY_FOR_PRODUCTION_APPROVAL" if passed else "HOLDOUT_MISMATCH",
         "workflow": wf_dir.name,
-        "period": period,
+        "period": period_clean,
         "period_bounds": period_bounds,
         "blueprint_sha256": bp_sha,
+        "effective_rules_sha256": eff_rules_sha,
+        "oracle_digest": oracle_digest,
+        "oracle_verified": True,
         "verification_tier": meta.get("verification_tier", "STAGING_REPLAY_ONLY"),
         "holdout_receipt": rec,
         "rejected_keys_match": rej_ok,

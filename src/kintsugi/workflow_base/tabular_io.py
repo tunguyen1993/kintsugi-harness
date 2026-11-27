@@ -8,6 +8,7 @@ Preserves Excel formula metadata, merged-cell detection, and hidden-row detectio
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import os
@@ -26,6 +27,22 @@ MAX_DOCUMENT_BYTES = 25 * 1024 * 1024  # 25 MiB cap per file
 MAX_XLSX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024  # 64 MiB ZIP-bomb cap
 _MAX_XLSX_MEMBER_BYTES = 32 * 1024 * 1024  # 32 MiB per-member decompressed cap
 MAX_XLSX_ENTRIES = 512
+EXCEL_MAX_SIGNIFICANT_DIGITS = 15
+
+
+def count_significant_digits(val: Decimal) -> int:
+    """Count significant base-10 digits of a finite Decimal (returns 0 for zero).
+
+    Uses exact `Decimal.as_tuple().digits` without context-precision truncation.
+    """
+    if not isinstance(val, Decimal):
+        val = Decimal(val)
+    if not val.is_finite():
+        raise ValueError(f"NON_FINITE_DECIMAL: {val!r}")
+    if val == 0:
+        return 0
+    digits = "".join(str(x) for x in val.as_tuple().digits).strip("0")
+    return len(digits)
 
 _XML_NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _CELL_REF_RE = re.compile(r"^([A-Z]+)([0-9]+)$")
@@ -169,13 +186,14 @@ def _read_zip_member_bounded(
     return data
 
 
-def _open_xlsx_zip_index(
-    path: Path,
+def _open_xlsx_zip_index_bytes(
+    raw: bytes,
     *,
     remaining_budget: Optional[List[int]] = None,
 ) -> Tuple[zipfile.ZipFile, List[str], List[Tuple[str, str]]]:
-    """Safely open an XLSX archive with ZIP-bomb/path-escape guards and resolve sharedStrings + sheet targets."""
-    raw = _safe_read_bytes(path)
+    """Safely open an XLSX archive from raw bytes with ZIP-bomb/path-escape guards and resolve sharedStrings + sheet targets."""
+    if len(raw) > MAX_DOCUMENT_BYTES:
+        raise DocumentSecurityError(f"FILE_TOO_LARGE: XLSX buffer ({len(raw)} bytes > {MAX_DOCUMENT_BYTES})")
     zf = zipfile.ZipFile(io.BytesIO(raw), "r")
     budget = remaining_budget if remaining_budget is not None else [MAX_XLSX_UNCOMPRESSED_BYTES]
     try:
@@ -242,10 +260,21 @@ def _open_xlsx_zip_index(
         raise
 
 
-def _read_xlsx_zip_safe(path: Path) -> Tuple[List[str], Dict[str, Tuple[List[List[str]], Dict[str, str], List[str], List[int]]]]:
-    """Read XLSX sheets safely using stdlib zipfile + XML without external deps."""
+def _open_xlsx_zip_index(
+    path: Path,
+    *,
+    remaining_budget: Optional[List[int]] = None,
+) -> Tuple[zipfile.ZipFile, List[str], List[Tuple[str, str]]]:
+    """Safely open an XLSX archive from path with ZIP-bomb/path-escape guards."""
+    return _open_xlsx_zip_index_bytes(_safe_read_bytes(path), remaining_budget=remaining_budget)
+
+
+def _read_xlsx_zip_safe_bytes(
+    raw: bytes,
+) -> Tuple[List[str], Dict[str, Tuple[List[List[str]], Dict[str, str], List[str], List[int]]]]:
+    """Read XLSX sheets safely from raw bytes using stdlib zipfile + XML without external deps."""
     budget = [MAX_XLSX_UNCOMPRESSED_BYTES]
-    zf, shared_strings, sheet_targets = _open_xlsx_zip_index(path, remaining_budget=budget)
+    zf, shared_strings, sheet_targets = _open_xlsx_zip_index_bytes(raw, remaining_budget=budget)
     try:
 
         sheets_out: Dict[str, Tuple[List[List[str]], Dict[str, str], List[str], List[int]]] = {}
@@ -321,6 +350,11 @@ def _read_xlsx_zip_safe(path: Path) -> Tuple[List[str], Dict[str, Tuple[List[Lis
         zf.close()
 
 
+def _read_xlsx_zip_safe(path: Path) -> Tuple[List[str], Dict[str, Tuple[List[List[str]], Dict[str, str], List[str], List[int]]]]:
+    """Read XLSX sheets safely using stdlib zipfile + XML without external deps."""
+    return _read_xlsx_zip_safe_bytes(_safe_read_bytes(path))
+
+
 def _detect_header_row(rows: List[List[str]]) -> int:
     """Return 1-based index of the most probable header row."""
     best_idx = 1
@@ -381,21 +415,29 @@ def _extract_xml_records(root: ET.Element) -> Tuple[List[str], List[Dict[str, st
     return headers, records
 
 
-def read_records(
-    path: Path,
+def read_records_from_bytes(
+    raw: bytes,
+    filename: str,
     *,
     sheet_name: Optional[str] = None,
     header_row: Optional[int] = None,
     skip_formula_summary_rows: bool = True,
+    source_path: Optional[str] = None,
 ) -> Tuple[List[str], List[Dict[str, str]], Dict[str, Any]]:
-    """Read tabular records from CSV, TSV, JSON, JSONL, XML, or XLSX."""
-    p = Path(path)
-    ext = p.suffix.lower()
-    meta: Dict[str, Any] = {"path": str(p), "format": ext.lstrip(".")}
+    """Parse tabular records directly from an in-memory byte snapshot (zero second filesystem open)."""
+    if not isinstance(raw, (bytes, bytearray)):
+        raise TypeError("read_records_from_bytes requires bytes")
+    raw_bytes = bytes(raw)
+    if len(raw_bytes) > MAX_DOCUMENT_BYTES:
+        raise DocumentSecurityError(
+            f"FILE_TOO_LARGE: {filename} ({len(raw_bytes)} bytes > {MAX_DOCUMENT_BYTES})"
+        )
+    fname = Path(filename).name or str(filename)
+    ext = Path(fname).suffix.lower()
+    meta: Dict[str, Any] = {"path": source_path or str(filename), "format": ext.lstrip(".")}
 
     if ext in (".csv", ".tsv"):
-        raw = _safe_read_bytes(p)
-        text = raw.decode("utf-8-sig")
+        text = raw_bytes.decode("utf-8-sig")
         delim = "\t" if ext == ".tsv" else ","
         if ext == ".csv":
             sample = text[:4096]
@@ -413,8 +455,7 @@ def read_records(
         return headers, rows, meta
 
     if ext in (".json", ".jsonl"):
-        raw = _safe_read_bytes(p)
-        text = raw.decode("utf-8-sig").strip()
+        text = raw_bytes.decode("utf-8-sig").strip()
         items: List[Dict[str, Any]] = []
         if ext == ".jsonl":
             for ln in text.splitlines():
@@ -451,8 +492,7 @@ def read_records(
         return headers, rows, meta
 
     if ext == ".xml":
-        raw = _safe_read_bytes(p)
-        root = _parse_xml_safe(raw, p.name)
+        root = _parse_xml_safe(raw_bytes, fname)
         headers, recs = _extract_xml_records(root)
         for idx, r in enumerate(recs, start=1):
             r["_source_row"] = str(idx)
@@ -460,7 +500,9 @@ def read_records(
         return headers, recs, meta
 
     if ext == ".xlsx":
-        order, sheets = _read_xlsx_zip_safe(p)
+        order, sheets = _read_xlsx_zip_safe_bytes(raw_bytes)
+        if not order:
+            raise ValueError("XLSX_HAS_NO_SHEETS")
         chosen = sheet_name if (sheet_name and sheet_name in sheets) else order[0]
         grid, formulas, merged, hidden = sheets[chosen]
         h_row = header_row or _detect_header_row(grid)
@@ -523,6 +565,46 @@ def read_records(
         return headers, rows, meta
 
     raise ValueError(f"UNSUPPORTED_FORMAT: {ext} (supported: .csv, .tsv, .json, .jsonl, .xml, .xlsx)")
+
+
+def read_records_with_sha256(
+    path: Path,
+    *,
+    sheet_name: Optional[str] = None,
+    header_row: Optional[int] = None,
+    skip_formula_summary_rows: bool = True,
+) -> Tuple[List[str], List[Dict[str, str]], Dict[str, Any], str, bytes]:
+    """Read a regular non-symlink file ONCE, hash its exact bytes, and parse records (zero TOCTOU)."""
+    p = Path(path)
+    raw = _safe_read_bytes(p)
+    sha256 = hashlib.sha256(raw).hexdigest()
+    headers, rows, meta = read_records_from_bytes(
+        raw,
+        p.name,
+        sheet_name=sheet_name,
+        header_row=header_row,
+        skip_formula_summary_rows=skip_formula_summary_rows,
+        source_path=str(p),
+    )
+    meta["sha256"] = sha256
+    return headers, rows, meta, sha256, raw
+
+
+def read_records(
+    path: Path,
+    *,
+    sheet_name: Optional[str] = None,
+    header_row: Optional[int] = None,
+    skip_formula_summary_rows: bool = True,
+) -> Tuple[List[str], List[Dict[str, str]], Dict[str, Any]]:
+    """Read tabular records from CSV, TSV, JSON, JSONL, XML, or XLSX via single-read byte snapshot."""
+    headers, rows, meta, _, _ = read_records_with_sha256(
+        path,
+        sheet_name=sheet_name,
+        header_row=header_row,
+        skip_formula_summary_rows=skip_formula_summary_rows,
+    )
+    return headers, rows, meta
 
 
 def inspect_template(path: Path, *, sheet_name: Optional[str] = None) -> SheetInspection:
@@ -673,13 +755,17 @@ def _build_sheet_xml(
     sum_columns: Sequence[str] = (),
     total_label: str = "TOTAL",
     locale_number_format: str = "auto",
+    allow_blank_sum_columns: Sequence[str] = (),
+    allow_precision_exceeding_excel_15_digits: bool = False,
 ) -> str:
-    """Build valid OpenXML worksheet XML with live Excel =SUM(...) formula totals & locale Decimal parsing."""
+    """Build valid OpenXML worksheet XML with live Excel =SUM(...) formula totals & strict Decimal contract."""
     from kintsugi.workflow_base.vault import _format_exact_decimal, parse_decimal_strict
 
     sum_set = set(sum_columns)
+    allow_blank_set = set(allow_blank_sum_columns)
     loc = str(locale_number_format or "auto").strip().lower()
     row_xml_parts: List[str] = []
+    col_totals: Dict[str, Decimal] = {c: Decimal("0") for c in sum_set}
 
     # Row 1: Header row (style s="1" bold, formula-injection neutralized!)
     hdr_cells: List[str] = []
@@ -700,18 +786,35 @@ def _build_sheet_xml(
             num_s: Optional[str] = None
             if h in sum_set:
                 if not raw_s:
+                    if h not in allow_blank_set:
+                        raise ValueError(
+                            f"MANDATORY_MONEY_CELL_BLANK: row {r_num} col '{h}' cannot be blank"
+                        )
                     cells.append(f'<c r="{ref}"/>')
                     continue
                 try:
-                    num_s = _format_exact_decimal(
-                        parse_decimal_strict(raw_val, locale=loc, blank_as_zero=False)
+                    dec_val = parse_decimal_strict(raw_val, locale=loc, blank_as_zero=False)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"INVALID_MONEY_CELL: row {r_num} col '{h}' value={raw_val!r}: {exc}"
+                    ) from exc
+                sig = count_significant_digits(dec_val)
+                if not allow_precision_exceeding_excel_15_digits and sig > EXCEL_MAX_SIGNIFICANT_DIGITS:
+                    raise ValueError(
+                        f"EXCEL_15_SIG_DIGIT_PRECISION_EXCEEDED: row {r_num} col '{h}' has {sig} > "
+                        f"{EXCEL_MAX_SIGNIFICANT_DIGITS} significant digits"
                     )
-                except ValueError:
-                    num_s = None
+                col_totals[h] += dec_val
+                num_s = _format_exact_decimal(dec_val)
             elif not _is_text_identifier_header(h):
                 if isinstance(raw_val, (int, Decimal)) and not isinstance(raw_val, bool):
                     if isinstance(raw_val, int) or raw_val.is_finite():
-                        num_s = _format_exact_decimal(Decimal(raw_val))
+                        dec_non_sum = Decimal(raw_val)
+                        if (
+                            allow_precision_exceeding_excel_15_digits
+                            or count_significant_digits(dec_non_sum) <= EXCEL_MAX_SIGNIFICANT_DIGITS
+                        ):
+                            num_s = _format_exact_decimal(dec_non_sum)
                 elif loc == "vn_eu" and raw_s:
                     # Only convert non-summed cells under vn_eu when strictly pure plain numeric
                     # (no leading zeros like "00123", no leading "+", no spaces, no currency/alpha chars).
@@ -722,16 +825,26 @@ def _build_sheet_xml(
                         and _PURE_PLAIN_NUMERIC_RE.fullmatch(raw_s)
                     ):
                         try:
-                            num_s = _format_exact_decimal(
-                                parse_decimal_strict(raw_s, locale="vn_eu", blank_as_zero=False)
-                            )
+                            dec_vn = parse_decimal_strict(raw_s, locale="vn_eu", blank_as_zero=False)
+                            if (
+                                allow_precision_exceeding_excel_15_digits
+                                or count_significant_digits(dec_vn) <= EXCEL_MAX_SIGNIFICANT_DIGITS
+                            ):
+                                num_s = _format_exact_decimal(dec_vn)
                         except ValueError:
                             num_s = None
                 else:
                     num_s = _is_numeric_str(raw_val)
-            # Never store >=13-digit non-summed IDs/bank accounts as IEEE-754 Excel floats!
-            if num_s is not None and h not in sum_set and num_s.lstrip("-").isdigit() and len(num_s.lstrip("-")) >= 13:
-                num_s = None
+            # Never store >=13-digit non-summed IDs/bank accounts or >15-sig-digit numbers as IEEE-754 Excel floats!
+            if num_s is not None and h not in sum_set:
+                if num_s.lstrip("-").isdigit() and len(num_s.lstrip("-")) >= 13:
+                    num_s = None
+                elif not allow_precision_exceeding_excel_15_digits:
+                    try:
+                        if count_significant_digits(Decimal(num_s)) > EXCEL_MAX_SIGNIFICANT_DIGITS:
+                            num_s = None
+                    except (InvalidOperation, ValueError):
+                        num_s = None
             if num_s is not None:
                 cells.append(f'<c r="{ref}"><v>{num_s}</v></c>')
             else:
@@ -752,17 +865,13 @@ def _build_sheet_xml(
             if c_idx == 0 and h not in sum_set:
                 t_cells.append(f'<c r="{ref}" t="inlineStr" s="1"><is><t>{_xml_escape(total_label)}</t></is></c>')
             elif h in sum_set:
-                # Compute exact cached Decimal value alongside the live Excel =SUM(...) formula
-                exact_sum = Decimal("0")
-                for rec in records:
-                    rv = rec.get(h, "")
-                    rv_s = "" if rv is None else str(rv).strip()
-                    if rv_s:
-                        try:
-                            exact_sum += parse_decimal_strict(rv, locale=loc, blank_as_zero=False)
-                        except ValueError:
-                            # Non-numeric display cell inside a summed column contributes 0 to Excel SUM()
-                            exact_sum += Decimal("0")
+                exact_sum = col_totals[h]
+                tot_sig = count_significant_digits(exact_sum)
+                if not allow_precision_exceeding_excel_15_digits and tot_sig > EXCEL_MAX_SIGNIFICANT_DIGITS:
+                    raise ValueError(
+                        f"EXCEL_15_SIG_DIGIT_PRECISION_EXCEEDED: SUM for col '{h}' has {tot_sig} > "
+                        f"{EXCEL_MAX_SIGNIFICANT_DIGITS} significant digits"
+                    )
                 t_cells.append(
                     f'<c r="{ref}" s="1"><f>SUM({col_l}2:{col_l}{last_data})</f><v>{_format_exact_decimal(exact_sum)}</v></c>'
                 )
@@ -793,6 +902,8 @@ def write_xlsx(
     *,
     locale_number_format: str = "auto",
     mode_0600: bool = False,
+    allow_blank_sum_columns: Sequence[str] = (),
+    allow_precision_exceeding_excel_15_digits: bool = False,
 ) -> Path:
     """Write a valid multi-sheet OpenXML .xlsx workbook using pure Python stdlib.
 
@@ -802,6 +913,19 @@ def write_xlsx(
     p.parent.mkdir(parents=True, exist_ok=True)
     if not sheets:
         raise ValueError("write_xlsx requires at least one sheet")
+
+    # Build & validate all worksheet XMLs in memory BEFORE opening target file (fail-closed, zero partial writes)
+    built_sheet_xmls: List[str] = [
+        _build_sheet_xml(
+            headers,
+            records,
+            sum_columns=sum_cols,
+            locale_number_format=locale_number_format,
+            allow_blank_sum_columns=allow_blank_sum_columns,
+            allow_precision_exceeding_excel_15_digits=allow_precision_exceeding_excel_15_digits,
+        )
+        for (_, headers, records, sum_cols) in sheets
+    ]
 
     content_types = [
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
@@ -870,16 +994,11 @@ def write_xlsx(
         _writestr_deterministic(zf, "xl/workbook.xml", workbook_xml)
         _writestr_deterministic(zf, "xl/_rels/workbook.xml.rels", "".join(wb_rels))
         _writestr_deterministic(zf, "xl/styles.xml", styles_xml)
-        for idx, (_, headers, records, sum_cols) in enumerate(sheets, start=1):
+        for idx, sheet_xml in enumerate(built_sheet_xmls, start=1):
             _writestr_deterministic(
                 zf,
                 f"xl/worksheets/sheet{idx}.xml",
-                _build_sheet_xml(
-                    headers,
-                    records,
-                    sum_columns=sum_cols,
-                    locale_number_format=locale_number_format,
-                ),
+                sheet_xml,
             )
 
     if mode_0600:
@@ -910,13 +1029,16 @@ def verify_xlsx_sum_formulas(
     expected_row_count: Optional[int] = None,
     expected_totals: Optional[Dict[str, str]] = None,
     locale_number_format: str = "auto",
+    allow_blank_sum_columns: Sequence[str] = (),
+    allow_precision_exceeding_excel_15_digits: bool = False,
 ) -> Dict[str, Any]:
-    """Directly parse XLSX worksheet XML to verify numeric cell encoding, live =SUM(...) formulas, and exact cached totals."""
+    """Directly parse XLSX worksheet XML to verify numeric cell encoding, blank-money guard, <=15 sig digits, live =SUM(...) formulas, and exact cached totals."""
     from kintsugi.workflow_base.vault import _format_exact_decimal, parse_decimal_strict
 
     errors: List[str] = []
     verified_formulas: Dict[str, str] = {}
     recalculated_totals: Dict[str, str] = {}
+    allow_blank_set = set(allow_blank_sum_columns)
 
     budget = [MAX_XLSX_UNCOMPRESSED_BYTES]
     zf, shared_strings, sheet_targets = _open_xlsx_zip_index(Path(xlsx_path), remaining_budget=budget)
@@ -1070,7 +1192,7 @@ def verify_xlsx_sum_formulas(
     if expected_row_count is not None and data_count != expected_row_count:
         errors.append(f"ROW_COUNT_MISMATCH: expected {expected_row_count}, got {data_count}")
 
-    # 3. Verify every summed column's numeric XML cells, live =SUM(...) formula, cached <v>, and expected total
+    # 3. Verify every summed column's numeric XML cells, blank guard, <=15 sig digits, live =SUM(...) formula, cached <v>, and expected total
     for col_name in sum_cols_list:
         if col_name not in row1_headers:
             errors.append(f"MISSING_SUM_COLUMN: {col_name!r}")
@@ -1083,8 +1205,10 @@ def verify_xlsx_sum_formulas(
             cinfo = cells_by_row.get(r_idx, {}).get(c_idx)
             cell_ref = f"{col_ltr}{r_idx}"
             if cinfo is None:
-                # Omitted sparse cell contributes 0 to Excel SUM()
-                recalc_sum += Decimal("0")
+                if col_name not in allow_blank_set:
+                    errors.append(f"BLANK_MANDATORY_SUM_CELL:{cell_ref} ({col_name})")
+                else:
+                    recalc_sum += Decimal("0")
                 continue
             ctype = str(cinfo.get("t") or "")
             raw_v = cinfo.get("v")
@@ -1100,8 +1224,9 @@ def verify_xlsx_sum_formulas(
             if raw_v is None or not str(raw_v).strip():
                 if cinfo.get("f"):
                     errors.append(f"MISSING_NUMERIC_VALUE: {cell_ref} ({col_name})")
+                elif col_name not in allow_blank_set:
+                    errors.append(f"BLANK_MANDATORY_SUM_CELL:{cell_ref} ({col_name})")
                 else:
-                    # Empty numeric cell <c r="..."/> contributes 0 to Excel SUM()
                     recalc_sum += Decimal("0")
                 continue
             try:
@@ -1112,7 +1237,20 @@ def verify_xlsx_sum_formulas(
             if not d_cell.is_finite():
                 errors.append(f"NON_FINITE_NUMERIC_VALUE: {cell_ref} ({col_name}) value={raw_v!r}")
                 continue
+            if not allow_precision_exceeding_excel_15_digits:
+                sig = count_significant_digits(d_cell)
+                if sig > EXCEL_MAX_SIGNIFICANT_DIGITS:
+                    errors.append(
+                        f"EXCEL_15_SIG_DIGIT_PRECISION_EXCEEDED:{cell_ref} ({col_name}, sig={sig})"
+                    )
             recalc_sum += d_cell
+
+        if not allow_precision_exceeding_excel_15_digits:
+            tot_sig = count_significant_digits(recalc_sum)
+            if tot_sig > EXCEL_MAX_SIGNIFICANT_DIGITS:
+                errors.append(
+                    f"EXCEL_15_SIG_DIGIT_PRECISION_EXCEEDED:SUM({col_name}) (sig={tot_sig})"
+                )
 
         recalculated_totals[col_name] = _format_exact_decimal(recalc_sum)
 

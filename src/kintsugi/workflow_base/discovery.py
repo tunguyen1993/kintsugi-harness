@@ -44,6 +44,7 @@ from kintsugi.workflow_base.store import (
     _resolve_workflow_dir,
     _utc_now,
     _write_json,
+    compute_effective_rules_sha256,
     init_workflow,
     render_workflow_skill_md,
     stage_and_verify_shareable_zip,
@@ -1620,19 +1621,22 @@ def confirm_and_package_blueprint(
     allowed_approvers: Optional[Sequence[str]] = None,
     challenge_id: str = "",
     approval_token: str = "",
+    owner_public_key_path: Optional[Path] = None,
+    owner_public_key_hex: Optional[str] = None,
     owner_key_path: Optional[Path] = None,
     package: bool = True,
     out_zip: Optional[Path] = None,
     sanitize_for_chat: bool = False,
 ) -> Dict[str, Any]:
-    """Serialized, Fail-Closed Confirmation & 3-Tier Release Gate with HMAC Human Approval & Zero-Mutation Staging.
+    """Serialized, Fail-Closed Confirmation & 3-Tier Release Gate with Asymmetric Owner Approval & Zero-Mutation Staging.
 
     3-Tier Release Ladder (NO digest disable flag, NO LLM self-approval, NO GOLD_MISMATCH bypass!):
       1. `staging_replay`: locks rules locally for blind cross-period Holdout replay (`STAGING_REPLAY_ONLY`,
          `not_for_book_closing=True`, NEVER publishes a production shareable `.zip`).
-      2. `production`: HARD-BLOCKED (`HOLDOUT_VERIFICATION_REQUIRED`) until `ApprovalLedger` holds a passed
-         Holdout verification receipt (`HLD-*`) for this EXACT `blueprint_sha256`! Only then publishes
-         `PRODUCTION_VERIFIED` (`not_for_book_closing=False`) + schema-allowlisted DLP-audited `.zip`.
+      2. `production`: HARD-BLOCKED (`HOLDOUT_REQUIRED_OR_RULES_DRIFT`) until `ApprovalLedger` holds a passed
+         owner-sealed Holdout verification receipt (`HLD-*`) matching BOTH this EXACT `blueprint_sha256` AND
+         `effective_rules_sha256`! Only then publishes `PRODUCTION_VERIFIED` (`not_for_book_closing=False`)
+         + schema-allowlisted DLP-audited `.zip`.
       3. `unverified_template_only`: blank templates ONLY (`UNVERIFIED_TEMPLATE_ONLY`, `KHÔNG DÙNG ĐỂ CHỐT SỔ`).
     """
     wf_dir = _resolve_workflow_dir(root, name)
@@ -1699,7 +1703,13 @@ def confirm_and_package_blueprint(
                 "message": f"{tamper_msg}. Re-run intake/discovery before confirming.",
             }, sanitize_for_chat)
 
-        ledger = ApprovalLedger(wf_dir / "vault" / "approvals.sqlite", key_path=owner_key_path)
+        # Strictly verify-only public-key ledger — NEVER signs inside confirm_and_package_blueprint!
+        ledger = ApprovalLedger(
+            wf_dir / "vault" / "approvals.sqlite",
+            public_key_path=owner_public_key_path if owner_public_key_path is not None else owner_key_path,
+            public_key_hex=owner_public_key_hex,
+            verify_only=True,
+        )
         existing_same = ledger.find_approval(
             workflow=wf_dir.name,
             blueprint_sha256=current_sha,
@@ -1714,7 +1724,7 @@ def confirm_and_package_blueprint(
             and str(cur_meta.get("export_mode") or "") == mode
         )
 
-        # Mandatory cryptographic HMAC human-approval verification (LLM CANNOT self-approve!)
+        # Mandatory cryptographic public-key human-approval verification (LLM CANNOT self-approve!)
         ver = ledger.verify_and_consume_challenge(
             challenge_id=challenge_id,
             approval_token=approval_token,
@@ -1737,8 +1747,35 @@ def confirm_and_package_blueprint(
             }, sanitize_for_chat)
         actor = str(ver["approved_by"])
 
-        # Idempotent replay (only when source integrity + HMAC token verified AND disk state already matches SQLite!)
+        # Idempotent replay (only when source integrity + signature verified AND live rules still match!)
         if is_idempotent_replay:
+            live_eff_sha = compute_effective_rules_sha256(wf_dir)
+            if mode == "production":
+                rec_eff_sha = str(existing_same.get("effective_rules_sha256") or "").strip()
+                replay_ho = ledger.has_passed_holdout(
+                    wf_dir.name,
+                    current_sha,
+                    required_effective_rules_sha256=live_eff_sha,
+                    require_verified_oracle=True,
+                )
+                if (
+                    replay_ho is None
+                    or not rec_eff_sha
+                    or rec_eff_sha != live_eff_sha
+                    or str(existing_same.get("holdout_oracle_digest") or "").strip()
+                    != str(replay_ho.get("oracle_digest") or "").strip()
+                ):
+                    return _maybe_sanitize_confirm_result({
+                        "ok": False,
+                        "status": "HOLDOUT_REQUIRED_OR_RULES_DRIFT",
+                        "workflow": wf_dir.name,
+                        "blueprint_sha256": current_sha,
+                        "effective_rules_sha256": live_eff_sha,
+                        "message": (
+                            "Blocked fail-closed: live effective runtime rules drifted from verified "
+                            "Holdout / production approval receipt."
+                        ),
+                    }, sanitize_for_chat)
             should_pack = bool(package and mode in ("production", "unverified_template_only"))
             final_zip = Path(out_zip) if out_zip else (wf_dir.parent / f"{wf_dir.name}.kintsugi-workflow.zip")
             pkg_payload = None
@@ -1803,6 +1840,8 @@ def confirm_and_package_blueprint(
                 challenge_id=str(existing_same.get("challenge_id") or challenge_id),
                 manifest_sha256=synced_manifest_sha,
                 zip_sha256=synced_zip_sha,
+                effective_rules_sha256=str(existing_same.get("effective_rules_sha256") or live_eff_sha),
+                holdout_oracle_digest=str(existing_same.get("holdout_oracle_digest") or ""),
                 promote_if_stale=False,
             )
             if synced_zip_sha:
@@ -1814,6 +1853,7 @@ def confirm_and_package_blueprint(
                 "status": "STAGING_REPLAY_READY" if mode == "staging_replay" else ("CONFIRMED_AND_PACKAGED" if should_pack else "CONFIRMED"),
                 "workflow": wf_dir.name,
                 "blueprint_sha256": current_sha,
+                "effective_rules_sha256": live_eff_sha,
                 "export_mode": mode,
                 "verification_tier": existing_same.get("verification_tier"),
                 "not_for_book_closing": mode != "production",
@@ -1837,7 +1877,7 @@ def confirm_and_package_blueprint(
         is_blank = bool(bp.get("blank_template_mode", False))
         exact_bt = _is_exact_backtest_pass(bp.get("backtest"))
         stale_bt = bool(bp.get("backtest_stale", False))
-        holdout_rec: Optional[Dict[str, Any]] = None
+        passed_ho: Optional[Dict[str, Any]] = None
 
         if mode in ("staging_replay", "production"):
             if is_blank:
@@ -1865,18 +1905,6 @@ def confirm_and_package_blueprint(
                     ),
                 }, sanitize_for_chat)
             if mode == "production":
-                holdout_rec = ledger.has_passed_holdout(wf_dir.name, current_sha)
-                if holdout_rec is None:
-                    return _maybe_sanitize_confirm_result({
-                        "ok": False,
-                        "status": "HOLDOUT_VERIFICATION_REQUIRED",
-                        "workflow": wf_dir.name,
-                        "blueprint_sha256": current_sha,
-                        "message": (
-                            "Production release blocked fail-closed: first confirm with `export_mode='staging_replay'`, "
-                            "pass blind cross-period Holdout verification (`verify_holdout_period`), then approve `export_mode='production'`."
-                        ),
-                    }, sanitize_for_chat)
                 verification_tier = "PRODUCTION_VERIFIED"
                 not_for_book_closing = False
                 warning_banner = ""
@@ -1921,7 +1949,7 @@ def confirm_and_package_blueprint(
         # Collect local absolute paths & dirs to assert ZERO path leaks in shareable ZIP!
         forbidden_paths = _collect_forbidden_paths(bp)
 
-        # Build candidate metadata, overrides & WORKFLOW_SKILL.md IN MEMORY first (ZERO disk mutations before DLP PASS!)
+        # Build candidate metadata, overrides & WORKFLOW_SKILL.md IN MEMORY first (ZERO disk mutations before Holdout + DLP PASS!)
         now_s = _utc_now()
         cand_meta = copy.deepcopy(_read_json(wf_dir / "workflow.json", {}))
         cand_meta["title"] = bp.get("title", cand_meta.get("title", wf_dir.name))
@@ -1940,12 +1968,6 @@ def confirm_and_package_blueprint(
         else:
             cand_meta.pop("warning_banner", None)
         cand_meta["backtest_verified_exact"] = bool(exact_bt and not stale_bt)
-        if holdout_rec is not None:
-            hp_list = list(cand_meta.get("holdout_verified_periods") or [])
-            hp = str(holdout_rec.get("holdout_period") or "")
-            if hp and hp not in hp_list:
-                hp_list.append(hp)
-            cand_meta["holdout_verified_periods"] = hp_list
         cand_meta["steps"] = [
             {"id": "01_ingest_and_shield", "status": "configured"},
             {"id": "02_filter_and_validate", "status": "configured"},
@@ -1964,6 +1986,42 @@ def confirm_and_package_blueprint(
             "rules/business_scars.json": shareable_scars,
             "checks/truth_gate.json": bp["truth_gate"],
         }
+
+        # Compute exact effective runtime rules digest over the candidate materialized config!
+        cand_eff_rules_sha = compute_effective_rules_sha256(
+            wf_dir,
+            overrides={
+                **cand_overrides,
+                "vault/private_mapping_rules.json": private_mappings,
+                "vault/private_business_scars.json": private_scars,
+            },
+        )
+        if mode == "production":
+            passed_ho = ledger.has_passed_holdout(
+                wf_dir.name,
+                current_sha,
+                required_effective_rules_sha256=cand_eff_rules_sha,
+                require_verified_oracle=True,
+            )
+            if passed_ho is None:
+                return _maybe_sanitize_confirm_result({
+                    "ok": False,
+                    "status": "HOLDOUT_REQUIRED_OR_RULES_DRIFT",
+                    "workflow": wf_dir.name,
+                    "blueprint_sha256": current_sha,
+                    "effective_rules_sha256": cand_eff_rules_sha,
+                    "message": (
+                        "Production release blocked fail-closed: first confirm with `export_mode='staging_replay'`, "
+                        "pass owner-sealed blind cross-period Holdout verification (`verify_holdout_period`) matching "
+                        f"effective rules digest '{cand_eff_rules_sha[:12]}', then approve `export_mode='production'`."
+                    ),
+                }, sanitize_for_chat)
+            hp_list = list(cand_meta.get("holdout_verified_periods") or [])
+            hp = str(passed_ho.get("holdout_period") or "")
+            if hp and hp not in hp_list:
+                hp_list.append(hp)
+            cand_meta["holdout_verified_periods"] = hp_list
+
         cand_skill_md = render_workflow_skill_md(
             wf_dir,
             meta_override=cand_meta,
@@ -1991,7 +2049,7 @@ def confirm_and_package_blueprint(
                 verified_zip_bytes = tmp_zip.read_bytes()
                 pkg_res["zip_path"] = str(final_zip)
 
-        # All validation & DLP checks PASSED -> now commit exact cand_overrides, publish verified ZIP, and commit SQLite receipt!
+        # All validation, Holdout & DLP checks PASSED -> now commit exact cand_overrides, publish verified ZIP, and commit SQLite receipt!
         _write_json(wf_dir / "workflow.json", cand_overrides["workflow.json"])
         _write_json(wf_dir / "inputs_schema.json", cand_overrides["inputs_schema.json"])
         _write_json(wf_dir / "privacy_policy.json", cand_overrides["privacy_policy.json"])
@@ -2005,6 +2063,13 @@ def confirm_and_package_blueprint(
 
         _write_json(wf_dir / "vault" / "private_mapping_rules.json", private_mappings, mode_0600=True)
         _write_json(wf_dir / "vault" / "private_business_scars.json", private_scars, mode_0600=True)
+
+        # Re-verify materialized effective rules digest on disk matches candidate digest identically!
+        eff_rules_sha = compute_effective_rules_sha256(wf_dir)
+        if eff_rules_sha != cand_eff_rules_sha:
+            raise RuntimeError(
+                f"EFFECTIVE_RULES_MATERIALIZATION_MISMATCH: disk={eff_rules_sha[:12]} != candidate={cand_eff_rules_sha[:12]}"
+            )
 
         # Write exact verbatim cand_skill_md so disk & ZIP/manifest.json match byte-for-byte!
         (wf_dir / "WORKFLOW_SKILL.md").write_text(cand_skill_md, encoding="utf-8")
@@ -2034,6 +2099,7 @@ def confirm_and_package_blueprint(
         if os.name == "posix":
             os.chmod(rep_p, 0o600)
 
+        holdout_oracle_digest = str((passed_ho or {}).get("oracle_digest") or "")
         receipt = ledger.record_or_get_approval(
             workflow=wf_dir.name,
             blueprint_sha256=current_sha,
@@ -2043,11 +2109,15 @@ def confirm_and_package_blueprint(
             challenge_id=challenge_id,
             manifest_sha256=str((pkg_res or {}).get("manifest_sha256") or ""),
             zip_sha256=str((pkg_res or {}).get("zip_sha256") or ""),
+            effective_rules_sha256=eff_rules_sha,
+            holdout_oracle_digest=holdout_oracle_digest,
             metadata={
                 "not_for_book_closing": not_for_book_closing,
                 "private_mappings_kept_local": len(private_mappings),
                 "private_scars_kept_local": len(private_scars),
-                "holdout_verification_id": str((holdout_rec or {}).get("verification_id") or ""),
+                "holdout_verification_id": str((passed_ho or {}).get("verification_id") or ""),
+                "effective_rules_sha256": eff_rules_sha,
+                "holdout_oracle_digest": holdout_oracle_digest,
             },
         )
         if pkg_res is not None:
@@ -2076,6 +2146,7 @@ def confirm_and_package_blueprint(
             "status": final_status,
             "workflow": wf_dir.name,
             "blueprint_sha256": current_sha,
+            "effective_rules_sha256": eff_rules_sha,
             "export_mode": mode,
             "verification_tier": verification_tier,
             "not_for_book_closing": not_for_book_closing,

@@ -7,18 +7,25 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from kintsugi.workflow_base.approval_ledger import ApprovalLedger
+from kintsugi.workflow_base.approval_ledger import (
+    ApprovalLedger,
+    OwnerApprovalSigner,
+    provision_owner_keypair,
+)
 from kintsugi.workflow_base.discovery import (
     confirm_and_package_blueprint,
     customize_blueprint,
     discover_workflow_from_folder,
 )
+from kintsugi.workflow_base.engine import resolve_period_bounds
 from kintsugi.workflow_base.intake import (
     assess_workflow_intake,
     workflow_onboarding_guide,
 )
 from kintsugi.workflow_base.store import (
+    _read_json,
     _resolve_workflow_dir,
+    _write_json,
     init_workflow,
     list_workflows,
     package_workflow,
@@ -30,7 +37,7 @@ from kintsugi.workflow_base.store import (
     verify_workflow_gold,
     workflow_status,
 )
-from kintsugi.workflow_base.tabular_io import read_records, write_csv
+from kintsugi.workflow_base.tabular_io import read_records, read_records_with_sha256, write_csv
 from kintsugi.workflow_base.vault import DocumentPrivacyVault, infer_privacy_policy
 
 
@@ -119,8 +126,11 @@ def register_workflow_parsers(sub: Any) -> None:
     p_run.add_argument("--expected-run-digest", default="", help="Run digest from preview required for --run-mode finalize")
     p_run.add_argument("--approved-by", default="", help="Authenticated human owner identity for --run-mode finalize")
     p_run.add_argument("--challenge-id", default="", help="Optional explicit challenge ID")
-    p_run.add_argument("--approval-token", default="", help="Optional explicit HMAC-V1 approval token")
+    p_run.add_argument("--approval-token", default="", help="Optional explicit owner-signed approval token")
+    p_run.add_argument("--owner-public-key", default=None, help="Optional owner public verification key path (verify-only)")
+    p_run.add_argument("--owner-public-key-hex", default="", help="Optional hex-encoded owner public verification key (verify-only)")
     p_run.add_argument("--holdout-expected", default=None, help="Independent Gold Output file for blind cross-period Holdout verification")
+    p_run.add_argument("--holdout-oracle", default=None, help="Owner-signed holdout oracle envelope JSON path (REQUIRED with --holdout-expected)")
     p_run.add_argument("--scale-money", action="store_true", help="Scale monetary columns by secret local factor K in shielded files")
     p_run.add_argument("--ai-classifications", default=None, help="Optional JSON file with LLM classifications for shielded review queue")
     p_run.add_argument("--strict", action="store_true", help="Fail Truth Gate if any row still needs human/AI review")
@@ -213,10 +223,58 @@ def register_workflow_parsers(sub: Any) -> None:
     )
     p_conf.add_argument("--approved-by", default="", help="Authenticated local human owner identity (required)")
     p_conf.add_argument("--challenge-id", default="", help="Optional explicit SQLite challenge ID")
-    p_conf.add_argument("--approval-token", default="", help="Optional explicit HMAC-V1 approval token")
+    p_conf.add_argument("--approval-token", default="", help="Optional explicit owner-signed approval token")
+    p_conf.add_argument("--owner-private-key", default=None, help="Optional local owner private key path for direct terminal signing (outside MCP)")
+    p_conf.add_argument("--owner-public-key", default=None, help="Optional owner public verification key path (verify-only)")
+    p_conf.add_argument("--owner-public-key-hex", default="", help="Optional hex-encoded owner public verification key (verify-only)")
     p_conf.add_argument("--no-package", action="store_true", help="Commit confirmed workflow without generating .zip")
     p_conf.add_argument("--out", default=None, help="Optional output .zip path")
     p_conf.add_argument("--root", default="workflows")
+
+    # Owner-boundary asymmetric key & signing subcommands (strictly run in owner's terminal outside MCP!)
+    p_pkgen = wf_sub.add_parser(
+        "provision-keys",
+        help="Provision an asymmetric owner signing keypair (private key kept strictly outside workflow/MCP root)",
+    )
+    p_pkgen.add_argument("--private-key", required=True, help="Output path for owner private signing key (0600, outside workflow root)")
+    p_pkgen.add_argument("--public-key", required=True, help="Output path for owner public verification key")
+    p_pkgen.add_argument("--forbidden-root", default=None, help="Optional directory root where private key is forbidden to reside")
+
+    p_sign = wf_sub.add_parser(
+        "sign-challenge",
+        help="Owner-boundary CLI signer: sign an approval challenge using the owner's private key outside MCP",
+    )
+    p_sign.add_argument("name", help="Workflow slug")
+    p_sign.add_argument("--private-key", required=True, help="Owner private signing key file path (0600)")
+    p_sign.add_argument("--approved-by", required=True, help="Authenticated human owner identity")
+    p_sign.add_argument("--challenge-id", default="", help="Existing SQLite challenge ID to sign (if omitted, issues a new challenge)")
+    p_sign.add_argument(
+        "--scope",
+        choices=["blueprint_confirm", "period_close", "period_reopen"],
+        default="blueprint_confirm",
+        help="Challenge scope when issuing a new challenge",
+    )
+    p_sign.add_argument("--target-digest", default="", help="Blueprint or run SHA-256 digest when issuing a new challenge")
+    p_sign.add_argument("--export-mode", default="", help="Export mode (e.g. staging_replay, production, finalize, reopen)")
+    p_sign.add_argument("--period", default="", help="Period tag when signing period_close or period_reopen")
+    p_sign.add_argument("--public-key", default=None, help="Optional owner public verification key path")
+    p_sign.add_argument("--root", default="workflows")
+
+    p_seal = wf_sub.add_parser(
+        "seal-holdout",
+        help="Owner-boundary CLI holdout sealer: cryptographically seal holdout inputs, gold output & expectations outside MCP",
+    )
+    p_seal.add_argument("name", help="Workflow slug")
+    p_seal.add_argument("--private-key", required=True, help="Owner private signing key file path (0600)")
+    p_seal.add_argument("--period", required=True, help="Blind holdout period (e.g. 2026-11)")
+    p_seal.add_argument("--input", action="append", required=True, help="Input binding SOURCE_NAME=PATH (repeatable)")
+    p_seal.add_argument("--expected", required=True, help="Independent holdout Gold Output file path (.xlsx or .csv)")
+    p_seal.add_argument("--out", required=True, help="Output JSON path for owner-signed holdout_oracle_envelope")
+    p_seal.add_argument("--expected-rejected-keys", default="[]", help="JSON array of expected rejected keys (default: '[]')")
+    p_seal.add_argument("--expected-rejection-reasons", default="{}", help="JSON map of rejected_key -> rule_id (default: '{}')")
+    p_seal.add_argument("--expected-matched-secondary-pairs", default="{}", help="JSON map of primary_key -> matched_secondary_rows (default: '{}')")
+    p_seal.add_argument("--sealed-by", required=True, help="Human owner identity sealing the holdout oracle")
+    p_seal.add_argument("--root", default="workflows")
 
     # vault-shield & vault-restore (standalone offline privacy tools)
     p_vs = wf_sub.add_parser("vault-shield", help="Standalone offline document shield (tokenize PII/Tax IDs/Bank Accts -> 0600 vault)")
@@ -276,9 +334,13 @@ def handle_workflow_command(args: argparse.Namespace) -> Optional[int]:
         res = teach_rule(Path(args.root), args.name, kind="scar", rule_spec=spec)
     elif act == "run":
         inp_map = {k: Path(v) for k, v in _parse_kv_pairs(args.input).items()}
-        if args.holdout_expected:
+        pub_key_p = Path(args.owner_public_key) if args.owner_public_key else None
+        pub_key_hex = str(args.owner_public_key_hex or "").strip() or None
+        if args.holdout_expected or args.holdout_oracle:
             if not args.period:
                 raise ValueError("HOLDOUT_PERIOD_REQUIRED: pass --period (e.g. 2026-11) with --holdout-expected")
+            if not args.holdout_expected:
+                raise ValueError("HOLDOUT_EXPECTED_FILE_REQUIRED: pass --holdout-expected with --holdout-oracle")
             res = verify_holdout_period(
                 Path(args.root),
                 args.name,
@@ -287,6 +349,9 @@ def handle_workflow_command(args: argparse.Namespace) -> Optional[int]:
                 out_dir=Path(args.out),
                 period=args.period,
                 locale_number_format=args.locale,
+                holdout_oracle_envelope=Path(args.holdout_oracle) if args.holdout_oracle else None,
+                owner_public_key_path=pub_key_p,
+                owner_public_key_hex=pub_key_hex,
             )
         else:
             res = run_workflow(
@@ -304,6 +369,8 @@ def handle_workflow_command(args: argparse.Namespace) -> Optional[int]:
                 challenge_id=args.challenge_id,
                 approval_token=args.approval_token,
                 approved_by=args.approved_by,
+                owner_public_key_path=pub_key_p,
+                owner_public_key_hex=pub_key_hex,
             )
     elif act == "verify-gold":
         res = verify_workflow_gold(
@@ -370,11 +437,20 @@ def handle_workflow_command(args: argparse.Namespace) -> Optional[int]:
         cid = str(args.challenge_id or "").strip()
         tok = str(args.approval_token or "").strip()
         actor = str(args.approved_by or "").strip()
-        # Local trusted OS CLI owner signing: when human runs CLI directly with --approve --expected-sha256 --approved-by,
-        # sign single-use challenge using local `0600` vault/.owner_approval.key!
-        if args.approve and args.expected_sha256.strip() and actor and (not cid or not tok):
+        pub_key_p = Path(args.owner_public_key) if args.owner_public_key else None
+        pub_key_hex = str(args.owner_public_key_hex or "").strip() or None
+        # Owner-boundary CLI signing: ONLY signs when owner explicitly provides --owner-private-key in their terminal!
+        if args.approve and args.expected_sha256.strip() and actor and (not cid or not tok) and args.owner_private_key:
             wf_dir = _resolve_workflow_dir(Path(args.root), args.name)
-            ledger = ApprovalLedger(wf_dir / "vault" / "approvals.sqlite")
+            signer = OwnerApprovalSigner(private_key_path=Path(args.owner_private_key))
+            if pub_key_p is None and pub_key_hex is None:
+                pub_key_hex = signer.public_key_hex
+            ledger = ApprovalLedger(
+                wf_dir / "vault" / "approvals.sqlite",
+                public_key_path=pub_key_p,
+                public_key_hex=pub_key_hex,
+                verify_only=True,
+            )
             chg = ledger.issue_challenge(
                 workflow=wf_dir.name,
                 scope="blueprint_confirm",
@@ -382,7 +458,7 @@ def handle_workflow_command(args: argparse.Namespace) -> Optional[int]:
                 export_mode=args.export_mode,
             )
             cid = chg["challenge_id"]
-            tok = ledger.sign_human_approval(challenge_id=cid, approved_by=actor)
+            tok = signer.sign_challenge(chg, approved_by=actor)
         res = confirm_and_package_blueprint(
             Path(args.root),
             args.name,
@@ -392,9 +468,113 @@ def handle_workflow_command(args: argparse.Namespace) -> Optional[int]:
             approved_by=actor,
             challenge_id=cid,
             approval_token=tok,
+            owner_public_key_path=pub_key_p,
+            owner_public_key_hex=pub_key_hex,
             package=not bool(args.no_package),
             out_zip=Path(args.out) if args.out else None,
         )
+    elif act == "provision-keys":
+        info = provision_owner_keypair(
+            Path(args.private_key),
+            Path(args.public_key),
+            forbidden_root=Path(args.forbidden_root) if args.forbidden_root else None,
+        )
+        safe_info = {k: v for k, v in info.items() if "private_key_hex" not in k.lower() and "secret" not in k.lower()}
+        res = {"ok": True, **safe_info}
+    elif act == "sign-challenge":
+        wf_dir = _resolve_workflow_dir(Path(args.root), args.name)
+        signer = OwnerApprovalSigner(private_key_path=Path(args.private_key))
+        pub_key_p = Path(args.public_key) if args.public_key else None
+        ledger = ApprovalLedger(
+            wf_dir / "vault" / "approvals.sqlite",
+            public_key_path=pub_key_p,
+            public_key_hex=None if pub_key_p is not None else signer.public_key_hex,
+            verify_only=True,
+        )
+        cid = str(args.challenge_id or "").strip()
+        if cid:
+            chg = ledger.get_challenge(cid)
+            if chg is None:
+                raise ValueError(f"UNKNOWN_APPROVAL_CHALLENGE: {cid!r}")
+        else:
+            tdig = str(args.target_digest or "").strip()
+            if not tdig:
+                raise ValueError("TARGET_DIGEST_REQUIRED: pass --challenge-id or --target-digest")
+            chg = ledger.issue_challenge(
+                workflow=wf_dir.name,
+                scope=args.scope,
+                target_digest=tdig,
+                export_mode=args.export_mode,
+                period=args.period,
+            )
+            cid = str(chg["challenge_id"])
+        actor = str(args.approved_by or "").strip()
+        tok = signer.sign_challenge(chg, approved_by=actor)
+        res = {
+            "ok": True,
+            "workflow": wf_dir.name,
+            "challenge_id": cid,
+            "approval_token": tok,
+            "approved_by": actor,
+            "public_key_hex": signer.public_key_hex,
+            "challenge": chg,
+        }
+    elif act == "seal-holdout":
+        wf_dir = _resolve_workflow_dir(Path(args.root), args.name)
+        filter_rules = _read_json(wf_dir / "rules" / "filter_rules.json", [])
+        fy_start: Optional[int] = None
+        for r in filter_rules:
+            if isinstance(r, dict) and r.get("enabled", True) and r.get("type") == "period_window":
+                if r.get("fiscal_year_start_month") is not None:
+                    fy_start = int(r["fiscal_year_start_month"])
+                    break
+        period_clean = str(args.period).strip()
+        d_start, d_end = resolve_period_bounds(period_clean, fiscal_year_start_month=fy_start)
+        period_bounds = f"{d_start.isoformat()}..{d_end.isoformat()}"
+
+        inp_map = {k: Path(v) for k, v in _parse_kv_pairs(args.input).items()}
+        inputs_sha256: Dict[str, str] = {}
+        for sname, spath in sorted(inp_map.items()):
+            _, _, _, fsha, _ = read_records_with_sha256(spath)
+            inputs_sha256[str(sname)] = fsha
+        _, _, _, exp_sha, _ = read_records_with_sha256(Path(args.expected))
+
+        exp_rej_keys = json.loads(args.expected_rejected_keys)
+        exp_rej_reasons = json.loads(args.expected_rejection_reasons)
+        exp_matched_pairs = json.loads(args.expected_matched_secondary_pairs)
+        if not isinstance(exp_rej_keys, list):
+            raise ValueError("INVALID_EXPECTED_REJECTED_KEYS: expected JSON array")
+        if not isinstance(exp_rej_reasons, dict):
+            raise ValueError("INVALID_EXPECTED_REJECTION_REASONS: expected JSON object")
+        if not isinstance(exp_matched_pairs, dict):
+            raise ValueError("INVALID_EXPECTED_MATCHED_SECONDARY_PAIRS: expected JSON object")
+
+        signer = OwnerApprovalSigner(private_key_path=Path(args.private_key))
+        sealed_by = str(args.sealed_by or "").strip()
+        envelope = signer.seal_holdout_oracle(
+            workflow=wf_dir.name,
+            period=period_clean,
+            period_bounds=period_bounds,
+            expected_file_sha256=exp_sha,
+            expected_inputs_sha256=inputs_sha256,
+            expected_rejected_keys=[str(x) for x in exp_rej_keys],
+            expected_rejection_reasons={str(k): str(v) for k, v in exp_rej_reasons.items()},
+            expected_matched_secondary_pairs={str(k): str(v) for k, v in exp_matched_pairs.items()},
+            sealed_by=sealed_by,
+        )
+        out_p = Path(args.out)
+        _write_json(out_p, envelope, mode_0600=True)
+        res = {
+            "ok": True,
+            "workflow": wf_dir.name,
+            "period": period_clean,
+            "period_bounds": period_bounds,
+            "expected_file_sha256": exp_sha,
+            "inputs_sha256": inputs_sha256,
+            "oracle_path": str(out_p),
+            "public_key_hex": signer.public_key_hex,
+            "envelope": envelope,
+        }
     elif act == "vault-shield":
         headers, rows, _ = read_records(Path(args.file))
         policy = (
