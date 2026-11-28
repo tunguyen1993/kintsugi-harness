@@ -32,7 +32,15 @@ Configure once in your MCP client (`claude_desktop_config.json`, `.mcp.json`, or
   "mcpServers": {
     "kintsugi-workflows": {
       "command": "kintsugi",
-      "args": ["mcp", "--profile", "workflow"]
+      "args": [
+        "mcp",
+        "--profile",
+        "workflow",
+        "--workflows-root",
+        "/absolute/path/to/my_private_workflows",
+        "--owner-public-key",
+        "/absolute/path/to/owner_approval.pub"
+      ]
     }
   }
 }

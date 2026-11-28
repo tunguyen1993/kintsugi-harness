@@ -872,17 +872,19 @@ class KintsugiMCPServer:
         self._session_hit_telemetry: Dict[str, int] = {}
         self._attestation_authority: Optional[Any] = None
         self._authority_key_file: Optional[Path] = None
+        wf_root_arg = str(workflows_root).strip() if workflows_root is not None else ""
         env_wf_root = os.environ.get("KINTSUGI_WORKFLOWS_ROOT", "").strip()
         self._workflows_root: Optional[Path] = (
-            Path(workflows_root).resolve()
-            if workflows_root is not None
+            Path(wf_root_arg).resolve()
+            if wf_root_arg
             else (Path(env_wf_root).resolve() if env_wf_root else None)
         )
+        pub_path_arg = str(owner_public_key_path).strip() if owner_public_key_path is not None else ""
         env_pub_path = os.environ.get("KINTSUGI_OWNER_PUBLIC_KEY_FILE", "").strip()
         env_pub_hex = os.environ.get("KINTSUGI_OWNER_PUBLIC_KEY_HEX", "").strip()
         self._owner_public_key_path: Optional[Path] = (
-            Path(owner_public_key_path).resolve()
-            if owner_public_key_path is not None
+            Path(pub_path_arg).resolve()
+            if pub_path_arg
             else (Path(env_pub_path).resolve() if env_pub_path else None)
         )
         self._owner_public_key_hex: Optional[str] = (

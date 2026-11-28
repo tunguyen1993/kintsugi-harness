@@ -250,6 +250,28 @@ def _read_config_no_symlink(path: Path, default: Any) -> Any:
     return _read_json(p, default)
 
 
+_ALLOWED_LOCALES = frozenset({"auto", "vn_eu", "us"})
+
+
+def _resolve_effective_locale(locale_number_format: Optional[str], meta: Optional[Dict[str, Any]]) -> str:
+    """Resolve and validate effective locale fail-closed (strip BEFORE fallback; reject invalid values)."""
+    raw_override = str(locale_number_format if locale_number_format is not None else "").strip().lower()
+    if raw_override:
+        if raw_override not in _ALLOWED_LOCALES:
+            raise ValueError(
+                f"INVALID_LOCALE_NUMBER_FORMAT: {locale_number_format!r} (expected one of auto, vn_eu, us)"
+            )
+        return raw_override
+    meta_loc = str((meta or {}).get("locale_number_format") or "").strip().lower()
+    if meta_loc:
+        if meta_loc not in _ALLOWED_LOCALES:
+            raise ValueError(
+                f"INVALID_LOCALE_NUMBER_FORMAT: {meta_loc!r} (expected one of auto, vn_eu, us)"
+            )
+        return meta_loc
+    return "auto"
+
+
 def compute_effective_rules_sha256(
     wf_dir: Path,
     *,
@@ -286,7 +308,7 @@ def compute_effective_rules_sha256(
         if isinstance(raw_truth, dict)
         else {}
     )
-    resolved_locale = str(effective_locale or meta.get("locale_number_format") or "auto").strip().lower()
+    resolved_locale = _resolve_effective_locale(effective_locale, meta)
     canonical = {
         "schema_version": "1.0",
         "locale_number_format": resolved_locale,
@@ -961,7 +983,7 @@ def run_workflow(
 
     meta = _read_json(wf_dir / "workflow.json", {})
     conf_sha = str(meta.get("confirmed_blueprint_sha256") or "")
-    eff_locale = str(locale_number_format or meta.get("locale_number_format") or "auto").strip().lower()
+    eff_locale = _resolve_effective_locale(locale_number_format, meta)
     live_rules_sha = compute_effective_rules_sha256(wf_dir, effective_locale=eff_locale)
 
     # Fail-closed guard: discovery workflows MUST be confirmed AND backed by a valid SQLite approval receipt!
@@ -1041,7 +1063,6 @@ def run_workflow(
                 "PERIOD_REQUIRED_FOR_FINALIZE: an explicit period (e.g. '2026-11') is mandatory for period-close finalization."
             )
 
-    eff_locale = str(locale_number_format or meta.get("locale_number_format") or "auto").strip().lower()
     tz_off = int(meta.get("timezone_offset_hours", 7))
     schema = _read_json(wf_dir / "inputs_schema.json", {})
     privacy = _read_json(wf_dir / "privacy_policy.json", infer_privacy_policy([]))
@@ -3056,7 +3077,7 @@ def verify_holdout_period(
     oracle_env = _load_holdout_oracle_envelope(holdout_oracle_envelope, sanitize_for_chat=sanitize_for_chat)
 
     bp_sha = str(meta.get("confirmed_blueprint_sha256") or "")
-    eff_locale = str(locale_number_format or meta.get("locale_number_format") or "auto").strip().lower()
+    eff_locale = _resolve_effective_locale(locale_number_format, meta)
     eff_rules_sha = compute_effective_rules_sha256(wf_dir, effective_locale=eff_locale)
     ledger = _open_verify_ledger(
         wf_dir / "vault" / "approvals.sqlite",
@@ -3260,7 +3281,6 @@ def verify_holdout_period(
             "you must evaluate on a fresh, unseen holdout period (never tune rules on the same holdout set!)."
         )
 
-    eff_locale = str(locale_number_format or meta.get("locale_number_format") or "auto").strip().lower()
     truth = _read_json(wf_dir / "checks" / "truth_gate.json", {})
     tpl = _read_json(wf_dir / "templates" / "template_contract.json", {})
     allow_blank_sum_cols, allow_prec_gt15 = _extract_xlsx_gate_options(tpl, truth)

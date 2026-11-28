@@ -272,7 +272,7 @@ def install_skill_pack(
             pack_payload = {
                 "name": pack_slug,
                 "title": manifest_data.get("title", pack_slug),
-                "version": manifest_data.get("version", "3.1.1"),
+                "version": manifest_data.get("version", "3.2.0"),
                 "tier": manifest_data.get("tier", "open-source"),
                 "machine_language_format": manifest_data.get("machine_language_format", "KML/1"),
                 "co_execution_tier": manifest_data.get("co_execution_tier"),

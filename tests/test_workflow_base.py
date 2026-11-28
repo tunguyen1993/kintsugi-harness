@@ -3795,6 +3795,12 @@ def test_v32_round5_chatgpt_dot_all_p0_p1_closure(tmp_path: Path) -> None:
     assert any("ARCHIVE_MISSING_OR_DELETED" in e for e in chk_no_arch["errors"])
 
     # ChatGPT Dot P1-1: Overriding runtime locale_number_format at finalize MUST fail closed (EFFECTIVE_RULES_DRIFT_FROM_HOLDOUT)!
+    # Also prove whitespace-only locale_number_format=" " strips BEFORE fallback (cannot silently drop to "auto" on vn_eu/us),
+    # and invalid locale values fail closed with INVALID_LOCALE_NUMBER_FORMAT!
+    assert wb_store._resolve_effective_locale(" ", {"locale_number_format": "vn_eu"}) == "vn_eu"
+    assert wb_store._resolve_effective_locale("  ", {"locale_number_format": "us"}) == "us"
+    with pytest.raises(ValueError, match="INVALID_LOCALE_NUMBER_FORMAT"):
+        wb_store._resolve_effective_locale("bogus_locale", {"locale_number_format": "us"})
     with pytest.raises(RuntimeError, match="EFFECTIVE_RULES_DRIFT_FROM_HOLDOUT"):
         run_workflow(
             wf_r5, "r5-wf",
