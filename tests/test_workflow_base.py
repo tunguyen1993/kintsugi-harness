@@ -3852,11 +3852,11 @@ def test_v32_round5_chatgpt_dot_all_p0_p1_closure(tmp_path: Path) -> None:
             _shutil_r5.rmtree(eio_parent_new)
         synced_order: List[Path] = []
 
-        def _failing_fsync_dir(dir_path: Path, *, strict: bool = False, allow_mount_readonly_err: bool = False) -> None:
+        def _failing_fsync_dir(dir_path: Path, *, strict: bool = False) -> None:
             synced_order.append(Path(dir_path).resolve())
             if strict and target_matcher(dir_path):
                 raise OSError(_errno_r5.EIO, f"ARCHIVE_DIR_FSYNC_FAILED: simulated EIO on {fail_label}")
-            return orig_fsync_dir(dir_path, strict=strict, allow_mount_readonly_err=allow_mount_readonly_err)
+            return orig_fsync_dir(dir_path, strict=strict)
 
         wb_store._fsync_dir = _failing_fsync_dir
         try:
@@ -3908,15 +3908,55 @@ def test_v32_round5_chatgpt_dot_all_p0_p1_closure(tmp_path: Path) -> None:
         finally:
             _conn_eio2.close()
 
+    # Also prove EACCES on the final mount boundary / ancestor fails closed with ZERO receipt & unconsumed challenge!
+    orig_os_open = os.open
+    orig_ismount = os.path.ismount
+    sim_mount_root = tmp_path.resolve()
+
+    def _sim_ismount(path_s: str) -> bool:
+        if Path(path_s).resolve() == sim_mount_root:
+            return True
+        return orig_ismount(path_s)
+
+    def _eacces_open(path_s: Any, flags: int, *a: Any, **kw: Any) -> int:
+        if Path(str(path_s)).resolve() == sim_mount_root and (flags & getattr(os, "O_DIRECTORY", 0)):
+            raise OSError(_errno_r5.EACCES, "simulated EACCES on mount root open")
+        return orig_os_open(path_s, flags, *a, **kw)
+
+    os.path.ismount = _sim_ismount
+    os.open = _eacces_open
+    try:
+        with pytest.raises(OSError, match="ARCHIVE_DIR_FSYNC_FAILED"):
+            comp.finalize_period_ui(
+                session_id="s-r5", workflow_name="r5-wf",
+                inputs={"primary_input": n_inv, "secondary_input_1": n_bnk},
+                out_dir=eio_out, period="2026-11",
+                expected_run_digest=prev_eio["run_digest"],
+                challenge_id=eio_cid, approval_token=eio_tok, approved_by="chief_tu",
+            )
+    finally:
+        os.path.ismount = orig_ismount
+        os.open = orig_os_open
+    assert r5_led.get_active_period_close("r5-wf", "2026-11") is None
+    _conn_eac = _sqlite3_r5.connect(str(wf_r5 / "r5-wf" / "vault" / "approvals.sqlite"))
+    try:
+        _row_eac = _conn_eac.execute(
+            "SELECT consumed_utc, consumed_by FROM approval_challenges WHERE challenge_id = ?",
+            (eio_cid,),
+        ).fetchone()
+        assert _row_eac is not None and _row_eac[0] == "" and _row_eac[1] == ""
+    finally:
+        _conn_eac.close()
+
     # Behavioral proof: keep the EXACT SAME existing eio_out tree (do NOT delete! zero marker files needed!),
-    # clear EIO, and retry -> MUST unconditionally fsync `.bundles -> out_path -> new_parent_dir -> tmp_path`
+    # clear EIO/EACCES, and retry -> MUST unconditionally fsync `.bundles -> out_path -> new_parent_dir -> tmp_path`
     # bottom-up and commit cleanly!
     assert eio_parent_new.is_dir() and (eio_out / ".bundles").is_dir()
     final_retry_synced: List[Path] = []
 
-    def _recording_fsync_dir(dir_path: Path, *, strict: bool = False, allow_mount_readonly_err: bool = False) -> None:
+    def _recording_fsync_dir(dir_path: Path, *, strict: bool = False) -> None:
         final_retry_synced.append(Path(dir_path).resolve())
-        return orig_fsync_dir(dir_path, strict=strict, allow_mount_readonly_err=allow_mount_readonly_err)
+        return orig_fsync_dir(dir_path, strict=strict)
 
     wb_store._fsync_dir = _recording_fsync_dir
     try:

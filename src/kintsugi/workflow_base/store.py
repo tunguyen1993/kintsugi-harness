@@ -222,31 +222,21 @@ def _resolve_workflow_dir(root: Path, name: str) -> Path:
     return wf_dir
 
 
-def _fsync_dir(dir_path: Path, *, strict: bool = False, allow_mount_readonly_err: bool = False) -> None:
-    """POSIX directory fsync to make atomic renames crash-safe; fails closed when strict=True."""
+def _fsync_dir(dir_path: Path, *, strict: bool = False) -> None:
+    """POSIX directory fsync to make atomic renames crash-safe; fails closed on EVERY OSError when strict=True."""
     if os.name != "posix":
         return
-    import errno as _errno
-
-    mount_readonly_errnos = {
-        _errno.EINVAL,
-        _errno.EROFS,
-        _errno.EPERM,
-        _errno.EACCES,
-        getattr(_errno, "ENOTSUP", -1),
-        getattr(_errno, "EOPNOTSUPP", -1),
-    }
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     try:
         fd = os.open(str(dir_path), flags)
     except OSError as exc:
-        if strict and not (allow_mount_readonly_err and exc.errno in mount_readonly_errnos):
+        if strict:
             raise OSError(f"ARCHIVE_DIR_FSYNC_FAILED: open({Path(dir_path).name}): {exc}") from exc
         return
     try:
         os.fsync(fd)
     except OSError as exc:
-        if strict and not (allow_mount_readonly_err and exc.errno in mount_readonly_errnos):
+        if strict:
             raise OSError(f"ARCHIVE_DIR_FSYNC_FAILED: fsync({Path(dir_path).name}): {exc}") from exc
         return
     finally:
@@ -1792,12 +1782,8 @@ def run_workflow(
                     moved_bundle = True
                     if os.name == "posix":
                         os.chmod(bundle_dest, 0o700)
-                    for idx_sync, sync_dir in enumerate(archive_sync_chain):
-                        is_mount_boundary = (
-                            idx_sync == len(archive_sync_chain) - 1
-                            and (sync_dir.parent == sync_dir or os.path.ismount(str(sync_dir)))
-                        )
-                        _fsync_dir(sync_dir, strict=True, allow_mount_readonly_err=is_mount_boundary)
+                    for sync_dir in archive_sync_chain:
+                        _fsync_dir(sync_dir, strict=True)
 
                     # Write-Ahead Step 2: Atomic single-transaction challenge verification/consumption + period_close SQLite commit!
                     period_close_receipt = _record_period_close_receipt(
