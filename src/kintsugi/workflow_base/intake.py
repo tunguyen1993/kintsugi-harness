@@ -1231,9 +1231,10 @@ def assess_workflow_intake(
         "human_summary_report": human_summary,
         "agent_instructions": (
             "Present `human_summary_report` to the user in plain language (NO terminal commands!). "
-            "WAIT for explicit human approval signed by the trusted local client/CLI (HMAC `approval_token` for "
+            "WAIT for explicit human approval signed externally by the owner's Ed25519 private key (`approval_token` for "
             "`approval_challenge.challenge_id`). Never self-approve! First confirm `export_mode='staging_replay'`, "
-            "pass blind cross-period Holdout (`kintsugi_workflow_run` with `holdout_expected_file`), then approve `export_mode='production'`."
+            "pass owner-sealed blind cross-period Holdout (`kintsugi_workflow_run` with `holdout_expected_file` + `holdout_oracle_envelope`), "
+            "then approve `export_mode='production'`."
         ),
     })
 

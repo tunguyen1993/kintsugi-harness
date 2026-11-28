@@ -1774,6 +1774,7 @@ def export_verified_ocr_csv(
     owner_public_key_path: Optional[Path] = None,
     owner_public_key_hex: Optional[str] = None,
     ledger_db_path: Optional[Path] = None,
+    allowed_reviewers: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Fail-closed export of verified OCR staging rows with Ed25519 owner review verification."""
     if not isinstance(staged, dict):
@@ -1924,6 +1925,7 @@ def export_verified_ocr_csv(
                 final_staging_digest=actual_digest,
                 edits_audit_sha256=edits_audit_sha,
                 expected_reviewed_by=reviewer,
+                allowed_reviewers=allowed_reviewers,
             )
 
         try:

@@ -86,17 +86,67 @@ kintsugi workflow customize vat-thang-custom \
   --remove-rule AUTO_DATE_RANGE \
   --resolve-questions
 
-# 3. Fail-Closed Approval Gate: workflow is NOT locked or packaged until you explicitly pass --approve
+# 3. Provision owner Ed25519 keypair once (private key strictly outside vault/)
+kintsugi workflow provision-keys \
+  --private-key ~/.kintsugi_owner_keys/owner.ed25519.key \
+  --public-key ./my_private_workflows/vat-thang-custom/vault/owner_approval.pub
+
+# 4. Sign & confirm staging_replay -> run owner-sealed blind Holdout -> confirm production
 kintsugi workflow confirm vat-thang-custom \
   --approve \
+  --expected-sha256 <BLUEPRINT_SHA256> \
+  --export-mode staging_replay \
+  --approved-by chief_accountant \
+  --owner-private-key ~/.kintsugi_owner_keys/owner.ed25519.key \
   --root ./my_private_workflows
 
-# 4. Next month: run the packaged workflow directly on new data!
-kintsugi workflow run vat-thang-custom \
-  --root ./my_private_workflows \
+# Seal independent Holdout oracle & verify cross-period Holdout (e.g. 2026-11)
+kintsugi workflow seal-holdout vat-thang-custom \
+  --period 2026-11 \
   --input hoa_don_thang_10=./nov_inputs/hoa_don_thang_11.xml \
   --input sao_ke_ngan_hang=./nov_inputs/sao_ke_thang_11.csv \
-  --out ./runs/nov_2026 --scale-money
+  --expected ./nov_gold/bao_cao_vat_thang_11_gold.xlsx \
+  --private-key ~/.kintsugi_owner_keys/owner.ed25519.key \
+  --sealed-by chief_accountant \
+  --out ./nov_gold/holdout_oracle.json
+
+kintsugi workflow run vat-thang-custom \
+  --root ./my_private_workflows \
+  --period 2026-11 \
+  --input hoa_don_thang_10=./nov_inputs/hoa_don_thang_11.xml \
+  --input sao_ke_ngan_hang=./nov_inputs/sao_ke_thang_11.csv \
+  --holdout-expected ./nov_gold/bao_cao_vat_thang_11_gold.xlsx \
+  --holdout-oracle ./nov_gold/holdout_oracle.json \
+  --out ./runs/holdout_nov_2026
+
+# Promote to PRODUCTION_VERIFIED after Holdout passes
+kintsugi workflow confirm vat-thang-custom \
+  --approve \
+  --expected-sha256 <BLUEPRINT_SHA256> \
+  --export-mode production \
+  --approved-by chief_accountant \
+  --owner-private-key ~/.kintsugi_owner_keys/owner.ed25519.key \
+  --root ./my_private_workflows
+
+# 5. Next month: mandatory 2-step preview -> external Ed25519 sign -> finalize!
+kintsugi workflow run vat-thang-custom \
+  --root ./my_private_workflows \
+  --period 2026-12 --run-mode preview \
+  --input hoa_don_thang_10=./dec_inputs/hoa_don_thang_12.xml \
+  --input sao_ke_ngan_hang=./dec_inputs/sao_ke_thang_12.csv \
+  --out ./runs/dec_2026_preview --scale-money
+
+# After reviewing preview summary & run_digest, sign challenge & finalize:
+kintsugi workflow run vat-thang-custom \
+  --root ./my_private_workflows \
+  --period 2026-12 --run-mode finalize \
+  --expected-run-digest <PREVIEW_RUN_DIGEST> \
+  --challenge-id <CHALLENGE_ID> \
+  --approval-token <ED25519_OWNER_SIGNATURE> \
+  --approved-by chief_accountant \
+  --input hoa_don_thang_10=./dec_inputs/hoa_don_thang_12.xml \
+  --input sao_ke_ngan_hang=./dec_inputs/sao_ke_thang_12.csv \
+  --out ./runs/dec_2026_final --scale-money
 ```
 
 ---

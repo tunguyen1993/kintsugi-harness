@@ -696,10 +696,15 @@ class LocalWorkflowCompanion:
         **extra_kwargs: Any,
     ) -> Dict[str, Any]:
         """Run blind cross-period Holdout verification strictly from dropzone files (supports owner-sealed oracle)."""
+        for forbidden_k in ("owner_public_key_path", "owner_public_key_hex", "owner_key_path"):
+            if forbidden_k in extra_kwargs and extra_kwargs.get(forbidden_k) not in (None, ""):
+                raise PermissionError(
+                    "COMPANION_CALLER_CANNOT_OVERRIDE_OWNER_PUBLIC_KEY: Holdout verification must use the companion's pinned owner public key."
+                )
         safe_inputs = {k: self._validate_local_dropzone_file(v) for k, v in inputs.items()}
         safe_exp = self._validate_local_dropzone_file(expected_file)
-        merged_kwargs: Dict[str, Any] = dict(self._owner_pubkey_kwargs_for(verify_holdout_period))
-        merged_kwargs.update(extra_kwargs)
+        merged_kwargs: Dict[str, Any] = dict(extra_kwargs)
+        merged_kwargs.update(self._owner_pubkey_kwargs_for(verify_holdout_period))
         return verify_holdout_period(
             self.workflows_root,
             workflow_name,
@@ -1134,6 +1139,7 @@ class LocalWorkflowCompanion:
             owner_public_key_path=self.owner_public_key_path,
             owner_public_key_hex=self.owner_public_key_hex,
             ledger_db_path=ledger_db_path,
+            allowed_reviewers=self.allowed_approvers,
         )
         return {
             "ok": True,

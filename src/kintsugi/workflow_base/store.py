@@ -502,7 +502,7 @@ def render_workflow_skill_md(
         banner_lines = [
             "",
             f"> **WARNING — `{tier}`:** KHÔNG DÙNG ĐỂ CHỐT SỔ (NOT FOR BOOK CLOSING). "
-            "Requires blind cross-period Holdout verification & owner HMAC confirmation before production release.",
+            "Requires owner-sealed blind cross-period Holdout verification & Ed25519 owner confirmation before production release.",
         ]
     md = [
         f"# Kintsugi Workflow Skill: `{slug}`",
@@ -521,8 +521,8 @@ def render_workflow_skill_md(
         "   Only rows marked `NEEDS_AI_OR_REVIEW` in the shielded queue may be sent to an LLM for semantic classification.",
         "4. **Step 4 — Fill Locked Output Template & Local Restore:**",
         "   Project accepted rows onto the exact locked template schema with live Excel `=SUM(...)` formulas and restore real identifiers offline.",
-        "5. **Step 5 — Truth Gate, Period Preview & Owner HMAC Book-Closing Lock:**",
-        f"   Verify `ZERO_HALLUCINATED_IDS`, `EXACT_SUM_RECONCILIATION` (`{truth.get('sum_columns', [])}`), and require human HMAC confirmation on `run_digest` before finalizing book-closing output.",
+        "5. **Step 5 — Truth Gate, Period Preview & Owner Ed25519 Book-Closing Lock:**",
+        f"   Verify `ZERO_HALLUCINATED_IDS`, `EXACT_SUM_RECONCILIATION` (`{truth.get('sum_columns', [])}`), and require external Ed25519 owner confirmation on `run_digest` before finalizing book-closing output.",
         "",
         "## Registered Input Sources",
         *src_lines,
@@ -1550,7 +1550,11 @@ def run_workflow(
                 if publication_manifest_sha256 and period_close_receipt.get("bundle_files_json"):
                     b_check = verify_published_period_bundle(out_path, period_close_receipt)
                     if not b_check["ok"]:
-                        recover_published_period_bundle(out_path, period_close_receipt)
+                        rec_res = recover_published_period_bundle(out_path, period_close_receipt)
+                        if not rec_res.get("ok"):
+                            raise RuntimeError(
+                                f"PERIOD_BUNDLE_RECOVERY_FAILED: {rec_res.get('errors') or rec_res.get('status')}"
+                            )
                 report_csv = final_csv
                 report_xlsx = final_xlsx
                 summary = {
@@ -1783,7 +1787,11 @@ def run_workflow(
                         )
                         b_check = verify_published_period_bundle(out_path, period_close_receipt)
                         if not b_check["ok"]:
-                            recover_published_period_bundle(out_path, period_close_receipt)
+                            rec_res = recover_published_period_bundle(out_path, period_close_receipt)
+                            if not rec_res.get("ok"):
+                                raise RuntimeError(
+                                    f"PERIOD_BUNDLE_RECOVERY_FAILED: {rec_res.get('errors') or rec_res.get('status')}"
+                                )
                     else:
                         for fname in (*sorted(bundle_payloads.keys()), "publication_manifest.json"):
                             src_b = (bundle_dest / fname).read_bytes()
@@ -2777,20 +2785,18 @@ def verify_published_period_bundle(out_dir: Path, close_record: Dict[str, Any]) 
     bundle_missing: List[str] = []
     bundle_corrupted: List[str] = []
     bundle_dir_str = str(close_record.get("bundle_dir") or "").strip()
-    archive_candidates: List[Path] = []
+    auth_archive_dir: Optional[Path] = None
     if bundle_dir_str:
-        archive_candidates.append(Path(bundle_dir_str))
-    if close_id:
-        fallback_b = out_path / ".bundles" / close_id
-        if not archive_candidates or fallback_b != archive_candidates[0]:
-            archive_candidates.append(fallback_b)
+        auth_archive_dir = Path(bundle_dir_str)
+    elif close_id:
+        auth_archive_dir = out_path / ".bundles" / close_id
 
     checked_bundle_dir = ""
-    for cand in archive_candidates:
-        if cand.exists() or cand.is_symlink():
-            checked_bundle_dir = str(cand)
+    if auth_archive_dir is not None:
+        if auth_archive_dir.exists() or auth_archive_dir.is_symlink():
+            checked_bundle_dir = str(auth_archive_dir)
             _, b_miss, b_corr, b_errs = _verify_bundle_directory(
-                cand,
+                auth_archive_dir,
                 expected_manifest_sha=expected_manifest_sha,
                 expected_files=expected_files,
                 check_manifest_entries=True,
@@ -2798,6 +2804,8 @@ def verify_published_period_bundle(out_dir: Path, close_record: Dict[str, Any]) 
             bundle_missing.extend(b_miss)
             bundle_corrupted.extend(b_corr)
             errors.extend(f"ARCHIVE:{e}" for e in b_errs)
+        else:
+            errors.append(f"ARCHIVE_MISSING_OR_DELETED:{auth_archive_dir.name}")
 
     ok = (
         not errors

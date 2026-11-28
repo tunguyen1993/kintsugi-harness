@@ -122,7 +122,7 @@ def register_workflow_parsers(sub: Any) -> None:
     p_run.add_argument("--out", required=True, help="Output directory for report (.xlsx/.csv), shielded files, vault & audit trail")
     p_run.add_argument("--period", default=None, help="Dynamic target period (e.g. 2026-11, 2026-Q4, 2026)")
     p_run.add_argument("--locale", choices=["auto", "vn_eu", "us"], default=None, help="Explicit number format locale")
-    p_run.add_argument("--run-mode", choices=["preview", "finalize"], default="preview", help="preview (safe) or finalize (book-closing, requires PRODUCTION_VERIFIED + HMAC)")
+    p_run.add_argument("--run-mode", choices=["preview", "finalize"], default="preview", help="preview (safe) or finalize (book-closing, requires PRODUCTION_VERIFIED + Ed25519 owner approval)")
     p_run.add_argument("--expected-run-digest", default="", help="Run digest from preview required for --run-mode finalize")
     p_run.add_argument("--approved-by", default="", help="Authenticated human owner identity for --run-mode finalize")
     p_run.add_argument("--challenge-id", default="", help="Optional explicit challenge ID")
@@ -207,7 +207,7 @@ def register_workflow_parsers(sub: Any) -> None:
     p_cust.add_argument("--resolve-questions", action="store_true", help="Mark open questions as resolved after customization")
     p_cust.add_argument("--root", default="workflows")
 
-    # confirm (Part 2: explicit human HMAC approval gate -> 3-tier release)
+    # confirm (Part 2: explicit human Ed25519 approval gate -> 3-tier release)
     p_conf = wf_sub.add_parser(
         "confirm",
         help="Confirm reviewed blueprint (--approve --expected-sha256 --approved-by) under 3-tier release gate",

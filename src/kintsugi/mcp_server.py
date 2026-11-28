@@ -797,9 +797,7 @@ def _workflow_builder_tool_definitions() -> list[Dict[str, Any]]:
                     },
                     "approved_by": {"type": "string", "description": "Authenticated human owner/reviewer identity (never AI/bot)"},
                     "challenge_id": {"type": "string", "description": "Single-use SQLite approval challenge ID bound to this digest & mode"},
-                    "approval_token": {"type": "string", "description": "Asymmetric human approval signature minted outside MCP by the owner's private key"},
-                    "owner_public_key_path": {"type": "string", "description": "Optional path to owner public verification key (verify-only)"},
-                    "owner_public_key_hex": {"type": "string", "description": "Optional hex-encoded owner public verification key (verify-only)"},
+                    "approval_token": {"type": "string", "description": "Asymmetric Ed25519 human approval signature minted outside MCP by the owner's private key"},
                     "package": {"type": "boolean", "default": True},
                     "out_zip": {"type": "string"},
                     "workflows_root": {"type": "string", "default": "workflows"},
@@ -835,10 +833,8 @@ def _workflow_builder_tool_definitions() -> list[Dict[str, Any]]:
                     "run_mode": {"type": "string", "enum": ["preview", "finalize"], "default": "preview"},
                     "expected_run_digest": {"type": "string", "description": "Required when run_mode='finalize'"},
                     "challenge_id": {"type": "string", "description": "Required when run_mode='finalize'"},
-                    "approval_token": {"type": "string", "description": "Owner-signed asymmetric approval token required when run_mode='finalize'"},
+                    "approval_token": {"type": "string", "description": "Owner-signed asymmetric Ed25519 approval token required when run_mode='finalize'"},
                     "approved_by": {"type": "string", "description": "Human approver required when run_mode='finalize'"},
-                    "owner_public_key_path": {"type": "string", "description": "Optional path to owner public verification key (verify-only)"},
-                    "owner_public_key_hex": {"type": "string", "description": "Optional hex-encoded owner public verification key (verify-only)"},
                     "scale_money": {"type": "boolean"},
                     "ai_classifications_file": {"type": "string"},
                     "strict_truth_gate": {"type": "boolean", "default": False},
@@ -865,6 +861,8 @@ class KintsugiMCPServer:
         attestation_authority: Optional[Any] = None,
         authority_key_file: Optional[Union[str, Path]] = None,
         workspace_root: Optional[Union[str, Path]] = None,
+        owner_public_key_path: Optional[Union[str, Path]] = None,
+        owner_public_key_hex: Optional[str] = None,
     ) -> None:
         self.ledger = ScarLedger(ledger_path, ensure_builtin_crs=True)
         if not self.ledger.all():
@@ -873,6 +871,10 @@ class KintsugiMCPServer:
         self._session_hit_telemetry: Dict[str, int] = {}
         self._attestation_authority: Optional[Any] = None
         self._authority_key_file: Optional[Path] = None
+        self._owner_public_key_path: Optional[Path] = (
+            Path(owner_public_key_path) if owner_public_key_path is not None else None
+        )
+        self._owner_public_key_hex: Optional[str] = str(owner_public_key_hex or "").strip() or None
 
         if attestation_authority is not None and authority_key_file is not None:
             raise ValueError(
@@ -1494,8 +1496,12 @@ class KintsugiMCPServer:
                     resolve_questions=bool(args.get("resolve_questions", False)),
                 )
             if name == "kintsugi_workflow_confirm":
-                pub_path_raw = args.get("owner_public_key_path")
-                pub_hex_raw = str(args.get("owner_public_key_hex") or "").strip() or None
+                for forbidden_k in ("owner_public_key_path", "owner_public_key_hex", "owner_key_path"):
+                    if args.get(forbidden_k) not in (None, ""):
+                        raise PermissionError(
+                            "MCP_CALLER_CANNOT_OVERRIDE_OWNER_PUBLIC_KEY: owner verification key must be pinned "
+                            "at MCP server startup, KINTSUGI_OWNER_PUBLIC_KEY_FILE, or vault/owner_approval.pub."
+                        )
                 return confirm_and_package_blueprint(
                     wf_root,
                     str(args["name"]),
@@ -1505,20 +1511,25 @@ class KintsugiMCPServer:
                     approved_by=str(args.get("approved_by") or ""),
                     challenge_id=str(args.get("challenge_id") or ""),
                     approval_token=str(args.get("approval_token") or ""),
-                    owner_public_key_path=Path(str(pub_path_raw)) if pub_path_raw else None,
-                    owner_public_key_hex=pub_hex_raw,
+                    owner_public_key_path=self._owner_public_key_path,
+                    owner_public_key_hex=self._owner_public_key_hex,
                     package=bool(args.get("package", True)),
                     out_zip=Path(str(args["out_zip"])) if args.get("out_zip") else None,
                     sanitize_for_chat=True,
                 )
             if name == "kintsugi_workflow_run":
+                for forbidden_k in ("owner_public_key_path", "owner_public_key_hex", "owner_key_path"):
+                    if args.get(forbidden_k) not in (None, ""):
+                        raise PermissionError(
+                            "MCP_CALLER_CANNOT_OVERRIDE_OWNER_PUBLIC_KEY: owner verification key must be pinned "
+                            "at MCP server startup, KINTSUGI_OWNER_PUBLIC_KEY_FILE, or vault/owner_approval.pub."
+                        )
                 inp_raw = args.get("inputs") or {}
                 if not isinstance(inp_raw, dict) or not inp_raw:
                     raise ValueError("INVALID_INPUTS: expected non-empty map of source_name -> file_path")
                 inp_paths = {str(k): Path(str(v)) for k, v in inp_raw.items()}
-                pub_path_raw = args.get("owner_public_key_path")
-                pub_path = Path(str(pub_path_raw)) if pub_path_raw else None
-                pub_hex = str(args.get("owner_public_key_hex") or "").strip() or None
+                pub_path = self._owner_public_key_path
+                pub_hex = self._owner_public_key_hex
                 raw_oracle = args.get("holdout_oracle_envelope")
                 if args.get("holdout_expected_file") or raw_oracle is not None:
                     if raw_oracle is None or (isinstance(raw_oracle, str) and not raw_oracle.strip()):

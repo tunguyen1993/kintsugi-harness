@@ -2216,6 +2216,7 @@ class ApprovalLedger:
         rules_digest: str,
         approved_by: str,
         challenge_id: str,
+        close_id: str = "",
         report_xlsx_sha256: str = "",
         bundle_dir: str = "",
         publication_manifest_sha256: str = "",
@@ -2280,9 +2281,15 @@ class ApprovalLedger:
                 )
 
             now = _utc_now()
-            cid = "CLS-" + hashlib.sha256(f"{workflow}|{cur_period}|{run_digest}".encode("utf-8")).hexdigest()[:16].upper()
-            if conn.execute("SELECT 1 FROM period_close_receipts WHERE close_id = ?", (cid,)).fetchone() is not None:
-                cid = "CLS-" + secrets.token_hex(8).upper()
+            req_cid = str(close_id or "").strip()
+            if req_cid:
+                if conn.execute("SELECT 1 FROM period_close_receipts WHERE close_id = ?", (req_cid,)).fetchone() is not None:
+                    raise PermissionError(f"DUPLICATE_CLOSE_ID_REJECTED: close_id '{req_cid}' already exists in ledger")
+                cid = req_cid
+            else:
+                cid = "CLS-" + hashlib.sha256(f"{workflow}|{cur_period}|{run_digest}".encode("utf-8")).hexdigest()[:16].upper()
+                if conn.execute("SELECT 1 FROM period_close_receipts WHERE close_id = ?", (cid,)).fetchone() is not None:
+                    cid = "CLS-" + secrets.token_hex(8).upper()
             conn.execute(
                 """
                 INSERT INTO period_close_receipts (

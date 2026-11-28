@@ -3376,7 +3376,7 @@ def test_v32_round5_chatgpt_dot_all_p0_p1_closure(tmp_path: Path) -> None:
         )
 
     # 2. MCP kintsugi_workflow_run(holdout_expected_file=...) WITHOUT holdout_oracle_envelope MUST fail closed!
-    srv_r5 = KintsugiMCPServer(tmp_path / "scars_r5.json", profile="workflow")
+    srv_r5 = KintsugiMCPServer(tmp_path / "scars_r5.json", profile="workflow", owner_public_key_path=pub_r5)
     mcp_no_oracle = srv_r5.handle_request({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {
         "name": "kintsugi_workflow_run",
         "arguments": {
@@ -3385,12 +3385,57 @@ def test_v32_round5_chatgpt_dot_all_p0_p1_closure(tmp_path: Path) -> None:
             "out_dir": str(tmp_path / "mcp_h_no_oracle"),
             "period": "2026-11",
             "holdout_expected_file": str(n_gld),
-            "owner_public_key_path": str(pub_r5),
             "workflows_root": str(wf_r5),
         },
     }})
     assert mcp_no_oracle["result"]["isError"] is True
     assert "HOLDOUT_ORACLE_SEAL_REQUIRED" in mcp_no_oracle["result"]["content"][0]["text"]
+
+    # 2b. Red-team trust-anchor injection (NEW P0-A): untrusted MCP or companion caller MUST NOT override owner_public_key_hex!
+    atk_inject_signer, _ = _provision_test_owner(
+        tmp_path, wf_r5, "r5-atk-inj", pub_path=tmp_path / "owner_keyring" / "atk_inj.pub"
+    )
+    mcp_inject_confirm = srv_r5.handle_request({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {
+        "name": "kintsugi_workflow_confirm",
+        "arguments": {
+            "name": "r5-wf",
+            "approved": True,
+            "expected_blueprint_sha256": "0" * 64,
+            "export_mode": "production",
+            "approved_by": "chief_tu",
+            "challenge_id": "CHG-FAKE",
+            "approval_token": "00" * 64,
+            "owner_public_key_hex": atk_inject_signer.public_key_hex,
+            "workflows_root": str(wf_r5),
+        },
+    }})
+    assert mcp_inject_confirm["result"]["isError"] is True
+    assert "MCP_CALLER_CANNOT_OVERRIDE_OWNER_PUBLIC_KEY" in mcp_inject_confirm["result"]["content"][0]["text"]
+
+    mcp_inject_run = srv_r5.handle_request({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {
+        "name": "kintsugi_workflow_run",
+        "arguments": {
+            "name": "r5-wf",
+            "inputs": {"primary_input": str(n_inv), "secondary_input_1": str(n_bnk)},
+            "out_dir": str(tmp_path / "mcp_inj_run"),
+            "period": "2026-11",
+            "owner_public_key_hex": atk_inject_signer.public_key_hex,
+            "workflows_root": str(wf_r5),
+        },
+    }})
+    assert mcp_inject_run["result"]["isError"] is True
+    assert "MCP_CALLER_CANNOT_OVERRIDE_OWNER_PUBLIC_KEY" in mcp_inject_run["result"]["content"][0]["text"]
+
+    with pytest.raises(PermissionError, match="COMPANION_CALLER_CANNOT_OVERRIDE_OWNER_PUBLIC_KEY"):
+        comp.run_holdout_ui(
+            workflow_name="r5-wf",
+            inputs={"primary_input": n_inv, "secondary_input_1": n_bnk},
+            expected_file=n_gld,
+            out_dir=tmp_path / "comp_inj_ho",
+            period="2026-11",
+            expected_rejected_keys=["HD-R5-2"],
+            owner_public_key_hex=atk_inject_signer.public_key_hex,
+        )
 
     # 3. Forged oracle signature (zeroed sig AND valid Ed25519 sig from wrong attacker key!) MUST fail closed!
     valid_oracle_nov = _seal_test_holdout_oracle(
@@ -3620,6 +3665,62 @@ def test_v32_round5_chatgpt_dot_all_p0_p1_closure(tmp_path: Path) -> None:
         run_out_dir=close_dir_r5, period="2026-11", requester="chief_tu",
     )
     assert dl_xlsx_ok.is_file()
+
+    # NEW P1-A: Reopen -> Re-close close_id Parity + Deleted Immutable Archive Rejection
+    import shutil as _shutil_r5
+    r5_led = ApprovalLedger(wf_r5 / "r5-wf" / "vault" / "approvals.sqlite", public_key_path=pub_r5)
+    reo_chg = r5_led.issue_challenge(
+        workflow="r5-wf",
+        scope="period_reopen",
+        target_digest=fin_r5["run_digest"],
+        period="2026-11",
+        export_mode="reopen",
+    )
+    reo_tok = signer_r5.sign_challenge(reo_chg, approved_by="chief_tu")
+    reo_res = r5_led.reopen_closed_period(
+        workflow="r5-wf",
+        period="2026-11",
+        reason="Round-5 reopen/reclose close_id parity test",
+        approved_by="chief_tu",
+        challenge_id=reo_chg["challenge_id"],
+        approval_token=reo_tok,
+    )
+    assert reo_res["ok"] is True
+
+    reclose_out = tmp_path / "reclose_r5_out"
+    prev_re = comp.preview_period_ui(
+        session_id="s-r5",
+        workflow_name="r5-wf",
+        inputs={"primary_input": n_inv, "secondary_input_1": n_bnk},
+        out_dir=tmp_path / "reclose_r5_prev",
+        period="2026-11",
+    )
+    assert prev_re["ok"] is True
+    re_tok = signer_r5.sign_challenge(prev_re["challenge"], approved_by="chief_tu")
+    fin_re = comp.finalize_period_ui(
+        session_id="s-r5",
+        workflow_name="r5-wf",
+        inputs={"primary_input": n_inv, "secondary_input_1": n_bnk},
+        out_dir=reclose_out,
+        period="2026-11",
+        expected_run_digest=prev_re["run_digest"],
+        challenge_id=prev_re["challenge"]["challenge_id"],
+        approval_token=re_tok,
+        approved_by="chief_tu",
+    )
+    assert fin_re["ok"] is True
+    re_cid = fin_re["period_close_receipt"]["close_id"]
+    re_bdir = Path(fin_re["period_close_receipt"]["bundle_dir"])
+    assert re_bdir.name == re_cid
+    assert json.loads((reclose_out / "publication_manifest.json").read_text(encoding="utf-8"))["close_id"] == re_cid
+    assert json.loads((reclose_out / "audit_summary.json").read_text(encoding="utf-8"))["close_id"] == re_cid
+    assert verify_published_period_bundle(reclose_out, fin_re["period_close_receipt"])["ok"] is True
+
+    # Deleting immutable `.bundles/<close_id>` archive MUST cause verify_published_period_bundle to fail closed!
+    _shutil_r5.rmtree(re_bdir)
+    chk_no_arch = verify_published_period_bundle(reclose_out, fin_re["period_close_receipt"])
+    assert chk_no_arch["ok"] is False
+    assert any("ARCHIVE_MISSING_OR_DELETED" in e for e in chk_no_arch["errors"])
 
     # =========================================================================
     # P0-2 (cont.): Mutating ANY rule/scar AFTER Holdout passed fails BOTH production confirm AND finalize!
