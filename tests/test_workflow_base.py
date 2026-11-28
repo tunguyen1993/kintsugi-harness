@@ -3883,17 +3883,55 @@ def test_v32_round5_chatgpt_dot_all_p0_p1_closure(tmp_path: Path) -> None:
             _conn_eio.close()
         assert not any((eio_out / ".bundles").glob("CLS-*")) if (eio_out / ".bundles").exists() else True
 
-    # Behavioral proof: after transient I/O errors clear, the exact unconsumed challenge succeeds cleanly!
-    if eio_parent_new.exists():
-        _shutil_r5.rmtree(eio_parent_new)
-    fin_after_eio = comp.finalize_period_ui(
-        session_id="s-r5", workflow_name="r5-wf",
-        inputs={"primary_input": n_inv, "secondary_input_1": n_bnk},
-        out_dir=eio_out, period="2026-11",
-        expected_run_digest=prev_eio["run_digest"],
-        challenge_id=eio_cid, approval_token=eio_tok, approved_by="chief_tu",
-    )
+        # Retry regression (DO NOT delete eio_parent_new tree!) with EIO STILL armed on the exact same dir:
+        # MUST STILL fail closed with ARCHIVE_DIR_FSYNC_FAILED, zero SQLite receipt, and unconsumed challenge!
+        wb_store._fsync_dir = _failing_fsync_dir
+        try:
+            with pytest.raises(OSError, match="ARCHIVE_DIR_FSYNC_FAILED"):
+                comp.finalize_period_ui(
+                    session_id="s-r5", workflow_name="r5-wf",
+                    inputs={"primary_input": n_inv, "secondary_input_1": n_bnk},
+                    out_dir=eio_out, period="2026-11",
+                    expected_run_digest=prev_eio["run_digest"],
+                    challenge_id=eio_cid, approval_token=eio_tok, approved_by="chief_tu",
+                )
+        finally:
+            wb_store._fsync_dir = orig_fsync_dir
+        assert r5_led.get_active_period_close("r5-wf", "2026-11") is None, f"retry leaked receipt on {fail_label}"
+        _conn_eio2 = _sqlite3_r5.connect(str(wf_r5 / "r5-wf" / "vault" / "approvals.sqlite"))
+        try:
+            _row_eio2 = _conn_eio2.execute(
+                "SELECT consumed_utc, consumed_by FROM approval_challenges WHERE challenge_id = ?",
+                (eio_cid,),
+            ).fetchone()
+            assert _row_eio2 is not None and _row_eio2[0] == "" and _row_eio2[1] == "", f"retry consumed challenge on {fail_label}"
+        finally:
+            _conn_eio2.close()
+
+    # Behavioral proof: keep the EXACT SAME existing eio_out tree (do NOT delete!), clear EIO, and retry ->
+    # MUST fsync the full pending chain including new_parent_dir & preexisting_ancestor, clear marker & succeed!
+    assert eio_parent_new.is_dir() and (eio_out / ".bundles" / ".pending_ancestor_sync.json").is_file()
+    final_retry_synced: List[Path] = []
+
+    def _recording_fsync_dir(dir_path: Path, *, strict: bool = False) -> None:
+        final_retry_synced.append(Path(dir_path).resolve())
+        return orig_fsync_dir(dir_path, strict=strict)
+
+    wb_store._fsync_dir = _recording_fsync_dir
+    try:
+        fin_after_eio = comp.finalize_period_ui(
+            session_id="s-r5", workflow_name="r5-wf",
+            inputs={"primary_input": n_inv, "secondary_input_1": n_bnk},
+            out_dir=eio_out, period="2026-11",
+            expected_run_digest=prev_eio["run_digest"],
+            challenge_id=eio_cid, approval_token=eio_tok, approved_by="chief_tu",
+        )
+    finally:
+        wb_store._fsync_dir = orig_fsync_dir
     assert fin_after_eio["ok"] is True and verify_published_period_bundle(eio_out, fin_after_eio["period_close_receipt"])["ok"] is True
+    assert eio_parent_new.resolve() in final_retry_synced
+    assert tmp_path.resolve() in final_retry_synced
+    assert not (eio_out / ".bundles" / ".pending_ancestor_sync.json").exists()
 
     # =========================================================================
     # P0-2 (cont.): Mutating ANY rule/scar AFTER Holdout passed fails BOTH production confirm AND finalize!

@@ -1738,8 +1738,10 @@ def run_workflow(
                 bundle_files_json = json.dumps(bundle_files, sort_keys=True, ensure_ascii=False)
 
                 # Capture every newly created directory from `.bundles` up to and including the first
-                # pre-existing ancestor BEFORE mkdir so POSIX fsync(2) guarantees the full archive path
-                # is durable bottom-up BEFORE committing the SQLite period_close receipt!
+                # pre-existing ancestor BEFORE mkdir, AND merge any `.pending_ancestor_sync.json` left
+                # by a prior failed attempt so retries on an already-created tree NEVER skip syncing
+                # failed parent/ancestor directories before committing the SQLite period_close receipt!
+                pending_sync_marker = bundles_root / ".pending_ancestor_sync.json"
                 archive_sync_chain: List[Path] = []
                 cur_sync_dir = bundles_root
                 while True:
@@ -1750,13 +1752,37 @@ def run_workflow(
                     if parent_sync_dir == cur_sync_dir:
                         break
                     cur_sync_dir = parent_sync_dir
-                if out_path not in archive_sync_chain:
-                    archive_sync_chain.append(out_path)
+                for must_dir in (out_path, out_path.parent):
+                    if must_dir not in archive_sync_chain and must_dir != must_dir.parent:
+                        archive_sync_chain.append(must_dir)
+                if pending_sync_marker.is_file() and not pending_sync_marker.is_symlink():
+                    try:
+                        prior_sync_doc = json.loads(pending_sync_marker.read_text(encoding="utf-8"))
+                        prior_dirs = prior_sync_doc.get("dirs") if isinstance(prior_sync_doc, dict) else []
+                        if isinstance(prior_dirs, list):
+                            for raw_d in prior_dirs:
+                                pd = Path(str(raw_d))
+                                if pd not in archive_sync_chain:
+                                    archive_sync_chain.append(pd)
+                    except (OSError, ValueError) as marker_exc:
+                        raise OSError(f"ARCHIVE_DIR_FSYNC_FAILED: corrupted pending sync marker: {marker_exc}") from marker_exc
+                # Deduplicate & sort strictly deepest-first (bottom-up from `.bundles` to pre-existing ancestor)
+                seen_sync: Set[Path] = set()
+                ordered_sync_chain: List[Path] = []
+                for sd in sorted(archive_sync_chain, key=lambda p: len(p.parts), reverse=True):
+                    if sd not in seen_sync:
+                        seen_sync.add(sd)
+                        ordered_sync_chain.append(sd)
+                archive_sync_chain = ordered_sync_chain
 
                 out_path.mkdir(parents=True, exist_ok=True)
                 bundles_root.mkdir(parents=True, exist_ok=True)
                 if os.name == "posix":
                     os.chmod(bundles_root, 0o700)
+                _write_bytes_0600(
+                    pending_sync_marker,
+                    (json.dumps({"dirs": [str(p) for p in archive_sync_chain]}, indent=2) + "\n").encode("utf-8"),
+                )
 
                 stage_bundle_dir = bundles_root / f".stage_{pre_close_id}_{os.getpid()}_{secrets.token_hex(6)}"
                 stage_bundle_dir.mkdir(mode=0o700)
@@ -1778,6 +1804,9 @@ def run_workflow(
                         os.chmod(bundle_dest, 0o700)
                     for sync_dir in archive_sync_chain:
                         _fsync_dir(sync_dir, strict=True)
+                    if pending_sync_marker.exists():
+                        pending_sync_marker.unlink()
+                        _fsync_dir(bundles_root, strict=True)
 
                     # Write-Ahead Step 2: Atomic single-transaction challenge verification/consumption + period_close SQLite commit!
                     period_close_receipt = _record_period_close_receipt(

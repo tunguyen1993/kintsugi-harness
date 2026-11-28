@@ -100,7 +100,7 @@
     "src/kintsugi/workflow_base/intake.py": "7f7a133053cdc2053024dbbd4037573fe7bd56c99f015faa108f9c08cff34e51",
     "src/kintsugi/workflow_base/local_client.py": "11e0a111a41d758613bcd20696052badf383fcdfde9ea7c46103ed879a4eb5d5",
     "src/kintsugi/workflow_base/media_bridge.py": "c63f512cd684792d86eaeac023f260515c0393f5182a6040e7016a2a106aa47d",
-    "src/kintsugi/workflow_base/store.py": "0d91f4aaad754da13b3bb450d92252affa55086d5315dfc5f9dccb77192953e2",
+    "src/kintsugi/workflow_base/store.py": "6d6b650cf7982b8b856136dbf4f0da5db3a59f21318f0ad5299e973455e46c3d",
     "src/kintsugi/workflow_base/tabular_io.py": "02ea2b7fcc873b19018841c447fb5175ea8fed30cc04861c4fcd19c041c1a223",
     "src/kintsugi/workflow_base/vault.py": "215c4d3030d8a9c1d893c4f3365f1c7f44db1fe5df10b60ba51b17f4467342f0",
     "truth_gate.py": "6f8b51def184fb0bf6579e9b6c2b5b85bca4968e0ad7fa7b2169c027a7e50687"
