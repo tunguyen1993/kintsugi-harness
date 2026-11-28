@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kintsugi-harness"
-version = "3.1.1"
-description = "Kintsugi Harness v3.1.1 — Zero-dependency Rust & Python security guardrails, 7-Domain Typed Obligation Prover, 80-Entry Low-Tier Pitfall Lexicon (LT-001..LT-080), 9 Signature-Guarded Capsules, Cloud Sandbox CLI, DeliveryTelemetry/1, MCP Server, and KMI/1 Compression (Apache-2.0)."
+version = "3.2.0"
+description = "Kintsugi Harness v3.2.0 — Zero-dependency Rust & Python security guardrails, 7-Domain Typed Obligation Prover, 80-Entry Low-Tier Pitfall Lexicon (LT-001..LT-080), 9 Signature-Guarded Capsules, Cloud Sandbox CLI, DeliveryTelemetry/1, MCP Server, and KMI/1 Compression (Apache-2.0)."
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.9"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Adversarial regression suite for Kintsugi Harness — Cloud Sandbox Edition v3.1.1.
+"""Adversarial regression suite for Kintsugi Harness — Cloud Sandbox Edition v3.2.0.
 
 100% pure Python 3.9+ stdlib, zero external secrets, zero private host paths,
 and self-contained (synthetic manifests are generated dynamically from live repo files).
@@ -81,8 +81,8 @@ def _compute_bundle_manifest(
     fmap = {k: hashlib.sha256(v).hexdigest() for k, v in sorted(entries.items())}
     mdoc: Dict[str, Any] = {
         "schema": "KintsugiCloudSandboxManifest/1",
-        "version": "3.1.1",
-        "cloud_sandbox_edition_version": "3.1.1",
+        "version": "3.2.0",
+        "cloud_sandbox_edition_version": "3.2.0",
         "repo": "https://github.com/tunguyen1993/kintsugi-harness",
         "generated_utc": "2026-01-01T00:00:00Z",
         "capsules_count": len(caps),
@@ -145,7 +145,7 @@ def _build_synthetic_archive(
 def _build_flat_standalone_zip(
     out_path: Path,
     *,
-    prefix: str = "kintsugi-cloud-sandbox-v3.1.1",
+    prefix: str = "kintsugi-cloud-sandbox-v3.2.0",
     corrupt_file: str = "",
     extra_members: Sequence[Tuple[str, bytes]] = (),
 ) -> str:
@@ -212,7 +212,7 @@ class TestBootstrapSupplyChainAdversarial(unittest.TestCase):
             self.assertEqual(proc.returncode, 1)
             self.assertIn("UNTRUSTED_UPDATE_MANIFEST_PIN_REQUIRED", proc.stdout)
 
-        for bad_ref in ("main", "v3.1.1", "abcdef1"):
+        for bad_ref in ("main", "v3.2.0", "abcdef1"):
             with self.assertRaises(ValueError, msg=bad_ref) as ctx_s:
                 bootstrap_mod.install_or_update(
                     ref=bad_ref, dest=dest_pin, source_archive=tar_p,
@@ -403,10 +403,10 @@ class TestBootstrapSupplyChainAdversarial(unittest.TestCase):
 
         valid_dest = self.tmp / "valid_kintsugi_install"
         self.assertTrue(bootstrap_mod.install_or_update(ref="main", dest=valid_dest, source_archive=good_tar, expected_manifest_sha256=sha)["ok"])
-        self.assertTrue(bootstrap_mod.install_or_update(ref="v3.1.1", dest=valid_dest, source_archive=good_tar, expected_manifest_sha256=sha)["ok"])
+        self.assertTrue(bootstrap_mod.install_or_update(ref="v3.2.0", dest=valid_dest, source_archive=good_tar, expected_manifest_sha256=sha)["ok"])
         marker = json.loads((valid_dest / ".kintsugi_sandbox_install.json").read_text(encoding="utf-8"))
         self.assertEqual(marker["schema"], "KintsugiSandboxInstallMarker/1")
-        self.assertEqual(marker["ref"], "v3.1.1")
+        self.assertEqual(marker["ref"], "v3.2.0")
         self.assertEqual(marker["manifest_sha256"], sha)
         self.assertEqual([p.name for p in self.tmp.iterdir() if ".old." in p.name or ".failed." in p.name], [])
 
@@ -500,7 +500,7 @@ class TestBootstrapSupplyChainAdversarial(unittest.TestCase):
         self.assertEqual(res_unpinned["trust_mode"], "TOFU_UNPINNED_LOCAL_ARCHIVE")
 
         vm_standalone = bootstrap_mod.verify_manifest_tree(dest, src_root=dest, expected_manifest_sha256=sha, reject_extra_files=True)
-        self.assertEqual(vm_standalone["cloud_sandbox_edition_version"], "3.1.1")
+        self.assertEqual(vm_standalone["cloud_sandbox_edition_version"], "3.2.0")
 
         pycache = dest / "__pycache__"
         pycache.mkdir(exist_ok=True)
@@ -532,7 +532,7 @@ class TestBootstrapSupplyChainAdversarial(unittest.TestCase):
         self.assertEqual(security_io_mod.dlp_redact_output(safe_prose), safe_prose)
 
         vm_repo = bootstrap_mod.verify_manifest_tree(SANDBOX_DIR, src_root=REPO_ROOT)
-        self.assertEqual(vm_repo["cloud_sandbox_edition_version"], "3.1.1")
+        self.assertEqual(vm_repo["cloud_sandbox_edition_version"], "3.2.0")
 
     def test_12_v311_bootstrap_pin_self_sha_git_user_files_flat_zip_and_dir_fd(self) -> None:
         # (a) HIGH #4: security_io POSIX dir_fd enabled and atomic_write_bytes_secure overwrites cleanly
@@ -667,7 +667,7 @@ class TestBootstrapSupplyChainAdversarial(unittest.TestCase):
         self.assertIn("MANIFEST_HASH_MISMATCH", str(ctx_fb.exception))
 
         flat_ext = self.tmp / "flat_extra.zip"
-        _build_flat_standalone_zip(flat_ext, extra_members=[("kintsugi-cloud-sandbox-v3.1.1/injected.py", b"x=1\n")])
+        _build_flat_standalone_zip(flat_ext, extra_members=[("kintsugi-cloud-sandbox-v3.2.0/injected.py", b"x=1\n")])
         with self.assertRaises(ValueError) as ctx_fe:
             bootstrap_mod.install_or_update(ref="main", dest=self.tmp / "flat_ext_dest", source_archive=flat_ext)
         self.assertIn("MANIFEST_UNEXPECTED_EXTRA_FILES", str(ctx_fe.exception))
@@ -2546,7 +2546,7 @@ class TestScannerMatcherGateLedgerBriefAuditAdversarial(unittest.TestCase):
         empty_tel = self.tmp / "zero_byte_tel.json"
         empty_tel.write_bytes(b"")
         evo_valid = self.tmp / "valid_evo_for_empty_tel.json"
-        evo_valid.write_text('{"schema":"KintsugiCloudSandboxEvolution/1","version":"3.1.1","scars":[]}\n', encoding="utf-8")
+        evo_valid.write_text('{"schema":"KintsugiCloudSandboxEvolution/1","version":"3.2.0","scars":[]}\n', encoding="utf-8")
 
         with self.assertRaises(ValueError) as ctx_t1:
             telemetry_mod.load_frozen_ids_strict(empty_tel)

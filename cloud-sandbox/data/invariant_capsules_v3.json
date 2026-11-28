@@ -1,6 +1,6 @@
 {
   "schema": "KintsugiInvariantCapsules/3",
-  "edition": "Kintsugi-v3.1.1-Cloud-Sandbox-Edition",
+  "edition": "Kintsugi-v3.2.0-Cloud-Sandbox-Edition",
   "source_commit": "395c41d",
   "signature_guarded": true,
   "universal_truth_gate": {

@@ -861,6 +861,7 @@ class KintsugiMCPServer:
         attestation_authority: Optional[Any] = None,
         authority_key_file: Optional[Union[str, Path]] = None,
         workspace_root: Optional[Union[str, Path]] = None,
+        workflows_root: Optional[Union[str, Path]] = None,
         owner_public_key_path: Optional[Union[str, Path]] = None,
         owner_public_key_hex: Optional[str] = None,
     ) -> None:
@@ -871,10 +872,22 @@ class KintsugiMCPServer:
         self._session_hit_telemetry: Dict[str, int] = {}
         self._attestation_authority: Optional[Any] = None
         self._authority_key_file: Optional[Path] = None
-        self._owner_public_key_path: Optional[Path] = (
-            Path(owner_public_key_path) if owner_public_key_path is not None else None
+        env_wf_root = os.environ.get("KINTSUGI_WORKFLOWS_ROOT", "").strip()
+        self._workflows_root: Optional[Path] = (
+            Path(workflows_root).resolve()
+            if workflows_root is not None
+            else (Path(env_wf_root).resolve() if env_wf_root else None)
         )
-        self._owner_public_key_hex: Optional[str] = str(owner_public_key_hex or "").strip() or None
+        env_pub_path = os.environ.get("KINTSUGI_OWNER_PUBLIC_KEY_FILE", "").strip()
+        env_pub_hex = os.environ.get("KINTSUGI_OWNER_PUBLIC_KEY_HEX", "").strip()
+        self._owner_public_key_path: Optional[Path] = (
+            Path(owner_public_key_path).resolve()
+            if owner_public_key_path is not None
+            else (Path(env_pub_path).resolve() if env_pub_path else None)
+        )
+        self._owner_public_key_hex: Optional[str] = (
+            str(owner_public_key_hex or "").strip() or env_pub_hex or None
+        )
 
         if attestation_authority is not None and authority_key_file is not None:
             raise ValueError(
@@ -1457,7 +1470,33 @@ class KintsugiMCPServer:
             )
             from kintsugi.workflow_base.store import run_workflow, verify_holdout_period
 
-            wf_root = Path(str(args.get("workflows_root") or "workflows")).resolve()
+            if self._workflows_root is not None:
+                raw_req_root = args.get("workflows_root")
+                if raw_req_root is not None and str(raw_req_root).strip():
+                    req_root = Path(str(raw_req_root)).resolve()
+                    if req_root != self._workflows_root:
+                        raise PermissionError(
+                            "MCP_CALLER_CANNOT_OVERRIDE_WORKFLOWS_ROOT: workflows_root is pinned at MCP server startup."
+                        )
+                wf_root = self._workflows_root
+            else:
+                wf_root = Path(str(args.get("workflows_root") or "workflows")).resolve()
+
+            env_pub_path_live = os.environ.get("KINTSUGI_OWNER_PUBLIC_KEY_FILE", "").strip()
+            env_pub_hex_live = os.environ.get("KINTSUGI_OWNER_PUBLIC_KEY_HEX", "").strip()
+            eff_pub_path = self._owner_public_key_path or (
+                Path(env_pub_path_live).resolve() if env_pub_path_live else None
+            )
+            eff_pub_hex = self._owner_public_key_hex or (env_pub_hex_live or None)
+            has_pinned_pubkey = (eff_pub_path is not None) or bool(eff_pub_hex)
+
+            def _require_mcp_trust_anchor() -> None:
+                if not has_pinned_pubkey and self._workflows_root is None:
+                    raise PermissionError(
+                        "MCP_TRUST_ANCHOR_REQUIRED: default MCP server refuses caller-supplied workflows_root "
+                        "as an Ed25519 verification trust anchor; pin --owner-public-key / "
+                        "KINTSUGI_OWNER_PUBLIC_KEY_FILE and/or --workflows-root / KINTSUGI_WORKFLOWS_ROOT at MCP startup."
+                    )
             if name == "kintsugi_workflow_intake_guide":
                 return workflow_onboarding_guide(
                     industry=str(args.get("industry") or "general"),
@@ -1500,8 +1539,9 @@ class KintsugiMCPServer:
                     if args.get(forbidden_k) not in (None, ""):
                         raise PermissionError(
                             "MCP_CALLER_CANNOT_OVERRIDE_OWNER_PUBLIC_KEY: owner verification key must be pinned "
-                            "at MCP server startup, KINTSUGI_OWNER_PUBLIC_KEY_FILE, or vault/owner_approval.pub."
+                            "at MCP server startup, KINTSUGI_OWNER_PUBLIC_KEY_FILE, or startup-pinned workflows_root."
                         )
+                _require_mcp_trust_anchor()
                 return confirm_and_package_blueprint(
                     wf_root,
                     str(args["name"]),
@@ -1511,8 +1551,8 @@ class KintsugiMCPServer:
                     approved_by=str(args.get("approved_by") or ""),
                     challenge_id=str(args.get("challenge_id") or ""),
                     approval_token=str(args.get("approval_token") or ""),
-                    owner_public_key_path=self._owner_public_key_path,
-                    owner_public_key_hex=self._owner_public_key_hex,
+                    owner_public_key_path=eff_pub_path,
+                    owner_public_key_hex=eff_pub_hex,
                     package=bool(args.get("package", True)),
                     out_zip=Path(str(args["out_zip"])) if args.get("out_zip") else None,
                     sanitize_for_chat=True,
@@ -1522,16 +1562,17 @@ class KintsugiMCPServer:
                     if args.get(forbidden_k) not in (None, ""):
                         raise PermissionError(
                             "MCP_CALLER_CANNOT_OVERRIDE_OWNER_PUBLIC_KEY: owner verification key must be pinned "
-                            "at MCP server startup, KINTSUGI_OWNER_PUBLIC_KEY_FILE, or vault/owner_approval.pub."
+                            "at MCP server startup, KINTSUGI_OWNER_PUBLIC_KEY_FILE, or startup-pinned workflows_root."
                         )
                 inp_raw = args.get("inputs") or {}
                 if not isinstance(inp_raw, dict) or not inp_raw:
                     raise ValueError("INVALID_INPUTS: expected non-empty map of source_name -> file_path")
                 inp_paths = {str(k): Path(str(v)) for k, v in inp_raw.items()}
-                pub_path = self._owner_public_key_path
-                pub_hex = self._owner_public_key_hex
+                pub_path = eff_pub_path
+                pub_hex = eff_pub_hex
                 raw_oracle = args.get("holdout_oracle_envelope")
                 if args.get("holdout_expected_file") or raw_oracle is not None:
+                    _require_mcp_trust_anchor()
                     if raw_oracle is None or (isinstance(raw_oracle, str) and not raw_oracle.strip()):
                         raise PermissionError(
                             "HOLDOUT_ORACLE_SEAL_REQUIRED: owner-signed `holdout_oracle_envelope` is mandatory "
@@ -1565,6 +1606,9 @@ class KintsugiMCPServer:
                         expected_matched_secondary_pairs=args.get("expected_matched_secondary_pairs"),
                         sanitize_for_chat=True,
                     )
+                req_run_mode = str(args.get("run_mode") or "preview").strip().lower()
+                if req_run_mode == "finalize":
+                    _require_mcp_trust_anchor()
                 return run_workflow(
                     wf_root,
                     str(args["name"]),
@@ -1829,4 +1873,19 @@ class KintsugiMCPServer:
 
 
 if __name__ == "__main__":
-    KintsugiMCPServer().serve_stdio()
+    import argparse as _argparse
+
+    _p = _argparse.ArgumentParser(description="Kintsugi stdio MCP server")
+    _p.add_argument("--ledger", default=".kintsugi/scars.json")
+    _p.add_argument("--profile", default="default")
+    _p.add_argument("--workflows-root", default=None)
+    _p.add_argument("--owner-public-key", default=None)
+    _p.add_argument("--owner-public-key-hex", default=None)
+    _ns = _p.parse_args()
+    KintsugiMCPServer(
+        _ns.ledger,
+        profile=_ns.profile,
+        workflows_root=_ns.workflows_root,
+        owner_public_key_path=_ns.owner_public_key,
+        owner_public_key_hex=_ns.owner_public_key_hex,
+    ).serve_stdio()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Kintsugi Harness v3.1.1 — Cloud Sandbox Edition (Zero-Dependency Cloud Sandbox CLI).
+"""Kintsugi Harness v3.2.0 — Cloud Sandbox Edition (Zero-Dependency Cloud Sandbox CLI).
 
 Self-contained pure-Python stdlib orchestrator built for cloud sandboxes and coding-agent
 containers (zero external pip installs, zero Rust toolchain, zero secrets, zero host paths).
@@ -732,7 +732,7 @@ def verify_delivery(
 
 
 # ---------------------------------------------------------------------------
-# End-to-End Self-Test Suite (v3.1.1)
+# End-to-End Self-Test Suite (v3.2.0)
 # ---------------------------------------------------------------------------
 
 
@@ -983,7 +983,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="kintsugi_sandbox.py", description=EDITION_NAME)
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("boot", help="Quick readiness & self-check")
-    sub.add_parser("self-test", help="Run full v3.1.1 test suite")
+    sub.add_parser("self-test", help="Run full v3.2.0 test suite")
     sub.add_parser("verify-manifest", help="Fail-closed SHA-256 manifest check").add_argument("--expected-sha256", default="")
 
     p_u = sub.add_parser("update", help="Self-update with SHA-256 verification")

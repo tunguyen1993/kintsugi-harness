@@ -1073,8 +1073,8 @@ def test_zero_cli_mcp_workflow_profile_fail_closed_intake_and_exact_scaling(tmp_
     from kintsugi.mcp_server import KintsugiMCPServer
 
     scars = tmp_path / "scars.json"
-    srv = KintsugiMCPServer(scars, profile="workflow")
     wf_root = tmp_path / "private_workflows"
+    srv = KintsugiMCPServer(scars, profile="workflow", workflows_root=wf_root)
 
     # Profile surface check (backward compat preserved + workflow=5, full=31)
     assert len(srv.active_tools()) == 5
@@ -1304,7 +1304,7 @@ def test_round3_p0_p1_security_privacy_integrity_and_math_regressions(tmp_path: 
 
     # 5. MCP confirm MUST reject missing digest, private learned mappings excluded from ZIP, manifest SHA-256 valid, private_vault.0600.json excluded, unconfirmed workflow blocked!
     hist = _create_historical_oct_folder(tmp_path / "hist_r3")
-    srv = KintsugiMCPServer(tmp_path / "scars.json", profile="workflow")
+    srv = KintsugiMCPServer(tmp_path / "scars.json", profile="workflow", workflows_root=wf_root)
     r_in = json.loads(srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
         "name": "kintsugi_workflow_intake_check",
         "arguments": {"name": "vat-r3", "folder": str(hist), "domain": "accounting", "scale_money": True, "workflows_root": str(wf_root)},
@@ -3437,6 +3437,78 @@ def test_v32_round5_chatgpt_dot_all_p0_p1_closure(tmp_path: Path) -> None:
             owner_public_key_hex=atk_inject_signer.public_key_hex,
         )
 
+    # 2c. Default unpinned MCP server MUST reject attacker-supplied workflows_root trust anchor (ChatGPT Dot P0)!
+    srv_unpinned = KintsugiMCPServer(tmp_path / "scars_unpinned.json", profile="workflow")
+    atk_root = tmp_path / "attacker_wf_root"
+    _provision_test_owner(tmp_path, atk_root, "r5-wf")  # installs attacker's vault/owner_approval.pub under atk_root
+    for req_id, tool_name, tool_args in (
+        (
+            21,
+            "kintsugi_workflow_confirm",
+            {
+                "name": "r5-wf",
+                "approved": True,
+                "expected_blueprint_sha256": "0" * 64,
+                "export_mode": "production",
+                "approved_by": "chief_tu",
+                "challenge_id": "CHG-ATK",
+                "approval_token": "00" * 64,
+                "workflows_root": str(atk_root),
+            },
+        ),
+        (
+            22,
+            "kintsugi_workflow_run",
+            {
+                "name": "r5-wf",
+                "inputs": {"primary_input": str(n_inv), "secondary_input_1": str(n_bnk)},
+                "out_dir": str(tmp_path / "atk_ho_out"),
+                "period": "2026-11",
+                "holdout_expected_file": str(n_gld),
+                "holdout_oracle_envelope": {"manifest": {}, "signature": "00" * 64},
+                "workflows_root": str(atk_root),
+            },
+        ),
+        (
+            23,
+            "kintsugi_workflow_run",
+            {
+                "name": "r5-wf",
+                "inputs": {"primary_input": str(n_inv), "secondary_input_1": str(n_bnk)},
+                "out_dir": str(tmp_path / "atk_fin_out"),
+                "period": "2026-11",
+                "run_mode": "finalize",
+                "expected_run_digest": "0" * 64,
+                "challenge_id": "CHG-ATK",
+                "approval_token": "00" * 64,
+                "approved_by": "chief_tu",
+                "workflows_root": str(atk_root),
+            },
+        ),
+    ):
+        resp_unp = srv_unpinned.handle_request(
+            {"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": tool_name, "arguments": tool_args}}
+        )
+        assert resp_unp["result"]["isError"] is True
+        assert "MCP_TRUST_ANCHOR_REQUIRED" in resp_unp["result"]["content"][0]["text"]
+
+    # Root-pinned MCP server MUST reject caller attempts to override workflows_root!
+    srv_root_pinned = KintsugiMCPServer(tmp_path / "scars_rp.json", profile="workflow", workflows_root=wf_r5)
+    resp_ov = srv_root_pinned.handle_request({
+        "jsonrpc": "2.0", "id": 24, "method": "tools/call",
+        "params": {
+            "name": "kintsugi_workflow_confirm",
+            "arguments": {
+                "name": "r5-wf", "approved": True, "expected_blueprint_sha256": "0" * 64,
+                "export_mode": "staging_replay", "approved_by": "chief_tu",
+                "challenge_id": "CHG-ATK", "approval_token": "00" * 64,
+                "workflows_root": str(atk_root),
+            },
+        },
+    })
+    assert resp_ov["result"]["isError"] is True
+    assert "MCP_CALLER_CANNOT_OVERRIDE_WORKFLOWS_ROOT" in resp_ov["result"]["content"][0]["text"]
+
     # 3. Forged oracle signature (zeroed sig AND valid Ed25519 sig from wrong attacker key!) MUST fail closed!
     valid_oracle_nov = _seal_test_holdout_oracle(
         signer_r5,
@@ -3721,6 +3793,85 @@ def test_v32_round5_chatgpt_dot_all_p0_p1_closure(tmp_path: Path) -> None:
     chk_no_arch = verify_published_period_bundle(reclose_out, fin_re["period_close_receipt"])
     assert chk_no_arch["ok"] is False
     assert any("ARCHIVE_MISSING_OR_DELETED" in e for e in chk_no_arch["errors"])
+
+    # ChatGPT Dot P1-1: Overriding runtime locale_number_format at finalize MUST fail closed (EFFECTIVE_RULES_DRIFT_FROM_HOLDOUT)!
+    with pytest.raises(RuntimeError, match="EFFECTIVE_RULES_DRIFT_FROM_HOLDOUT"):
+        run_workflow(
+            wf_r5, "r5-wf",
+            inputs={"primary_input": n_inv, "secondary_input_1": n_bnk},
+            out_dir=tmp_path / "fin_locale_drift",
+            period="2026-11",
+            locale_number_format="vn_eu",
+            run_mode="finalize",
+            expected_run_digest=prev_re["run_digest"],
+            challenge_id="CHG-LOC",
+            approval_token="0" * 128,
+            approved_by="chief_tu",
+            owner_public_key_path=pub_r5,
+        )
+
+    # ChatGPT Dot P1-2: Fault-injection on archive directory fsync MUST fail closed BEFORE SQLite commit & MUST NOT consume challenge!
+    import errno as _errno_r5
+    import sqlite3 as _sqlite3_r5
+    reo_chg2 = r5_led.issue_challenge(
+        workflow="r5-wf", scope="period_reopen", target_digest=fin_re["run_digest"], period="2026-11", export_mode="reopen"
+    )
+    assert r5_led.reopen_closed_period(
+        workflow="r5-wf", period="2026-11", reason="Prep fsync EIO fault-injection test",
+        approved_by="chief_tu", challenge_id=reo_chg2["challenge_id"],
+        approval_token=signer_r5.sign_challenge(reo_chg2, approved_by="chief_tu"),
+    )["ok"] is True
+    assert r5_led.get_active_period_close("r5-wf", "2026-11") is None
+
+    prev_eio = comp.preview_period_ui(
+        session_id="s-r5", workflow_name="r5-wf",
+        inputs={"primary_input": n_inv, "secondary_input_1": n_bnk},
+        out_dir=tmp_path / "prev_eio", period="2026-11",
+    )
+    eio_cid = prev_eio["challenge"]["challenge_id"]
+    eio_tok = signer_r5.sign_challenge(prev_eio["challenge"], approved_by="chief_tu")
+    eio_out = tmp_path / "fin_eio_out"
+    orig_fsync_dir = wb_store._fsync_dir
+
+    def _failing_fsync_dir(dir_path: Path, *, strict: bool = False) -> None:
+        if strict:
+            raise OSError(_errno_r5.EIO, f"ARCHIVE_DIR_FSYNC_FAILED: simulated EIO on {Path(dir_path).name}")
+        return orig_fsync_dir(dir_path, strict=strict)
+
+    wb_store._fsync_dir = _failing_fsync_dir
+    try:
+        with pytest.raises(OSError, match="ARCHIVE_DIR_FSYNC_FAILED"):
+            comp.finalize_period_ui(
+                session_id="s-r5", workflow_name="r5-wf",
+                inputs={"primary_input": n_inv, "secondary_input_1": n_bnk},
+                out_dir=eio_out, period="2026-11",
+                expected_run_digest=prev_eio["run_digest"],
+                challenge_id=eio_cid, approval_token=eio_tok, approved_by="chief_tu",
+            )
+    finally:
+        wb_store._fsync_dir = orig_fsync_dir
+
+    # Confirm ZERO SQLite receipt committed, challenge STILL unconsumed (consumed_utc == ''), and no orphan bundle left!
+    assert r5_led.get_active_period_close("r5-wf", "2026-11") is None
+    _conn_eio = _sqlite3_r5.connect(str(wf_r5 / "r5-wf" / "vault" / "approvals.sqlite"))
+    try:
+        _row_eio = _conn_eio.execute(
+            "SELECT consumed_utc, consumed_by FROM approval_challenges WHERE challenge_id = ?",
+            (eio_cid,),
+        ).fetchone()
+        assert _row_eio is not None and _row_eio[0] == "" and _row_eio[1] == ""
+    finally:
+        _conn_eio.close()
+    assert not any((eio_out / ".bundles").glob("CLS-*")) if (eio_out / ".bundles").exists() else True
+    # Behavioral proof: after transient I/O error clears, the exact unconsumed challenge still succeeds cleanly!
+    fin_after_eio = comp.finalize_period_ui(
+        session_id="s-r5", workflow_name="r5-wf",
+        inputs={"primary_input": n_inv, "secondary_input_1": n_bnk},
+        out_dir=eio_out, period="2026-11",
+        expected_run_digest=prev_eio["run_digest"],
+        challenge_id=eio_cid, approval_token=eio_tok, approved_by="chief_tu",
+    )
+    assert fin_after_eio["ok"] is True and verify_published_period_bundle(eio_out, fin_after_eio["period_close_receipt"])["ok"] is True
 
     # =========================================================================
     # P0-2 (cont.): Mutating ANY rule/scar AFTER Holdout passed fails BOTH production confirm AND finalize!

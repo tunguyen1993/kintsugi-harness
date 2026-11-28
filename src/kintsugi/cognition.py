@@ -750,7 +750,7 @@ class CognitiveMemoryManager:
             bytes_fetched = 0
             if fetch_live_github:
                 try:
-                    req = urllib.request.Request(src["url"], headers={"User-Agent": "kintsugi-collector/3.1.1"})
+                    req = urllib.request.Request(src["url"], headers={"User-Agent": "kintsugi-collector/3.2.0"})
                     with urllib.request.urlopen(req, timeout=8) as resp:
                         content = resp.read().decode("utf-8", errors="replace")
                         bytes_fetched = len(content)

@@ -222,17 +222,22 @@ def _resolve_workflow_dir(root: Path, name: str) -> Path:
     return wf_dir
 
 
-def _fsync_dir(dir_path: Path) -> None:
-    """Best-effort POSIX directory fsync to make atomic renames crash-safe."""
+def _fsync_dir(dir_path: Path, *, strict: bool = False) -> None:
+    """POSIX directory fsync to make atomic renames crash-safe; fails closed when strict=True."""
     if os.name != "posix":
         return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     try:
-        fd = os.open(str(dir_path), os.O_RDONLY)
-    except OSError:
+        fd = os.open(str(dir_path), flags)
+    except OSError as exc:
+        if strict:
+            raise OSError(f"ARCHIVE_DIR_FSYNC_FAILED: open({Path(dir_path).name}): {exc}") from exc
         return
     try:
         os.fsync(fd)
-    except OSError:
+    except OSError as exc:
+        if strict:
+            raise OSError(f"ARCHIVE_DIR_FSYNC_FAILED: fsync({Path(dir_path).name}): {exc}") from exc
         return
     finally:
         os.close(fd)
@@ -249,6 +254,7 @@ def compute_effective_rules_sha256(
     wf_dir: Path,
     *,
     overrides: Optional[Dict[str, Any]] = None,
+    effective_locale: Optional[str] = None,
 ) -> str:
     """Compute canonical SHA-256 over the exact executed runtime configuration of `wf_dir`.
 
@@ -262,7 +268,7 @@ def compute_effective_rules_sha256(
       - `vault/private_mapping_rules.json`
       - `vault/private_business_scars.json`
       - `checks/truth_gate.json` (excluding ephemeral `allow_pending_review`)
-      - `locale_number_format` and `timezone_offset_hours` from `workflow.json`
+      - resolved `locale_number_format` (honoring any runtime override) and `timezone_offset_hours`
     """
     wf_path = Path(wf_dir)
     ov = overrides or {}
@@ -280,9 +286,10 @@ def compute_effective_rules_sha256(
         if isinstance(raw_truth, dict)
         else {}
     )
+    resolved_locale = str(effective_locale or meta.get("locale_number_format") or "auto").strip().lower()
     canonical = {
         "schema_version": "1.0",
-        "locale_number_format": str(meta.get("locale_number_format") or "auto").strip().lower(),
+        "locale_number_format": resolved_locale,
         "timezone_offset_hours": int(meta.get("timezone_offset_hours", 7)),
         "inputs_schema": _get("inputs_schema.json", wf_path / "inputs_schema.json", {}),
         "privacy_policy": _get("privacy_policy.json", wf_path / "privacy_policy.json", {}),
@@ -954,7 +961,8 @@ def run_workflow(
 
     meta = _read_json(wf_dir / "workflow.json", {})
     conf_sha = str(meta.get("confirmed_blueprint_sha256") or "")
-    live_rules_sha = compute_effective_rules_sha256(wf_dir)
+    eff_locale = str(locale_number_format or meta.get("locale_number_format") or "auto").strip().lower()
+    live_rules_sha = compute_effective_rules_sha256(wf_dir, effective_locale=eff_locale)
 
     # Fail-closed guard: discovery workflows MUST be confirmed AND backed by a valid SQLite approval receipt!
     draft_bp_path = _find_draft_blueprint_path(wf_dir)
@@ -1721,16 +1729,16 @@ def run_workflow(
                 committed_sqlite = False
                 moved_bundle = False
                 try:
-                    # Write-Ahead Step 1: write + fsync every file in staged bundle dir, then atomically publish `.bundles/<close_id>` BEFORE SQLite commit!
+                    # Write-Ahead Step 1: write + fsync every file in staged bundle dir, then atomically publish `.bundles/<close_id>` BEFORE SQLite commit (fail-closed on dir fsync I/O failure!)
                     for fname, fbytes in sorted(bundle_payloads.items()):
                         _write_bytes_0600(stage_bundle_dir / fname, fbytes)
                     _write_bytes_0600(stage_bundle_dir / "publication_manifest.json", pub_manifest_bytes)
-                    _fsync_dir(stage_bundle_dir)
+                    _fsync_dir(stage_bundle_dir, strict=True)
                     os.rename(stage_bundle_dir, bundle_dest)
                     moved_bundle = True
                     if os.name == "posix":
                         os.chmod(bundle_dest, 0o700)
-                    _fsync_dir(bundles_root)
+                    _fsync_dir(bundles_root, strict=True)
 
                     # Write-Ahead Step 2: Atomic single-transaction challenge verification/consumption + period_close SQLite commit!
                     period_close_receipt = _record_period_close_receipt(
@@ -2806,6 +2814,8 @@ def verify_published_period_bundle(out_dir: Path, close_record: Dict[str, Any]) 
             errors.extend(f"ARCHIVE:{e}" for e in b_errs)
         else:
             errors.append(f"ARCHIVE_MISSING_OR_DELETED:{auth_archive_dir.name}")
+    else:
+        errors.append("ARCHIVE_MISSING_OR_DELETED:UNSPECIFIED")
 
     ok = (
         not errors
@@ -3028,7 +3038,8 @@ def verify_holdout_period(
     oracle_env = _load_holdout_oracle_envelope(holdout_oracle_envelope, sanitize_for_chat=sanitize_for_chat)
 
     bp_sha = str(meta.get("confirmed_blueprint_sha256") or "")
-    eff_rules_sha = compute_effective_rules_sha256(wf_dir)
+    eff_locale = str(locale_number_format or meta.get("locale_number_format") or "auto").strip().lower()
+    eff_rules_sha = compute_effective_rules_sha256(wf_dir, effective_locale=eff_locale)
     ledger = _open_verify_ledger(
         wf_dir / "vault" / "approvals.sqlite",
         owner_public_key_path=owner_public_key_path,

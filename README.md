@@ -1,4 +1,4 @@
-# Kintsugi Harness (`v3.1.1`)
+# Kintsugi Harness (`v3.2.0`)
 
 [![CI](https://github.com/tunguyen1993/kintsugi-harness/actions/workflows/ci-and-arena-verification.yml/badge.svg)](https://github.com/tunguyen1993/kintsugi-harness/actions/workflows/ci-and-arena-verification.yml)
 [![crates.io](https://img.shields.io/crates/v/kintsugi-harness.svg)](https://crates.io/crates/kintsugi-harness)
@@ -13,7 +13,7 @@
 
 Designed for **OpenAI Codex CLI**, **Claude Code**, **Cursor**, **Windsurf**, **Cline**, and **Zed**.
 
-![Kintsugi Harness v3.1.1 Real Terminal Output](assets/demo-terminal.svg)
+![Kintsugi Harness v3.2.0 Real Terminal Output](assets/demo-terminal.svg)
 
 ---
 
@@ -26,7 +26,7 @@ Kintsugi Harness replaces advisory-only prompts with deterministic, zero-depende
 - **Native Rust Engine (`kintsugi-rs`, `std`-only, `MSRV 1.75.0`):** Sub-millisecond pre-tool security scanning (`~16.2 µs/call` across 36 built-in rules on Apple Silicon), staged git-diff hunk filtering, and fail-closed `PreToolUse` hook evaluation.
 - **7-Domain Typed Obligation Prover:** Emits explicit 4-way static verdicts (`PROVEN` | `VIOLATED` | `UNKNOWN` | `UNSUPPORTED`) with `0` false `PROVEN` verdicts on the repository's negative test corpus.
 - **Built-In MCP Server (`kintsugi mcp`):** Zero-dependency JSON-RPC 2.0 `stdio` server exposing static scanning, context-aware file reading, pitfall lexicon lookup, delivery telemetry, and context compaction over standard MCP.
-- **Standalone Cloud Sandbox Edition (`cloud-sandbox/` · `v3.1.1`):** Pure Python `3.9+` stdlib CLI for ephemeral or restricted cloud coding sandboxes with pinned SHA-256 GitHub self-update, 2-process OS subprocess IPC Truth Gate, fail-closed AST+regex scanning, exact rational `Fraction` financial checks, and read-only transaction policy guards.
+- **Standalone Cloud Sandbox Edition (`cloud-sandbox/` · `v3.2.0`):** Pure Python `3.9+` stdlib CLI for ephemeral or restricted cloud coding sandboxes with pinned SHA-256 GitHub self-update, 2-process OS subprocess IPC Truth Gate, fail-closed AST+regex scanning, exact rational `Fraction` financial checks, and read-only transaction policy guards.
 - **Zero-CLI Multi-Industry Workflow Base (`workflow_base v3.2.0`, `--profile workflow` / [`docs/WORKFLOW_BASE_GUIDE.md`](docs/WORKFLOW_BASE_GUIDE.md)):** Production book-closing workflow engine for **accounting, audit, HR/payroll, sales, operations, legal, and CEO reporting** completely via natural-language chat (zero CLI commands for end-users, 100% Python `3.9+` stdlib). Features fail-closed missing-data intake checks, pure-stdlib **Ed25519 asymmetric owner-signing split** (`OwnerApprovalSigner` private key isolated outside workflow dirs vs public-key-only `ApprovalLedger` & `LocalWorkflowCompanion` verifier), 3-tier release ladder (`staging_replay` -> **owner-sealed blind cross-period Holdout oracle** -> `production` / `unverified_template_only`), mandatory `preview` human pause -> external Ed25519-signed `finalize` period-close locking with all-file `publication_manifest.json` bundle verification & `reopen` audit receipts, Vietnamese Unicode folding + `n:1`/`1:n`/multi-currency exact `Decimal` matching, live Excel `=SUM(...)` acceptance verification, server-trusted offline pure-stdlib PDF + Apple Vision/Tesseract OCR staging with immutable baseline digest & Ed25519-verified human sign-off, strict 5-tool MCP `--profile workflow` enforcement, and DLP-audited shareable `.kintsugi-workflow.zip` packaging.
 - **Domain-Partitioned `KMI/1` Context Compression:** Compiles verbose security rules into compact `<12`-token symbolic headers expanded Just-In-Time only when a rule fires.
 
@@ -52,7 +52,7 @@ Every tagged release ships zero-dependency `kintsugi-rs` binaries (`~1.0 MiB` co
 
 ```bash
 # Example for macOS Apple Silicon (replace target with x86_64-unknown-linux-gnu or aarch64-unknown-linux-gnu on Linux)
-TAG="v3.1.1"
+TAG="v3.2.0"
 TARGET="aarch64-apple-darwin"
 curl -fsSLO "https://github.com/tunguyen1993/kintsugi-harness/releases/download/${TAG}/kintsugi-rs-${TAG}-${TARGET}.tar.gz"
 curl -fsSLO "https://github.com/tunguyen1993/kintsugi-harness/releases/download/${TAG}/SHA256SUMS.txt"
@@ -179,7 +179,7 @@ Kintsugi ships a composite action ([`action.yml`](action.yml)) and can run direc
 
 ---
 
-## 3. Zero-Dependency Cloud Sandbox Edition (`cloud-sandbox/` · `v3.1.1`)
+## 3. Zero-Dependency Cloud Sandbox Edition (`cloud-sandbox/` · `v3.2.0`)
 
 For ephemeral or restricted cloud coding sandboxes with only Python `3.9+` stdlib (no Rust toolchain, no `pip` network access), `cloud-sandbox/` provides a self-contained, hardened edition:
 
@@ -262,7 +262,7 @@ All benchmark scripts and measured outputs are committed in [`benchmarks/`](benc
 
 ### Real-World OSS Head-to-Head Benchmark ([`benchmarks/real_world_oss_benchmark_v3.json`](benchmarks/real_world_oss_benchmark_v3.json))
 
-Measured end-to-end subprocess wall-clock latency (median of 5 runs after 1 warmup) and child Peak RSS (`os.wait4`) on Apple Silicon (`arm64`, macOS) comparing **`kintsugi-rs 3.1.1`** (`2.02 MiB` static binary, `0` runtime deps) against **`ruff 0.17.6`** (`21.22 MiB`, `--select S --no-cache`) and **`bandit 1.9.4`** (`52.77 MiB` venv, `-r -q -ll`):
+Measured end-to-end subprocess wall-clock latency (median of 5 runs after 1 warmup) and child Peak RSS (`os.wait4`) on Apple Silicon (`arm64`, macOS) comparing **`kintsugi-rs 3.2.0`** (`2.02 MiB` static binary, `0` runtime deps) against **`ruff 0.17.6`** (`21.22 MiB`, `--select S --no-cache`) and **`bandit 1.9.4`** (`52.77 MiB` venv, `-r -q -ll`):
 
 | Target Repo (Pinned Commit) | Files / LOC | `kintsugi-rs scan` (`HIGH+`) | `kintsugi-rs s3-audit` | `ruff --select S` | `bandit -ll` | Speedup vs Bandit |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |

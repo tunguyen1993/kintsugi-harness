@@ -102,6 +102,7 @@ kintsugi workflow confirm vat-thang-custom \
 
 # Seal independent Holdout oracle & verify cross-period Holdout (e.g. 2026-11)
 kintsugi workflow seal-holdout vat-thang-custom \
+  --root ./my_private_workflows \
   --period 2026-11 \
   --input hoa_don_thang_10=./nov_inputs/hoa_don_thang_11.xml \
   --input sao_ke_ngan_hang=./nov_inputs/sao_ke_thang_11.csv \

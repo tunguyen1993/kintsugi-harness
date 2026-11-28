@@ -1,4 +1,4 @@
-# KINTSUGI HARNESS v3.1.1 — CLOUD SANDBOX EDITION (`9` Capsules · `80` Pitfalls · `16` Canaries)
+# KINTSUGI HARNESS v3.2.0 — CLOUD SANDBOX EDITION (`9` Capsules · `80` Pitfalls · `16` Canaries)
 
 > **Runtime:** Ephemeral Cloud Sandbox / AI coding container (pure Python 3.9+ stdlib, zero pip installs, zero Rust toolchain). Fail-Closed DLP: 0 secrets, 0 personal wallets, 0 private LAN IPs, 0 host paths, 0 cookies/PII.
 >
@@ -35,7 +35,7 @@
 
 ---
 
-## 3. Dual-Pincer Harness v3.1.1 (`brief` + `verify-delivery` + `DeliveryTelemetry/1`)
+## 3. Dual-Pincer Harness v3.2.0 (`brief` + `verify-delivery` + `DeliveryTelemetry/1`)
 
 ### Pincer 1 — Pre-Read JIT Brief (`< 500` compact tokens + `envelope_id`)
 `python3 -B /tmp/kintsugi_sandbox/kintsugi_sandbox.py brief [file] --task "<summary>" --lang auto --state-dir /tmp/kintsugi_sandbox_state --mark-included`

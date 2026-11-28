@@ -2,6 +2,25 @@
 
 All notable changes to `kintsugi-harness` are documented in this file.
 
+## [3.2.0] - 2026-11-28
+
+### Added & Hardened — Zero-CLI Production Book-Closing Workflow Base (`workflow_base v3.2.0`)
+- **Pure-Python Stdlib RFC 8032 Ed25519 Privilege Separation (`approval_ledger.py`, `mcp_server.py`, `cli.py`, `cli_cmds.py`):**
+  - Replaced shared-secret verification with pure-Python `3.9+` stdlib RFC 8032 Ed25519 (`ed25519_keygen`, `ed25519_sign`, `ed25519_verify`, verified against RFC 8032 Vectors 1–3 with `S < L` malleability and small-order key rejection).
+  - Split `OwnerApprovalSigner` (`0600` private seed strictly outside `workflows_root/vault`, enforced by `provision_owner_keypair` / `PRIVATE_KEY_MUST_BE_OUTSIDE_VAULT`) from verify-only `ApprovalLedger` (`sign_challenge` / `sign_human_approval` unconditionally raise `VERIFIER_CANNOT_SIGN`).
+  - Hardened `KintsugiMCPServer` (`--workflows-root`, `--owner-public-key`, `--owner-public-key-hex`, `KINTSUGI_WORKFLOWS_ROOT`, `KINTSUGI_OWNER_PUBLIC_KEY_FILE`): removed untrusted pubkey tool parameters (`MCP_CALLER_CANNOT_OVERRIDE_OWNER_PUBLIC_KEY`), blocked caller `workflows_root` overrides (`MCP_CALLER_CANNOT_OVERRIDE_WORKFLOWS_ROOT`), and failed closed on unpinned default MCP trust anchors (`MCP_TRUST_ANCHOR_REQUIRED`).
+  - Preserved exact 5-tool MCP `--profile workflow` isolation (`default=9`, `nextgen=19`, `build3=23`, `v3=26`, `workflow=5`, `full=31`) with Unicode/Windows/UNC host-path chat scrubbing.
+- **Owner-Sealed Blind Holdout Oracle & Effective Rules/Locale Binding (`store.py`, `discovery.py`, `approval_ledger.py`):**
+  - Required Ed25519 owner-sealed `holdout_oracle_envelope` (`OwnerApprovalSigner.seal_holdout_oracle` / `kintsugi workflow seal-holdout`) binding `expected_file_sha256`, `expected_inputs_sha256`, and unconditional `expected_rejected_keys`, `expected_rejection_reasons`, and `expected_matched_secondary_pairs` (including empty sets).
+  - Bound canonical `compute_effective_rules_sha256` (including resolved runtime `locale_number_format`, private/public rules, scars, schema, template contract, and truth gate) across Holdout -> `production` approval (`HOLDOUT_REQUIRED_OR_RULES_DRIFT`) -> `finalize` (`EFFECTIVE_RULES_DRIFT_FROM_HOLDOUT`).
+- **Two-Phase `preview` -> `finalize` Period Close, Atomic Bundles & Workbook Gate (`store.py`, `tabular_io.py`, `engine.py`):**
+  - Disabled one-step auto-finalize (`AUTO_FINALIZE_FORBIDDEN_MUST_PREVIEW_AND_SIGN_SEPARATELY`), enforcing SQLite `preview_presentations` human review pause and external Ed25519 signature bound to `run_digest` (covering blueprint, inputs, `ai_classifications_file`, and canonical output rows).
+  - Implemented write-ahead atomic bundle publication (`.bundles/<close_id>` + `publication_manifest.json` + strict fail-closed directory `fsync` BEFORE SQLite commit so I/O failures leave zero receipt and unconsumed challenges), exact `close_id` parity on reopen/reclose, `verify_published_period_bundle` on downloads (`ARCHIVE_MISSING_OR_DELETED`), and `recover_published_period_bundle`.
+  - Eliminated hash-vs-parse TOCTOU via single-read byte snapshots (`read_records_with_sha256` / `read_records_from_bytes`) and enforced mandatory non-blank money cells (`MANDATORY_MONEY_CELL_BLANK` / `BLANK_MANDATORY_SUM_CELL`) plus Excel 15-significant-digit precision limits (`EXCEL_15_SIG_DIGIT_PRECISION_EXCEEDED`) across `write_xlsx`, `verify_xlsx_sum_formulas`, and `run_truth_gate`.
+- **Real-World Accounting Engine, Offline PDF/OCR Staging & `LocalWorkflowCompanion` (`engine.py`, `vault.py`, `media_bridge.py`, `local_client.py`):**
+  - Added Vietnamese Unicode diacritic folding (`engine.py`, `vault.py`), multi-keyword `contains_any`, Python `3.9+` ISO-8601 UTC+7 timestamps, and `n:1`/`1:n`/multi-currency reconciliation.
+  - Added pure-stdlib bounded-zlib PDF text/hybrid detection, offline Apple Vision / Tesseract OCR staging with server-trusted SQLite `ocr_stagings`, immutable `baseline_staging_digest` + `edit_audit_log`, and Ed25519 `OwnerApprovalSigner.sign_ocr_review` (`allowed_reviewers`) enforcement before CSV export.
+
 ## [3.1.1] - 2026-11-26
 
 ### Added & Hardened

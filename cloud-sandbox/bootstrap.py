@@ -206,7 +206,7 @@ def _download_bounded_bytes(url: str, timeout: int = 30) -> bytes:
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "kintsugi-cloud-sandbox-bootstrap/3.1.1",
+            "User-Agent": "kintsugi-cloud-sandbox-bootstrap/3.2.0",
             "Cache-Control": "no-cache",
             "Accept-Encoding": "identity",
             "Accept": "application/gzip, application/zip, application/octet-stream, */*",

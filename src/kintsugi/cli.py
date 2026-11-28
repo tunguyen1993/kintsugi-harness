@@ -314,6 +314,9 @@ def _build_parser() -> argparse.ArgumentParser:
         default="default",
         help="MCP tool surface profile (default: 9; nextgen/coding: 19; build3/cognitive: 23; v3: 26; workflow: 5 zero-CLI business workflow tools; full: 31)",
     )
+    p_mcp.add_argument("--workflows-root", default=None, help="Pin trusted workflows root directory at MCP startup (blocks caller override)")
+    p_mcp.add_argument("--owner-public-key", default=None, help="Pin owner Ed25519 public verification key file at MCP startup")
+    p_mcp.add_argument("--owner-public-key-hex", default=None, help="Pin 64-hex owner Ed25519 public verification key at MCP startup")
 
     # stats
     p_stats = sub.add_parser("stats", help="Display Golden Scar ledger summary and verification health")
@@ -1016,6 +1019,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         server = KintsugiMCPServer(
             args.ledger,
             profile=getattr(args, "mcp_profile", "default"),
+            workflows_root=getattr(args, "workflows_root", None),
+            owner_public_key_path=getattr(args, "owner_public_key", None),
+            owner_public_key_hex=getattr(args, "owner_public_key_hex", None),
         )
         server.serve_stdio()
         return 0

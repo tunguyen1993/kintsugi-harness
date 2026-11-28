@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Closed-Loop Self-Learning & Evolution Engine for Kintsugi Harness — Cloud Sandbox Edition (v3.1.1).
+"""Closed-Loop Self-Learning & Evolution Engine for Kintsugi Harness — Cloud Sandbox Edition (v3.2.0).
 
 Enables cloud-sandbox coding agents to learn, verify, persist, export, and import scars fail-closed:
   1. `evolve_learn(...)` — Forges a new pitfall/scar ONLY after passing ALL 5 gates:
@@ -467,7 +467,7 @@ def load_evolution_store(store_path: Path) -> Dict[str, Any]:
     reject_symlink(spath)
     reject_symlink_ancestors(spath.parent)
     if not spath.exists():
-        return {"schema": EVOLUTION_SCHEMA, "version": "3.1.1", "scars": []}
+        return {"schema": EVOLUTION_SCHEMA, "version": "3.2.0", "scars": []}
     raw = read_regular_bytes_secure(spath, max_bytes=MAX_STORE_BYTES)
     if len(raw) == 0:
         raise ValueError("CORRUPT_EMPTY_STORE")
@@ -538,7 +538,7 @@ def evolve_learn(
     role: str = "detect_bug",
     runner: str = "auto",
     timeout_s: int = 15,
-    kintsugi_version: str = "3.1.1",
+    kintsugi_version: str = "3.2.0",
     telemetry_store: Optional[Path] = DEFAULT_TELEMETRY_STORE,
     canary_path: Path = DEFAULT_CANARY_CORPUS,
 ) -> Dict[str, Any]:
@@ -854,7 +854,7 @@ def _load_quarantine_store(q_path: Path) -> Dict[str, Any]:
     reject_symlink(q_path)
     reject_symlink_ancestors(q_path.parent)
     if not q_path.exists():
-        return {"schema": QUARANTINE_SCHEMA, "version": "3.1.1", "scars": []}
+        return {"schema": QUARANTINE_SCHEMA, "version": "3.2.0", "scars": []}
     raw = read_regular_bytes_secure(q_path, max_bytes=MAX_STORE_BYTES)
     if len(raw) == 0:
         raise ValueError("CORRUPT_EMPTY_QUARANTINE_STORE")
