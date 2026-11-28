@@ -3852,11 +3852,11 @@ def test_v32_round5_chatgpt_dot_all_p0_p1_closure(tmp_path: Path) -> None:
             _shutil_r5.rmtree(eio_parent_new)
         synced_order: List[Path] = []
 
-        def _failing_fsync_dir(dir_path: Path, *, strict: bool = False) -> None:
+        def _failing_fsync_dir(dir_path: Path, *, strict: bool = False, allow_mount_readonly_err: bool = False) -> None:
             synced_order.append(Path(dir_path).resolve())
             if strict and target_matcher(dir_path):
                 raise OSError(_errno_r5.EIO, f"ARCHIVE_DIR_FSYNC_FAILED: simulated EIO on {fail_label}")
-            return orig_fsync_dir(dir_path, strict=strict)
+            return orig_fsync_dir(dir_path, strict=strict, allow_mount_readonly_err=allow_mount_readonly_err)
 
         wb_store._fsync_dir = _failing_fsync_dir
         try:
@@ -3908,14 +3908,15 @@ def test_v32_round5_chatgpt_dot_all_p0_p1_closure(tmp_path: Path) -> None:
         finally:
             _conn_eio2.close()
 
-    # Behavioral proof: keep the EXACT SAME existing eio_out tree (do NOT delete!), clear EIO, and retry ->
-    # MUST fsync the full pending chain including new_parent_dir & preexisting_ancestor, clear marker & succeed!
-    assert eio_parent_new.is_dir() and (eio_out / ".bundles" / ".pending_ancestor_sync.json").is_file()
+    # Behavioral proof: keep the EXACT SAME existing eio_out tree (do NOT delete! zero marker files needed!),
+    # clear EIO, and retry -> MUST unconditionally fsync `.bundles -> out_path -> new_parent_dir -> tmp_path`
+    # bottom-up and commit cleanly!
+    assert eio_parent_new.is_dir() and (eio_out / ".bundles").is_dir()
     final_retry_synced: List[Path] = []
 
-    def _recording_fsync_dir(dir_path: Path, *, strict: bool = False) -> None:
+    def _recording_fsync_dir(dir_path: Path, *, strict: bool = False, allow_mount_readonly_err: bool = False) -> None:
         final_retry_synced.append(Path(dir_path).resolve())
-        return orig_fsync_dir(dir_path, strict=strict)
+        return orig_fsync_dir(dir_path, strict=strict, allow_mount_readonly_err=allow_mount_readonly_err)
 
     wb_store._fsync_dir = _recording_fsync_dir
     try:
@@ -3929,9 +3930,11 @@ def test_v32_round5_chatgpt_dot_all_p0_p1_closure(tmp_path: Path) -> None:
     finally:
         wb_store._fsync_dir = orig_fsync_dir
     assert fin_after_eio["ok"] is True and verify_published_period_bundle(eio_out, fin_after_eio["period_close_receipt"])["ok"] is True
-    assert eio_parent_new.resolve() in final_retry_synced
-    assert tmp_path.resolve() in final_retry_synced
-    assert not (eio_out / ".bundles" / ".pending_ancestor_sync.json").exists()
+    idx_b = final_retry_synced.index((eio_out / ".bundles").resolve())
+    idx_o = final_retry_synced.index(eio_out.resolve())
+    idx_p = final_retry_synced.index(eio_parent_new.resolve())
+    idx_a = final_retry_synced.index(tmp_path.resolve())
+    assert idx_b < idx_o < idx_p < idx_a
 
     # =========================================================================
     # P0-2 (cont.): Mutating ANY rule/scar AFTER Holdout passed fails BOTH production confirm AND finalize!
