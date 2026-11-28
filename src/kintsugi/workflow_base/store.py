@@ -1716,6 +1716,22 @@ def run_workflow(
                 publication_manifest_sha256 = hashlib.sha256(pub_manifest_bytes).hexdigest()
                 bundle_files_json = json.dumps(bundle_files, sort_keys=True, ensure_ascii=False)
 
+                # Capture every newly created directory from `.bundles` up to and including the first
+                # pre-existing ancestor BEFORE mkdir so POSIX fsync(2) guarantees the full archive path
+                # is durable bottom-up BEFORE committing the SQLite period_close receipt!
+                archive_sync_chain: List[Path] = []
+                cur_sync_dir = bundles_root
+                while True:
+                    archive_sync_chain.append(cur_sync_dir)
+                    if cur_sync_dir.exists():
+                        break
+                    parent_sync_dir = cur_sync_dir.parent
+                    if parent_sync_dir == cur_sync_dir:
+                        break
+                    cur_sync_dir = parent_sync_dir
+                if out_path not in archive_sync_chain:
+                    archive_sync_chain.append(out_path)
+
                 out_path.mkdir(parents=True, exist_ok=True)
                 bundles_root.mkdir(parents=True, exist_ok=True)
                 if os.name == "posix":
@@ -1729,7 +1745,8 @@ def run_workflow(
                 committed_sqlite = False
                 moved_bundle = False
                 try:
-                    # Write-Ahead Step 1: write + fsync every file in staged bundle dir, then atomically publish `.bundles/<close_id>` BEFORE SQLite commit (fail-closed on dir fsync I/O failure!)
+                    # Write-Ahead Step 1: write + fsync every file in staged bundle dir, rename `.bundles/<close_id>`,
+                    # and strictly fsync every directory bottom-up to the pre-existing ancestor BEFORE SQLite commit!
                     for fname, fbytes in sorted(bundle_payloads.items()):
                         _write_bytes_0600(stage_bundle_dir / fname, fbytes)
                     _write_bytes_0600(stage_bundle_dir / "publication_manifest.json", pub_manifest_bytes)
@@ -1738,7 +1755,8 @@ def run_workflow(
                     moved_bundle = True
                     if os.name == "posix":
                         os.chmod(bundle_dest, 0o700)
-                    _fsync_dir(bundles_root, strict=True)
+                    for sync_dir in archive_sync_chain:
+                        _fsync_dir(sync_dir, strict=True)
 
                     # Write-Ahead Step 2: Atomic single-transaction challenge verification/consumption + period_close SQLite commit!
                     period_close_receipt = _record_period_close_receipt(
@@ -1804,7 +1822,7 @@ def run_workflow(
                         for fname in (*sorted(bundle_payloads.keys()), "publication_manifest.json"):
                             src_b = (bundle_dest / fname).read_bytes()
                             _write_bytes_0600(out_path / fname, src_b)
-                        _fsync_dir(out_path)
+                        _fsync_dir(out_path, strict=True)
                 except Exception:
                     if stage_bundle_dir.exists():
                         shutil.rmtree(stage_bundle_dir, ignore_errors=True)

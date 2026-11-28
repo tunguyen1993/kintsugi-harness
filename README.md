@@ -262,7 +262,7 @@ All benchmark scripts and measured outputs are committed in [`benchmarks/`](benc
 
 ### Real-World OSS Head-to-Head Benchmark ([`benchmarks/real_world_oss_benchmark_v3.json`](benchmarks/real_world_oss_benchmark_v3.json))
 
-Measured end-to-end subprocess wall-clock latency (median of 5 runs after 1 warmup) and child Peak RSS (`os.wait4`) on Apple Silicon (`arm64`, macOS) comparing **`kintsugi-rs 3.2.0`** (`2.02 MiB` static binary, `0` runtime deps) against **`ruff 0.17.6`** (`21.22 MiB`, `--select S --no-cache`) and **`bandit 1.9.4`** (`52.77 MiB` venv, `-r -q -ll`):
+Measured end-to-end subprocess wall-clock latency (median of 5 runs after 1 warmup) and child Peak RSS (`os.wait4`) on Apple Silicon (`arm64`, macOS) comparing **`kintsugi-rs 3.1.1`** (`2.02 MiB` static binary, `0` runtime deps; identical Rust scanning/prover engine carried forward in `v3.2.0`) against **`ruff 0.17.6`** (`21.22 MiB`, `--select S --no-cache`) and **`bandit 1.9.4`** (`52.77 MiB` venv, `-r -q -ll`):
 
 | Target Repo (Pinned Commit) | Files / LOC | `kintsugi-rs scan` (`HIGH+`) | `kintsugi-rs s3-audit` | `ruff --select S` | `bandit -ll` | Speedup vs Bandit |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |

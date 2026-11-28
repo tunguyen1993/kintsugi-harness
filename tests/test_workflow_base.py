@@ -3830,40 +3830,56 @@ def test_v32_round5_chatgpt_dot_all_p0_p1_closure(tmp_path: Path) -> None:
     )
     eio_cid = prev_eio["challenge"]["challenge_id"]
     eio_tok = signer_r5.sign_challenge(prev_eio["challenge"], approved_by="chief_tu")
-    eio_out = tmp_path / "fin_eio_out"
+    eio_parent_new = tmp_path / "eio_brand_new_parent"
+    eio_out = eio_parent_new / "fin_eio_out"
     orig_fsync_dir = wb_store._fsync_dir
 
-    def _failing_fsync_dir(dir_path: Path, *, strict: bool = False) -> None:
-        if strict:
-            raise OSError(_errno_r5.EIO, f"ARCHIVE_DIR_FSYNC_FAILED: simulated EIO on {Path(dir_path).name}")
-        return orig_fsync_dir(dir_path, strict=strict)
+    # Fault-inject EIO specifically at: (a) stage dir, (b) .bundles, (c) out_path, and (d) pre-existing ancestor tmp_path!
+    for fail_label, target_matcher in (
+        ("stage_dir", lambda p: Path(p).name.startswith(".stage_")),
+        ("bundles_dir", lambda p: Path(p).resolve() == (eio_out / ".bundles").resolve()),
+        ("out_path", lambda p: Path(p).resolve() == eio_out.resolve()),
+        ("new_parent_dir", lambda p: Path(p).resolve() == eio_parent_new.resolve()),
+        ("preexisting_ancestor", lambda p: Path(p).resolve() == tmp_path.resolve()),
+    ):
+        if eio_parent_new.exists():
+            _shutil_r5.rmtree(eio_parent_new)
+        synced_order: List[Path] = []
 
-    wb_store._fsync_dir = _failing_fsync_dir
-    try:
-        with pytest.raises(OSError, match="ARCHIVE_DIR_FSYNC_FAILED"):
-            comp.finalize_period_ui(
-                session_id="s-r5", workflow_name="r5-wf",
-                inputs={"primary_input": n_inv, "secondary_input_1": n_bnk},
-                out_dir=eio_out, period="2026-11",
-                expected_run_digest=prev_eio["run_digest"],
-                challenge_id=eio_cid, approval_token=eio_tok, approved_by="chief_tu",
-            )
-    finally:
-        wb_store._fsync_dir = orig_fsync_dir
+        def _failing_fsync_dir(dir_path: Path, *, strict: bool = False) -> None:
+            synced_order.append(Path(dir_path).resolve())
+            if strict and target_matcher(dir_path):
+                raise OSError(_errno_r5.EIO, f"ARCHIVE_DIR_FSYNC_FAILED: simulated EIO on {fail_label}")
+            return orig_fsync_dir(dir_path, strict=strict)
 
-    # Confirm ZERO SQLite receipt committed, challenge STILL unconsumed (consumed_utc == ''), and no orphan bundle left!
-    assert r5_led.get_active_period_close("r5-wf", "2026-11") is None
-    _conn_eio = _sqlite3_r5.connect(str(wf_r5 / "r5-wf" / "vault" / "approvals.sqlite"))
-    try:
-        _row_eio = _conn_eio.execute(
-            "SELECT consumed_utc, consumed_by FROM approval_challenges WHERE challenge_id = ?",
-            (eio_cid,),
-        ).fetchone()
-        assert _row_eio is not None and _row_eio[0] == "" and _row_eio[1] == ""
-    finally:
-        _conn_eio.close()
-    assert not any((eio_out / ".bundles").glob("CLS-*")) if (eio_out / ".bundles").exists() else True
-    # Behavioral proof: after transient I/O error clears, the exact unconsumed challenge still succeeds cleanly!
+        wb_store._fsync_dir = _failing_fsync_dir
+        try:
+            with pytest.raises(OSError, match="ARCHIVE_DIR_FSYNC_FAILED"):
+                comp.finalize_period_ui(
+                    session_id="s-r5", workflow_name="r5-wf",
+                    inputs={"primary_input": n_inv, "secondary_input_1": n_bnk},
+                    out_dir=eio_out, period="2026-11",
+                    expected_run_digest=prev_eio["run_digest"],
+                    challenge_id=eio_cid, approval_token=eio_tok, approved_by="chief_tu",
+                )
+        finally:
+            wb_store._fsync_dir = orig_fsync_dir
+
+        assert r5_led.get_active_period_close("r5-wf", "2026-11") is None, f"receipt leaked on {fail_label}"
+        _conn_eio = _sqlite3_r5.connect(str(wf_r5 / "r5-wf" / "vault" / "approvals.sqlite"))
+        try:
+            _row_eio = _conn_eio.execute(
+                "SELECT consumed_utc, consumed_by FROM approval_challenges WHERE challenge_id = ?",
+                (eio_cid,),
+            ).fetchone()
+            assert _row_eio is not None and _row_eio[0] == "" and _row_eio[1] == "", f"challenge consumed on {fail_label}"
+        finally:
+            _conn_eio.close()
+        assert not any((eio_out / ".bundles").glob("CLS-*")) if (eio_out / ".bundles").exists() else True
+
+    # Behavioral proof: after transient I/O errors clear, the exact unconsumed challenge succeeds cleanly!
+    if eio_parent_new.exists():
+        _shutil_r5.rmtree(eio_parent_new)
     fin_after_eio = comp.finalize_period_ui(
         session_id="s-r5", workflow_name="r5-wf",
         inputs={"primary_input": n_inv, "secondary_input_1": n_bnk},
