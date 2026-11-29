@@ -32,6 +32,12 @@ from kintsugi.evolution.evolution_v4 import (
     assert_strategy_respects_guardrails,
     verify_disjoint_families,
 )
+from kintsugi.evolution.fast_crucible import (
+    run_adversarial_fuzz,
+    run_fast_crucible,
+    run_hotspot_gate,
+    run_z3_formal_proofs,
+)
 from kintsugi.evolution.strategy_memory import (
     DEFAULT_STRATEGY_MEMORY_REL_PATH,
     STRATEGY_MEMORY_SCHEMA,
@@ -73,5 +79,9 @@ __all__ = [
     "assert_strategy_respects_guardrails",
     "compute_wilson_interval",
     "honest_metric_summary",
+    "run_adversarial_fuzz",
+    "run_fast_crucible",
+    "run_hotspot_gate",
+    "run_z3_formal_proofs",
     "verify_disjoint_families",
 ]

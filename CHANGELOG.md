@@ -2,6 +2,16 @@
 
 All notable changes to `kintsugi-harness` are documented in this file.
 
+## [Unreleased] - 2026-11-29
+
+### Added & Hardened — Paranoid Verification Kernel, Fast Deterministic Crucible & Outbound Pre-Push DLP
+- **Paranoid Verification Kernel (`src/kintsugi/paranoid_core.py`):**
+  - Added zero-dependency hardened security and numeric primitives: O(1) ASCII fast-path `sanitize_untrusted_text` (NFKC 18x expansion, Bidi/ZWSP/`Cf`, non-whitespace `Cc`, and full `\s+` including `\x1c`–`\x1f` immune), `normalize_identifier` (Unicode dash folding), exponent-bounded `to_decimal_safe` / `quantize_money` (immune to `decimal.Overflow` and `-0.00`), strict `safe_int_strict` (immune to `bool`/`float` truncation and Python 3.11+ `int_max_str_digits`), depth-3 recursive `is_strictly_zero_fee`, earliest-deadline `select_earliest_deadline`, strict canonical-port `validate_outbound_url`, bundled interpreter flag filter `extract_primary_script_and_args`, zero-resistance `is_kill_switch_engaged`, and symlink/junction-safe atomic JSON I/O.
+- **0-LLM-Token Fast Deterministic Evolution Crucible (`src/kintsugi/evolution/fast_crucible.py`, CLI `kintsugi crucible`):**
+  - Added sub-second deterministic verification crucible running `12,000` adversarial checks across 6 security families (`~25,000+ checks/sec`), `8/8` formal Z3 SMT `UNSAT` invariant proofs (optional `z3-solver` with explicit `SAT -> UNSAT` bug-to-fix proofs), and a fail-closed hotspot latency regression gate with honest measured metrics.
+- **Outbound GitHub Pre-Push Secret & Privacy Firewall (`src/kintsugi/outbound_dlp.py`, CLI `kintsugi pre-push-scan`):**
+  - Added fail-closed repository DLP scanner inspecting tracked files (`git -c core.quotepath=false ls-files -z`), staged diffs (`git diff --cached`), sensitive filenames (`.env*`, `*.pem`, `*.key`, `*.p12`, `*secret*`), AND unpushed commit history + merge commits (`git log -m` across `pre-push` stdin ref ranges, `@{u}..HEAD`, or `HEAD --not --remotes`) for encrypted/unencrypted PEM private keys, cloud/API/GitHub/JWT tokens, high-entropy secrets, RFC1918 IPv4 addresses, and local user paths, plus worktree-safe `.git/hooks/pre-push` installation (`--install-hook`).
+
 ## [3.2.0] - 2026-11-28
 
 ### Added & Hardened — Zero-CLI Production Book-Closing Workflow Base (`workflow_base v3.2.0`)

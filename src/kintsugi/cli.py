@@ -528,6 +528,22 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rsc.add_argument("--symbol", default=None, help="Symbol name to search")
     p_rsc.add_argument("--save", action="store_true", help="Persist updated index cache cleanly")
 
+    # crucible (0-LLM-Token Fast Deterministic Evolution Crucible + Optional Z3 Formal Proofs)
+    p_cr = sub.add_parser("crucible", help="Run 0-LLM-token fast deterministic adversarial fuzz + Z3 SMT formal invariants + hotspot gate")
+    p_cr.add_argument("--seed", type=int, default=20261129, help="Deterministic RNG seed")
+    p_cr.add_argument("--n-per-family", type=int, default=2000, help="Trials per adversarial family (default: 2000 -> 12,000 total)")
+    p_cr.add_argument("--require-z3", action="store_true", help="Fail closed if optional z3-solver is not installed")
+    p_cr.add_argument("--json", action="store_true", help="Output full JSON receipt")
+
+    # pre-push-scan (Fail-Closed Outbound GitHub Secret & Privacy DLP Guard)
+    p_dlp = sub.add_parser("pre-push-scan", help="Scan tracked files, staged diff, and unpushed git history for secrets & privacy leaks")
+    p_dlp.add_argument("--workspace", default=".", help="Target git repository root")
+    p_dlp.add_argument("--scrub", action="store_true", help="Automatically redact detected secrets/private IPs/local paths in tracked files")
+    p_dlp.add_argument("--install-hook", action="store_true", help="Install fail-closed .git/hooks/pre-push hook into repository")
+    p_dlp.add_argument("--pre-push-stdin", action="store_true", help="Read git pre-push ref ranges from stdin")
+    p_dlp.add_argument("--remote-name", default=None, help="Git remote name forwarded from pre-push hook ($1)")
+    p_dlp.add_argument("--json", action="store_true", help="Output JSON report")
+
     return parser
 
 
@@ -1772,6 +1788,47 @@ def main(argv: Optional[List[str]] = None) -> int:
             out["symbols"] = scout.find_symbol(args.symbol)
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return 0
+
+    if args.command == "crucible":
+        from kintsugi.evolution.fast_crucible import run_fast_crucible
+
+        res = run_fast_crucible(
+            seed=int(getattr(args, "seed", 20261129)),
+            n_per_family=int(getattr(args, "n_per_family", 2000)),
+            require_z3=bool(getattr(args, "require_z3", False)),
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            f, z, b = res["mutation_crucible"], res["z3_formal_proofs"], res["hotspot_regression_gate"]
+            print(
+                f"@KINTSUGI_CRUCIBLE/1[verdict={res['verdict']}|llm_tokens=0|checks={f['checks_executed']}|"
+                f"rate={f['adversarial_fuzz_checks_per_sec']}/s|z3={z['proven']}/{z['total']}({z['status']})|"
+                f"hotspot_gate={'PASS' if b['ok'] else 'FAIL'}|elapsed={res['total_elapsed_sec']}s]"
+            )
+        return 0 if res["verdict"] == "PASS" else 1
+
+    if args.command == "pre-push-scan":
+        from kintsugi.outbound_dlp import install_pre_push_hook, scan_git_repository_outbound
+
+        ws = Path(getattr(args, "workspace", ".")).resolve()
+        if getattr(args, "install_hook", False):
+            try:
+                hp = install_pre_push_hook(ws)
+                print(json.dumps({"ok": True, "hook_installed": str(hp)}, indent=2))
+                return 0
+            except (ValueError, OSError) as exc:
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+                return 1
+        stdin_refs = [ln for ln in sys.stdin.read().splitlines() if ln.strip()] if getattr(args, "pre_push_stdin", False) else None
+        rep = scan_git_repository_outbound(
+            ws,
+            scrub=bool(getattr(args, "scrub", False)),
+            pre_push_refs=stdin_refs,
+            remote_name=getattr(args, "remote_name", None),
+        )
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        return 0 if rep["ok"] else 1
 
     from kintsugi.workflow_base import handle_workflow_command
 
