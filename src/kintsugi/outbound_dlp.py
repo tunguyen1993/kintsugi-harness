@@ -7,19 +7,25 @@ Fail-closed repository DLP scanner inspecting:
   `pre-push` stdin `<local_ref> <local_sha> <remote_ref> <remote_sha>` ref ranges, `@{u}..HEAD`,
   and automatic `HEAD --not --remotes` fallback for branches without upstream configured!)
 
-Fails closed on non-git directories, git command failures, timeouts, non-ASCII filenames,
-encrypted/unencrypted PEM private keys, API/GitHub/AWS/Stripe/JWT tokens, high-entropy secrets,
-RFC1918 IPv4 addresses, and local workstation paths.
+Fails closed on non-git directories, git command failures, timeouts, losslessly decoded non-ASCII
+sensitive filenames (`-c core.quotepath=false -z`), encrypted/unencrypted PEM private keys,
+API/GitHub/AWS/Stripe/JWT tokens, high-entropy secrets, RFC1918 IPv4 addresses, and local
+workstation paths. Safely skips binary/oversized files and never overwrites non-UTF-8 binaries.
 """
 
 from __future__ import annotations
 
-import math
 import os
 import re
+import shlex
+import shutil
 import subprocess
+import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from kintsugi.paranoid_core import shannon_entropy as _shannon_entropy
 
 # Catches unencrypted, PKCS#8 encrypted, OpenSSL traditional encrypted (Proc-Type/DEK-Info), DSA, EC, RSA, OpenSSH PEM blocks
 REAL_PEM_PRIVATE_KEY_RE = re.compile(
@@ -51,19 +57,44 @@ SAFE_PLACEHOLDER_RE = re.compile(
     r"(?:EXAMPLE_PLACEHOLDER|YOUR_API_KEY|YOUR_FREE_KEY|REDACTED|0{12,})|^(?:[a-z]+(?:_[a-z]+){1,6}|[A-Z]+(?:_[A-Z]+){1,6})$",
     re.IGNORECASE,
 )
-_BINARY_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".ico", ".zip", ".tar", ".gz", ".kpack", ".rlib", ".wasm", ".pdf", ".xlsx"})
+_BINARY_SUFFIXES = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".bmp", ".svgz",
+    ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".whl", ".egg", ".jar", ".war", ".class",
+    ".kpack", ".rlib", ".wasm", ".pdf", ".xlsx", ".xls", ".docx", ".pptx",
+    ".so", ".dylib", ".dll", ".exe", ".bin", ".o", ".a", ".lib", ".node", ".pyd",
+    ".pyc", ".pyo", ".db", ".sqlite", ".sqlite3", ".woff", ".woff2", ".ttf", ".otf", ".eot",
+})
+MAX_SCAN_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB cap per tracked text file
+_HOOK_MANAGED_MARKER = "# KINTSUGI_OUTBOUND_DLP_HOOK"
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40,64}$")
 _SAFE_REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
-def _shannon_entropy(val: str) -> float:
-    if not val:
-        return 0.0
-    n = len(val)
-    counts: Dict[str, int] = {}
-    for ch in val:
-        counts[ch] = counts.get(ch, 0) + 1
-    return -sum((c / n) * math.log2(c / n) for c in counts.values())
+def _is_binary_bytes(raw: bytes) -> bool:
+    """Detect binary payloads by NUL bytes in the leading 8 KiB."""
+    return b"\x00" in raw[:8192]
+
+
+def _extract_diff_added_and_headers(raw_diff: str) -> str:
+    """Extract ONLY commit headers/messages and newly added (`+`) hunk lines; ignore all deleted (`-`) lines including `-- comments`."""
+    kept: List[str] = []
+    in_hunk = False
+    for ln in raw_diff.splitlines():
+        if ln.startswith("diff --git ") or ln.startswith("commit "):
+            in_hunk = False
+            kept.append(ln)
+            continue
+        if ln.startswith("@@ "):
+            in_hunk = True
+            continue
+        if in_hunk:
+            if ln.startswith("+"):
+                kept.append(ln[1:])
+            # Skip deleted (`-`, including `-- comment`) and unchanged context lines
+        else:
+            if not ln.startswith("--- ") and not ln.startswith("+++ ") and not ln.startswith("index "):
+                kept.append(ln)
+    return "\n".join(kept)
 
 
 def scan_text_for_secrets(text: str) -> List[Dict[str, str]]:
@@ -210,12 +241,24 @@ def scan_git_repository_outbound(
             if not fp.is_file() or fp.suffix.lower() in _BINARY_SUFFIXES:
                 continue
             try:
-                txt = fp.read_text(encoding="utf-8", errors="replace")
+                fsize = fp.stat().st_size
+                if fsize > MAX_SCAN_FILE_BYTES:
+                    continue
+                raw_bytes = fp.read_bytes()
             except OSError as exc:
                 leaks.append({"source": rel, "category": "UNREADABLE_TRACKED_FILE", "snippet": str(exc)[:80]})
                 continue
+            if _is_binary_bytes(raw_bytes):
+                continue
+            strict_utf8 = True
+            try:
+                txt = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                strict_utf8 = False
+                txt = raw_bytes.decode("utf-8", errors="replace")
             hits = scan_text_for_secrets(txt)
-            if hits and scrub:
+            if hits and scrub and strict_utf8:
+                # Never mutate non-UTF-8 or binary files; only redact strict UTF-8 text files
                 new_txt, _ = scrub_sensitive_text(txt)
                 if new_txt != txt:
                     fp.write_text(new_txt, encoding="utf-8")
@@ -223,9 +266,9 @@ def scan_git_repository_outbound(
                     hits = scan_text_for_secrets(new_txt)
             for h in hits:
                 leaks.append({"source": rel, **h})
-                if len(leaks) >= 20:
+                if not scrub and len(leaks) >= 20:
                     break
-            if len(leaks) >= 20:
+            if not scrub and len(leaks) >= 20:
                 break
 
         # Staged paths & staged diff
@@ -241,10 +284,7 @@ def scan_git_repository_outbound(
             if p_sd.returncode != 0:
                 leaks.append({"source": "staged_diff", "category": "GIT_ERROR", "snippet": "git diff --cached failed"})
             elif p_sd.stdout:
-                added = "\n".join(
-                    ln for ln in p_sd.stdout.decode("utf-8", "replace").splitlines()
-                    if not ln.startswith("-") or ln.startswith("---")
-                )
+                added = _extract_diff_added_and_headers(p_sd.stdout.decode("utf-8", "replace"))
                 for h in scan_text_for_secrets(added):
                     leaks.append({"source": "staged_diff", **h})
 
@@ -275,10 +315,7 @@ def scan_git_repository_outbound(
                     leaks.append({"source": "unpushed_commits", "category": "GIT_ERROR", "snippet": p_log.stderr.decode("utf-8", "replace")[:80]})
                     continue
                 if p_log.stdout:
-                    added = "\n".join(
-                        ln for ln in p_log.stdout.decode("utf-8", "replace").splitlines()
-                        if not ln.startswith("-") or ln.startswith("---")
-                    )
+                    added = _extract_diff_added_and_headers(p_log.stdout.decode("utf-8", "replace"))
                     for h in scan_text_for_secrets(added):
                         leaks.append({"source": "unpushed_commits", **h})
     except (OSError, subprocess.SubprocessError) as exc:
@@ -306,7 +343,7 @@ def scan_git_repository_outbound(
 
 
 def install_pre_push_hook(repo_root: Path) -> Path:
-    """Install a worktree-safe fail-closed `.git/hooks/pre-push` hook forwarding push refs stdin and remote name."""
+    """Install a worktree-safe fail-closed `.git/hooks/pre-push` hook, backing up any existing hook and pinning `sys.executable`."""
     repo = repo_root.resolve()
     p = _run_git(repo, ["rev-parse", "--git-path", "hooks/pre-push"], timeout=5)
     if p.returncode != 0 or not p.stdout.strip():
@@ -314,10 +351,19 @@ def install_pre_push_hook(repo_root: Path) -> Path:
     raw_hp = Path(p.stdout.decode("utf-8", "surrogateescape").strip())
     hook_path = raw_hp if raw_hp.is_absolute() else (repo / raw_hp)
     hook_path.parent.mkdir(parents=True, exist_ok=True)
+    if hook_path.exists() and not hook_path.is_symlink():
+        existing_txt = hook_path.read_text(encoding="utf-8", errors="replace")
+        if _HOOK_MANAGED_MARKER not in existing_txt:
+            backup_path = hook_path.with_name(f"pre-push.bak.{int(time.time())}")
+            shutil.copy2(str(hook_path), str(backup_path))
+    py_exe = shlex.quote(sys.executable or "python3")
     script = (
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
-        'exec python3 -m kintsugi pre-push-scan --pre-push-stdin --remote-name "${1:-}" --workspace "$(git rev-parse --show-toplevel)"\n'
+        f"{_HOOK_MANAGED_MARKER}\n"
+        f'PY_BIN={py_exe}\n'
+        'if [ ! -x "$PY_BIN" ]; then PY_BIN="python3"; fi\n'
+        'exec "$PY_BIN" -m kintsugi pre-push-scan --pre-push-stdin --remote-name "${1:-}" --workspace "$(git rev-parse --show-toplevel)"\n'
     )
     hook_path.write_text(script, encoding="utf-8")
     os.chmod(hook_path, 0o755)

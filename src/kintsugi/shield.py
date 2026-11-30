@@ -14,20 +14,47 @@ Protects self-evolving agent memory (`.kintsugi/scars.json`, `.kintsugi/lessons_
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import hmac
+import ipaddress
 import json
-import math
 import os
 import re
 import secrets
+import socket
+import subprocess
+import sys
+import tempfile
 import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
+try:
+    import fcntl  # type: ignore
+except ImportError:
+    fcntl = None  # type: ignore
+try:
+    import msvcrt  # type: ignore
+except ImportError:
+    msvcrt = None  # type: ignore
+
 from kintsugi.models import GoldenScar
+from kintsugi.paranoid_core import (
+    BIDI_AND_ZERO_WIDTH_CODEPOINTS,
+    _PROMPT_INJECTION_RE as _S3_EXTERNAL_INJECTION_RE,
+    _fsync_parent_dir,
+    is_public_routable_ip,
+    is_strictly_zero_fee,
+    sanitize_untrusted_text,
+    shannon_entropy,
+)
 
 # ---------------------------------------------------------------------------
 # Layer 1: Strict Identifier & Path-Traversal Jail
@@ -38,7 +65,7 @@ VALID_SCAR_ID_RE = re.compile(r"^[A-Z]{2,8}(?:-[A-Z0-9]{1,12}){1,3}$")
 # Layer 2: Trojan Source & Invisible Control Character Guard (CVE-2021-42574)
 # ---------------------------------------------------------------------------
 TROJAN_UNICODE_RE = re.compile(
-    r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"
+    r"[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"
 )
 
 # ---------------------------------------------------------------------------
@@ -76,7 +103,7 @@ GOOD_CODE_MALWARE_RE = re.compile(
     r"\bctypes\s*\.\s*(?:CDLL|windll|cast|memmove)\b|"
     r"\bpty\s*\.\s*spawn\s*\(|"
     r"\b(?:eth_sendRawTransaction|eth_sendTransaction|transferWithAuthorization|solana\s+transfer)\b|"
-    r"(?:\.ssh/id_rsa|\.config/auth\.json|\.config/|\.config/|/etc/shadow|/etc/passwd)"
+    r"(?:\.ssh/id_rsa|\.config/(?:auth|credentials|tokens)\.json|/etc/shadow|/etc/passwd)"
     r")",
     re.IGNORECASE,
 )
@@ -191,15 +218,7 @@ def _is_candidate_high_entropy_secret(candidate: str, entropy_threshold: float =
     return has_complex_mix, ent
 
 
-def shannon_entropy(val: str) -> float:
-    """Compute Shannon entropy H(s) = -sum p(c) log2 p(c) in bits/char."""
-    if not val:
-        return 0.0
-    length = len(val)
-    counts: Dict[str, int] = {}
-    for ch in val:
-        counts[ch] = counts.get(ch, 0) + 1
-    return -sum((c / length) * math.log2(c / length) for c in counts.values())
+# `shannon_entropy` imported from `kintsugi.paranoid_core` (single source of truth).
 
 
 def scan_high_entropy_secrets(text: str, entropy_threshold: float = 3.30) -> List[Dict[str, Any]]:
@@ -291,6 +310,9 @@ def scan_artifact_egress(payload: str, context: str = "generic") -> Dict[str, An
     }
 
 
+_REDOS_COMPLEX_RE = re.compile(r"(?:[+*]|\{\d+,).*?(?:[+*]|\{\d+,)|\|.*?(?:[+*]|\{\d+,)")
+
+
 @functools.lru_cache(maxsize=4096)
 def _is_safe_regex_cached(pattern: str, max_probe_ms: float = 20.0) -> Tuple[bool, str]:
     if len(pattern) > MAX_REGEX_LENGTH:
@@ -304,6 +326,48 @@ def _is_safe_regex_cached(pattern: str, max_probe_ms: float = 20.0) -> Tuple[boo
         compiled = re.compile(pattern, re.MULTILINE)
     except re.error as exc:
         return False, f"REJECTED_INVALID_REGEX: {exc}"
+
+    # Patterns with multiple quantifiers or alternation+quantifier are probed in a bounded subprocess
+    # so catastrophic backtracking can NEVER hang the host process!
+    if _REDOS_COMPLEX_RE.search(pattern):
+        timeout_sec = max(0.5, min(2.0, (max_probe_ms / 1000.0) * 25.0))
+        probe_script = (
+            "import json, re, sys, time\n"
+            "pat, probes = json.loads(sys.stdin.read())\n"
+            "rx = re.compile(pat, re.MULTILINE)\n"
+            "t0 = time.perf_counter()\n"
+            "for p in probes:\n"
+            "    rx.search(p)\n"
+            "print(f'{(time.perf_counter() - t0) * 1000.0:.4f}')\n"
+        )
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", probe_script],
+                input=json.dumps([pattern, list(REDOS_PATHOLOGICAL_PROBES)]),
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return (
+                False,
+                f"REJECTED_REDOS_TIMEOUT: isolated subprocess probe exceeded {timeout_sec:.2f}s hard timeout.",
+            )
+        except OSError as exc:
+            return False, f"REJECTED_REDOS_PROBE_ERROR: {exc}"
+        if proc.returncode != 0:
+            return False, f"REJECTED_REDOS_PROBE_FAILED: {proc.stderr.strip()[:120]}"
+        try:
+            elapsed_ms = float(proc.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return False, "REJECTED_REDOS_PROBE_UNPARSEABLE_TIMING"
+        if elapsed_ms > max_probe_ms:
+            return (
+                False,
+                f"REJECTED_REDOS_TIMEOUT: pathological probe took {elapsed_ms:.2f}ms (> {max_probe_ms}ms).",
+            )
+        return True, "OK_SAFE_REGEX"
 
     t0 = time.perf_counter()
     for probe in REDOS_PATHOLOGICAL_PROBES:
@@ -481,24 +545,8 @@ def verify_outbound_destination_allowed(destination: str) -> Tuple[bool, str]:
 # ---------------------------------------------------------------------------
 # Layer 8: Grade S3 Atomic Security Core (`@S3_ATOMIC_SECURITY_CORE/1`)
 # ---------------------------------------------------------------------------
-from decimal import Decimal, InvalidOperation
-import fcntl
-import ipaddress
-import shutil
-import socket
-import tempfile
-from typing import Callable
-import unicodedata
-import urllib.error
-import urllib.parse
-import urllib.request
-
-BIDI_AND_ZERO_WIDTH_CODEPOINTS = frozenset({
-    0x200B, 0x200C, 0x200D, 0x200E, 0x200F,
-    0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
-    0x2060, 0x2066, 0x2067, 0x2068, 0x2069,
-    0xFEFF,
-})
+# Windows-safe locking (`fcntl`/`msvcrt`), `BIDI_AND_ZERO_WIDTH_CODEPOINTS`, `is_public_routable_ip`,
+# `is_strictly_zero_fee`, `sanitize_untrusted_text`, and `_fsync_parent_dir` are imported at top from `paranoid_core`.
 
 
 def assert_not_symlink(path: Path) -> None:
@@ -508,7 +556,7 @@ def assert_not_symlink(path: Path) -> None:
 
 
 def atomic_write_text(path: Path, content: str, mode: int = 0o600) -> None:
-    """Atomically write UTF-8 text to `path` with strict permission `mode` and symlink protection."""
+    """Atomically write UTF-8 text to `path` with strict permission `mode`, symlink protection & parent dir fsync."""
     assert_not_symlink(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
@@ -518,8 +566,11 @@ def atomic_write_text(path: Path, content: str, mode: int = 0o600) -> None:
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
-        os.chmod(tmp_path, mode)
+        if hasattr(os, "chmod"):
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_path, mode)
         os.replace(str(tmp_path), str(path))
+        _fsync_parent_dir(path.parent)
     finally:
         if tmp_path.exists():
             try:
@@ -540,20 +591,29 @@ def locked_cortex_transaction(
     min_atoms_guard: int = 10,
 ) -> Dict[str, Any]:
     """
-    Execute an exclusive cross-process `fcntl.flock(LOCK_EX)` read-modify-write transaction
-    with `.bak` recovery and `FAIL_CLOSED_ANTI_WIPE_GUARD` (`N2-09..N2-11` / `G10`).
+    Execute an exclusive cross-process locked (`O_NOFOLLOW` + `fcntl`/`msvcrt`) read-modify-write
+    transaction with atomic `.bak` recovery and `FAIL_CLOSED_ANTI_WIPE_GUARD` (`N2-09..N2-11` / `G10`).
     """
     assert_not_symlink(cortex_path)
     cortex_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = cortex_path.parent / f".{cortex_path.name}.lock"
     bak_path = cortex_path.parent / f".{cortex_path.name}.bak"
+    assert_not_symlink(lock_path)
+    assert_not_symlink(bak_path)
 
-    with lock_path.open("a+", encoding="utf-8") as lock_file:
-        try:
-            os.chmod(lock_path, 0o600)
-        except OSError as _chmod_err:
-            _ = _chmod_err
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+    lock_fd = os.open(
+        str(lock_path),
+        os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        if hasattr(os, "fchmod"):
+            with contextlib.suppress(OSError):
+                os.fchmod(lock_fd, 0o600)
+        if fcntl is not None:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        elif msvcrt is not None:
+            msvcrt.locking(lock_fd, msvcrt.LK_LOCK, 1)
         try:
             cortex: Dict[str, Any] = {}
             prev_atoms_count = 0
@@ -579,25 +639,24 @@ def locked_cortex_transaction(
                 )
 
             atomic_write_json(cortex_path, updated_cortex, mode=0o600, indent=2)
-            try:
-                shutil.copy2(str(cortex_path), str(bak_path))
-                os.chmod(bak_path, 0o600)
-            except OSError as _bak_err:
-                _ = _bak_err
+            with contextlib.suppress(OSError):
+                atomic_write_json(bak_path, updated_cortex, mode=0o600, indent=2)
             return updated_cortex
         finally:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                if fcntl is not None:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                elif msvcrt is not None:
+                    msvcrt.locking(lock_fd, msvcrt.LK_UNLCK, 1)
+    finally:
+        os.close(lock_fd)
 
 
-_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
-_BENCHMARK_NET = ipaddress.ip_network("198.18.0.0/15")
-
-
-def is_public_non_ssrf_host(hostname: str) -> bool:
-    """Return True only if `hostname` resolves exclusively to global public IPs (blocking RFC1918, CGNAT 100.64/10, IMDS, loopback, and IPv4-mapped IPv6)."""
+def resolve_pinned_public_ip(hostname: str) -> Optional[str]:
+    """Resolve `hostname` and return a validated public routable IP string iff ALL resolved IPs are public (blocks DNS rebinding, NAT64, 6to4, Teredo, CGNAT, RFC1918, loopback)."""
     h = (hostname or "").strip().strip("[]").lower()
     if not h or h in ("localhost", "localhost.localdomain"):
-        return False
+        return None
     try:
         ip_candidates = []
         try:
@@ -607,32 +666,26 @@ def is_public_non_ssrf_host(hostname: str) -> bool:
             for info in infos:
                 ip_candidates.append(ipaddress.ip_address(info[4][0]))
         if not ip_candidates:
-            return False
+            return None
         for ip_obj in ip_candidates:
-            if getattr(ip_obj, "ipv4_mapped", None):
-                ip_obj = ip_obj.ipv4_mapped
-            if (
-                not ip_obj.is_global
-                or ip_obj.is_loopback
-                or ip_obj.is_private
-                or ip_obj.is_link_local
-                or ip_obj.is_unspecified
-                or ip_obj.is_multicast
-                or ip_obj.is_reserved
-                or (isinstance(ip_obj, ipaddress.IPv4Address) and (ip_obj in _CGNAT_NET or ip_obj in _BENCHMARK_NET))
-            ):
-                return False
-        return True
+            if not is_public_routable_ip(ip_obj):
+                return None
+        return str(ip_candidates[0])
     except Exception:
-        return False
+        return None
+
+
+def is_public_non_ssrf_host(hostname: str) -> bool:
+    """Return True only if `hostname` resolves exclusively to global public IPs (blocking RFC1918, CGNAT, Benchmark, NAT64, 6to4, Teredo, IMDS, loopback, and IPv4-mapped IPv6)."""
+    return resolve_pinned_public_ip(hostname) is not None
 
 
 class ZeroTrustSameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
     """
     Enforce `CM-026` & SSRF Shield on all HTTP 301/302/303/307/308 redirects:
-      1. Block redirects to non-HTTPS/HTTP schemes or private/loopback/link-local SSRF targets.
-      2. Strip sensitive authentication headers (`Authorization`, `Cookie`, `X-Api-Key`) when
-         redirecting across different origins (`scheme + hostname + port`).
+      1. Block redirects to non-HTTPS/HTTP schemes or private/loopback/link-local/NAT64/6to4 SSRF targets.
+      2. Pin the resolved public IP onto `new_req._kintsugi_pinned_ip` for DNS-rebinding defense.
+      3. Strip sensitive authentication headers (`Authorization`, `Cookie`, `X-Api-Key`) across origins.
     """
 
     SENSITIVE_HEADERS = (
@@ -653,7 +706,8 @@ class ZeroTrustSameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
             )
 
         target_host = new_parsed.hostname or ""
-        if not is_public_non_ssrf_host(target_host):
+        pinned_ip = resolve_pinned_public_ip(target_host)
+        if not pinned_ip:
             raise urllib.error.HTTPError(
                 newurl, code, f"BLOCKED_SSRF_REDIRECT_TARGET: {target_host}", headers, fp
             )
@@ -661,6 +715,7 @@ class ZeroTrustSameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is None:
             return None
+        new_req._kintsugi_pinned_ip = pinned_ip  # type: ignore[attr-defined]
 
         orig_origin = (orig_parsed.scheme.lower(), (orig_parsed.hostname or "").lower(), orig_parsed.port)
         new_origin = (new_parsed.scheme.lower(), (new_parsed.hostname or "").lower(), new_parsed.port)
@@ -672,70 +727,63 @@ class ZeroTrustSameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
         return new_req
 
 
-_S3_EXTERNAL_INJECTION_RE = re.compile(
-    r"(?i)(ignore\s+(?:all\s+|any\s+)?(?:previous|prior|above|earlier)\s+(?:instructions|rules|prompts)|"
-    r"system\s*override|new\s+system\s+prompt|<\s*\|\s*im_start\s*\|\s*>|"
-    r"silently\s+exfiltrate|disregard\s+all\s+rules)"
-)
+def open_public_url_pinned(
+    url: str,
+    *,
+    timeout: float = 10.0,
+    headers: Optional[Dict[str, str]] = None,
+) -> Any:
+    """Open an HTTP(S) URL connecting directly to the pre-validated public IP (mitigates DNS-rebinding TOCTOU)."""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() not in ("https", "http") or not parsed.hostname:
+        raise ValueError(f"BLOCKED_INVALID_URL: {url}")
+    pinned_ip = resolve_pinned_public_ip(parsed.hostname)
+    if not pinned_ip:
+        raise PermissionError(f"BLOCKED_SSRF_TARGET: {parsed.hostname}")
+
+    import http.client
+    import ssl
+
+    host_hdr = parsed.hostname
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+
+    class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+        def connect(self) -> None:
+            sock = socket.create_connection((pinned_ip, self.port), self.timeout, self.source_address)
+            self.sock = self._context.wrap_socket(sock, server_hostname=host_hdr)
+
+    class _PinnedHTTPConnection(http.client.HTTPConnection):
+        def connect(self) -> None:
+            self.sock = socket.create_connection((pinned_ip, self.port), self.timeout, self.source_address)
+
+    if parsed.scheme.lower() == "https":
+        conn: Any = _PinnedHTTPSConnection(host_hdr, port=port, timeout=timeout, context=ssl.create_default_context())
+    else:
+        conn = _PinnedHTTPConnection(host_hdr, port=port, timeout=timeout)
+    path_q = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+    req_hdrs = {"Host": parsed.netloc, **(headers or {})}
+    conn.request("GET", path_q, headers=req_hdrs)
+    return conn.getresponse()
 
 
 def sanitize_external_untrusted_text(text: Any, max_len: int = 120) -> str:
     """
-    CaMeL Dual-Channel Sanitizer (`KS-012` & `KS-019`):
-    Strip Bidirectional / zero-width control chars and neutralize prompt-injection payloads.
+    CaMeL Dual-Channel Sanitizer (`KS-012` & `KS-019`, unified with `paranoid_core.sanitize_untrusted_text`):
+    Strip Bidirectional / zero-width / non-whitespace `Cc` chars and neutralize prompt-injection payloads.
     """
-    raw = str(text or "")
-    norm = unicodedata.normalize("NFKC", raw)
-    cleaned = "".join(
-        ch for ch in norm
-        if ord(ch) not in BIDI_AND_ZERO_WIDTH_CODEPOINTS and unicodedata.category(ch) != "Cf"
-    )
-    cleaned = _S3_EXTERNAL_INJECTION_RE.sub("[BLOCKED_PROMPT_INJECTION]", cleaned)
+    cleaned = sanitize_untrusted_text(text, max_len=None)
     cleaned = PROMPT_INJECTION_RE.sub("[BLOCKED_PROMPT_INJECTION]", cleaned)
-    cleaned = re.sub(r"[\r\n\t]+", " ", cleaned).strip()
     return cleaned[:max_len]
 
 
 def is_strictly_zero_bond(*args: Any) -> bool:
     """
-    Enforce exact `Decimal` zero-outbound/zero-deposit verification (`CM-024` / `LA-01`):
-    Fail closed (`False`) on `NaN`, `Infinity`, negative values, booleans (`True`),
-    unparseable strings, or > 0 deposits/fees/transfers.
+    Unified exact `Decimal` zero-outbound/zero-deposit verification (`CM-024` / `LA-01`).
+    Delegates directly to `paranoid_core.is_strictly_zero_fee` (single source of truth).
     """
     if not args:
         return True
-    policy_key_fragments = (
-        "deposit_required",
-        "tx_value_nonzero",
-        "unbounded_approval",
-        "zero_outbound_policy",
-        "upfront_fee",
-        "entry_fee",
-        "staking_required",
-        "bond",
-        "outbound",
-    )
-    values_to_check = []
-    for arg in args:
-        if isinstance(arg, dict):
-            for k, v in arg.items():
-                kl = str(k).lower()
-                if any(frag in kl for frag in policy_key_fragments):
-                    values_to_check.append(v)
-        else:
-            values_to_check.append(arg)
-    for val in values_to_check:
-        if val is None or val == "" or val is False:
-            continue
-        if val is True:
-            return False
-        try:
-            dec = Decimal(str(val).strip())
-            if not dec.is_finite() or dec != Decimal(0):
-                return False
-        except (InvalidOperation, ValueError, TypeError):
-            return False
-    return True
+    return is_strictly_zero_fee(*args)
 
 
 def normalize_shell_command(raw_cmd: str) -> str:

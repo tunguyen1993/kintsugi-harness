@@ -7,63 +7,143 @@ import json
 import secrets
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from kintsugi import __version__
-from kintsugi.auditor import render_audit_markdown, run_posture_audit
-from kintsugi.autofix import run_autofix
-from kintsugi.cognition import (
-    SUPPORTED_DOMAINS,
-    CognitiveLesson,
-    CognitiveMemoryManager,
-    SyncMode,
-    get_seed_frontier_lessons,
+
+_CLI_SUPPORTED_DOMAINS = (
+    "ai-agents-mcp",
+    "security",
+    "backend-api",
+    "frontend-ui",
+    "data-ml",
+    "devops-cloud",
+    "mobile-edge",
+    "fintech-web3",
+    "reliability",
+    "performance",
+    "finance-capital",
+    "business-negotiation",
+    "legal-contracts",
+    "psychology-relationships",
+    "decision-strategy",
+    "research-epistemology",
+    "growth-marketing",
 )
-from kintsugi.compactor import ConversationCompactor
-from kintsugi.compiler import SkillCompiler
-from kintsugi.compressor import compute_token_savings_report, render_kmi_index
-from kintsugi.council import (
-    EvolutionCouncil,
-    PaidFrontierCouncilBYOKRegistry,
-    PrimaryPlusFreeCoExecutor,
-    answer_user_multi_model_question,
-    build_multi_model_agent_guide,
-    verify_candidate_scar,
-)
-from kintsugi.foresight import (
-    AnalogicalTransferEngine,
-    AutopoieticSynthesizer,
-    CausalForesightEngine,
-    CounterfactualDreamSimulator,
-    MetacognitiveSelfModel,
-    ScientificLiteratureVerifier,
-)
-from kintsugi.grounding import RepoAstGroundingEngine
-from kintsugi.hooks import (
-    evaluate_claude_pre_tool_payload,
-    install_claude_settings_hook,
-    install_git_pre_commit_hook,
-)
-from kintsugi.ledger import ScarLedger
-from kintsugi.mcp_server import KintsugiMCPServer
-from kintsugi.models import FailureTrace, Severity
-from kintsugi.packs import (
-    install_skill_pack,
-    list_installed_packs,
-    load_installed_pack_scars,
-)
-from kintsugi.scanner import KintsugiScanner, render_patch_preview, report_to_sarif
-from kintsugi.swarm import (
-    AIProviderBenchmarkSuite,
-    BYOKProviderPoolManager,
-    ClosedLoopEvolutionArena,
-    ControlledInternetForager,
-    RedBlueAdversarialArena,
-    ShadowCloneSwarmOrchestrator,
-    audit_step_economics,
-    compute_swarm_dispatch_plan,
-    get_model_capability_matrix,
-)
+
+
+def _bind_cli_symbols(command: Optional[str]) -> None:
+    """Lazy-import only the modules needed by `command` so `--help`, `crucible`, `pre-push-scan`, etc. stay fast."""
+    g = globals()
+    cmd = command or ""
+    if cmd in ("init", "scan", "verify-ledger", "explain", "record", "compile", "hook", "packs", "install-pack", "list-packs", "audit", "autofix", "council", "evolve", "mcp", "compress", "token-report", "stats", "learn"):
+        from kintsugi.ledger import ScarLedger
+        from kintsugi.models import FailureTrace, Severity
+        from kintsugi.packs import install_skill_pack, list_installed_packs, load_installed_pack_scars
+        g.update(ScarLedger=ScarLedger, FailureTrace=FailureTrace, Severity=Severity, install_skill_pack=install_skill_pack, list_installed_packs=list_installed_packs, load_installed_pack_scars=load_installed_pack_scars)
+    if cmd in ("init", "compile", "record", "packs", "install-pack", "learn", "token-report", "evolve"):
+        from kintsugi.compiler import SkillCompiler
+        g["SkillCompiler"] = SkillCompiler
+    if cmd in ("scan", "autofix", "audit"):
+        from kintsugi.scanner import KintsugiScanner, render_patch_preview, report_to_sarif
+        g.update(KintsugiScanner=KintsugiScanner, render_patch_preview=render_patch_preview, report_to_sarif=report_to_sarif)
+    if cmd == "audit":
+        from kintsugi.auditor import render_audit_markdown, run_posture_audit
+        g.update(render_audit_markdown=render_audit_markdown, run_posture_audit=run_posture_audit)
+    if cmd == "autofix":
+        from kintsugi.autofix import run_autofix
+        g["run_autofix"] = run_autofix
+    if cmd in ("learn", "compile"):
+        from kintsugi.cognition import (
+            SUPPORTED_DOMAINS,
+            CognitiveLesson,
+            CognitiveMemoryManager,
+            SyncMode,
+            get_seed_frontier_lessons,
+        )
+        g.update(SUPPORTED_DOMAINS=SUPPORTED_DOMAINS, CognitiveLesson=CognitiveLesson, CognitiveMemoryManager=CognitiveMemoryManager, SyncMode=SyncMode, get_seed_frontier_lessons=get_seed_frontier_lessons)
+    if cmd == "compact":
+        from kintsugi.compactor import ConversationCompactor
+        g["ConversationCompactor"] = ConversationCompactor
+    if cmd in ("compress", "token-report", "stats"):
+        from kintsugi.compressor import compute_token_savings_report, render_kmi_index
+        g.update(compute_token_savings_report=compute_token_savings_report, render_kmi_index=render_kmi_index)
+    if cmd in ("council", "swarm", "evolve", "verify-ledger", "guide"):
+        from kintsugi.council import (
+            EvolutionCouncil,
+            PaidFrontierCouncilBYOKRegistry,
+            PrimaryPlusFreeCoExecutor,
+            answer_user_multi_model_question,
+            build_multi_model_agent_guide,
+            verify_candidate_scar,
+        )
+        g.update(
+            EvolutionCouncil=EvolutionCouncil,
+            PaidFrontierCouncilBYOKRegistry=PaidFrontierCouncilBYOKRegistry,
+            PrimaryPlusFreeCoExecutor=PrimaryPlusFreeCoExecutor,
+            answer_user_multi_model_question=answer_user_multi_model_question,
+            build_multi_model_agent_guide=build_multi_model_agent_guide,
+            verify_candidate_scar=verify_candidate_scar,
+        )
+    if cmd == "foresight":
+        from kintsugi.foresight import (
+            AnalogicalTransferEngine,
+            AutopoieticSynthesizer,
+            CausalForesightEngine,
+            CounterfactualDreamSimulator,
+            MetacognitiveSelfModel,
+            ScientificLiteratureVerifier,
+        )
+        from kintsugi.swarm import ShadowCloneSwarmOrchestrator
+        g.update(
+            AnalogicalTransferEngine=AnalogicalTransferEngine,
+            AutopoieticSynthesizer=AutopoieticSynthesizer,
+            CausalForesightEngine=CausalForesightEngine,
+            CounterfactualDreamSimulator=CounterfactualDreamSimulator,
+            MetacognitiveSelfModel=MetacognitiveSelfModel,
+            ScientificLiteratureVerifier=ScientificLiteratureVerifier,
+            ShadowCloneSwarmOrchestrator=ShadowCloneSwarmOrchestrator,
+        )
+    if cmd == "ground":
+        from kintsugi.grounding import RepoAstGroundingEngine
+        g["RepoAstGroundingEngine"] = RepoAstGroundingEngine
+    if cmd in ("hook", "install-hooks"):
+        from kintsugi.hooks import (
+            evaluate_claude_pre_tool_payload,
+            install_claude_settings_hook,
+            install_git_pre_commit_hook,
+        )
+        g.update(
+            evaluate_claude_pre_tool_payload=evaluate_claude_pre_tool_payload,
+            install_claude_settings_hook=install_claude_settings_hook,
+            install_git_pre_commit_hook=install_git_pre_commit_hook,
+        )
+    if cmd == "mcp":
+        from kintsugi.mcp_server import KintsugiMCPServer
+        g["KintsugiMCPServer"] = KintsugiMCPServer
+    if cmd == "swarm":
+        from kintsugi.swarm import (
+            AIProviderBenchmarkSuite,
+            BYOKProviderPoolManager,
+            ClosedLoopEvolutionArena,
+            ControlledInternetForager,
+            RedBlueAdversarialArena,
+            ShadowCloneSwarmOrchestrator,
+            audit_step_economics,
+            compute_swarm_dispatch_plan,
+            get_model_capability_matrix,
+        )
+        g.update(
+            AIProviderBenchmarkSuite=AIProviderBenchmarkSuite,
+            BYOKProviderPoolManager=BYOKProviderPoolManager,
+            ClosedLoopEvolutionArena=ClosedLoopEvolutionArena,
+            ControlledInternetForager=ControlledInternetForager,
+            RedBlueAdversarialArena=RedBlueAdversarialArena,
+            ShadowCloneSwarmOrchestrator=ShadowCloneSwarmOrchestrator,
+            audit_step_economics=audit_step_economics,
+            compute_swarm_dispatch_plan=compute_swarm_dispatch_plan,
+            get_model_capability_matrix=get_model_capability_matrix,
+        )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -175,7 +255,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_lcfg = learn_sub.add_parser("config", help="Configure local-only vs federated-sync mode and subscribed industry domains")
     p_lcfg.add_argument("--workspace", default=".", help="Workspace root")
     p_lcfg.add_argument("--mode", choices=["local-only", "federated-sync"], default=None, help="Sync mode")
-    p_lcfg.add_argument("--domains", default=None, help=f"Comma-separated industry domains ({', '.join(SUPPORTED_DOMAINS)})")
+    p_lcfg.add_argument("--domains", default=None, help=f"Comma-separated industry domains ({', '.join(_CLI_SUPPORTED_DOMAINS)})")
     p_lcfg.add_argument("--auto-push", dest="auto_push", action="store_true", default=None, help="Enable automatic git push on Frontier lesson creation")
     p_lcfg.add_argument("--no-auto-push", dest="auto_push", action="store_false", help="Disable automatic git push")
 
@@ -184,7 +264,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ldist.add_argument("--ledger", default=".kintsugi/scars.json", help="Path to scars.json")
     p_ldist.add_argument("--id", required=True, help="Lesson ID (e.g. KL-API-002)")
     p_ldist.add_argument("--title", required=True, help="One-line lesson title")
-    p_ldist.add_argument("--domain", default="ai-agents-mcp", choices=list(SUPPORTED_DOMAINS), help="Industry domain")
+    p_ldist.add_argument("--domain", default="ai-agents-mcp", choices=list(_CLI_SUPPORTED_DOMAINS), help="Industry domain")
     p_ldist.add_argument("--severity", default="HIGH", choices=["CRITICAL", "HIGH", "MEDIUM", "LOW"])
     p_ldist.add_argument("--language", default="python", help="Target language")
     p_ldist.add_argument("--model", required=True, help="Synthesizing model identifier (e.g. deepseek-r1, gpt-5.4, claude-opus-4)")
@@ -547,7 +627,10 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _load_or_seed_ledger(ledger_path: str | Path, workspace_root: str | Path = ".") -> ScarLedger:
+def _load_or_seed_ledger(ledger_path: str | Path, workspace_root: str | Path = ".") -> Any:
+    from kintsugi.ledger import ScarLedger
+    from kintsugi.packs import load_installed_pack_scars
+
     ledger = ScarLedger(ledger_path, ensure_builtin_crs=True)
     if not ledger.all():
         ledger.bootstrap_starter_pack()
@@ -559,6 +642,7 @@ def _load_or_seed_ledger(ledger_path: str | Path, workspace_root: str | Path = "
 def main(argv: Optional[List[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    _bind_cli_symbols(getattr(args, "command", None))
 
     if args.command == "init":
         ws = Path(args.workspace)

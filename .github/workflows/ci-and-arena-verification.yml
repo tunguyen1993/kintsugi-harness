@@ -41,6 +41,9 @@ jobs:
           test -x target/release/kintsugi-rs
           test -x target/release/rust-neuro-symbolic-core
 
+      - name: Verify cloud-sandbox manifest SHA-256 sync
+        run: python3 scripts/refresh_manifest.py --check
+
       - name: Run full pytest suite
         env:
           PYTHONPATH: src:tests

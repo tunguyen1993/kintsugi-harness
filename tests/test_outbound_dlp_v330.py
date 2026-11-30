@@ -147,24 +147,46 @@ def test_pre_push_fail_closed_no_upstream_non_ascii_deleted_env_and_non_git(tmp_
     assert merge_rep["ok"] is False
     assert any(l["category"] == "GITHUB_TOKEN" for l in merge_rep["leaks"])
 
-    # 6. `scrub=True` mutating a tracked file MUST fail closed so user re-commits scrubbed tree
+    # 6. Binary `.so` file MUST NEVER be corrupted by `scrub=True`, while strict UTF-8 file scrubs & forces recommit
     repo_s = tmp_path / "scrub_work"
     repo_s.mkdir()
     _git(repo_s, "init")
     _git(repo_s, "config", "user.name", "Test Dev")
     _git(repo_s, "config", "user.email", "test@users.noreply.github.com")
+    fake_so_bytes = b"\x7fELF\x00\x01\x02" + ("gh" + "p_" + "BinaryPayloadNotText1234567890").encode("ascii") + b"\x00\xff\xfe"
+    (repo_s / "native.so").write_bytes(fake_so_bytes)
     (repo_s / "note.txt").write_text("k=" + "gh" + "p_" + "ScrubMeSecretToken1234567890AB\n", encoding="utf-8")
-    _git(repo_s, "add", "note.txt")
+    _git(repo_s, "add", "native.so", "note.txt")
     sc_rep = scan_git_repository_outbound(repo_s, scrub=True)
     assert sc_rep["ok"] is False
     assert sc_rep["status"] == "BLOCKED_OUTBOUND_DLP_SCRUBBED_RECOMMIT_REQUIRED"
     assert "note.txt" in sc_rep["scrubbed_files"]
+    assert "native.so" not in sc_rep["scrubbed_files"]
+    assert (repo_s / "native.so").read_bytes() == fake_so_bytes
 
-    # 7. Worktree-safe hook installation & CLI exit code 1
+    # 6b. Deleting a `-- comment` line in a staged diff MUST NOT trigger false-positive leak
+    repo_d = tmp_path / "diff_comment_work"
+    repo_d.mkdir()
+    _git(repo_d, "init")
+    _git(repo_d, "config", "user.name", "Test Dev")
+    _git(repo_d, "config", "user.email", "test@users.noreply.github.com")
+    (repo_d / "q.sql").write_text("-- old comment\nSELECT 1;\n", encoding="utf-8")
+    _git(repo_d, "add", "q.sql")
+    _git(repo_d, "commit", "-m", "init sql")
+    (repo_d / "q.sql").write_text("SELECT 2;\n", encoding="utf-8")
+    _git(repo_d, "add", "q.sql")
+    assert scan_git_repository_outbound(repo_d)["ok"] is True
+
+    # 7. Worktree-safe hook installation MUST backup existing custom hook & pin sys.executable
+    existing_hook = repo / ".git" / "hooks" / "pre-push"
+    existing_hook.parent.mkdir(parents=True, exist_ok=True)
+    existing_hook.write_text("#!/bin/sh\necho custom-hook\n", encoding="utf-8")
     hp = install_pre_push_hook(repo)
     assert hp.is_file() and (hp.stat().st_mode & 0o111) != 0
+    backups = list(hp.parent.glob("pre-push.bak.*"))
+    assert len(backups) == 1 and "custom-hook" in backups[0].read_text(encoding="utf-8")
     hook_txt = hp.read_text(encoding="utf-8")
-    assert "--pre-push-stdin" in hook_txt and "--remote-name" in hook_txt
+    assert "--pre-push-stdin" in hook_txt and "--remote-name" in hook_txt and "PY_BIN=" in hook_txt
     rc = cli_main(["pre-push-scan", "--workspace", str(repo), "--json"])
     assert rc == 1
     assert json.loads(capsys.readouterr().out)["ok"] is False

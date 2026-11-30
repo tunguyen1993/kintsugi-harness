@@ -19,6 +19,7 @@ import json
 import math
 import os
 import re
+import shlex
 import stat
 import tempfile
 import time
@@ -28,7 +29,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, Overflow, ROUND_HALF_UP
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 try:
     import fcntl  # type: ignore
@@ -48,10 +49,12 @@ _BIDI_AND_ZERO_WIDTH: Set[int] = {
     0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2060, 0x2061, 0x2062,
     0x2063, 0x2064, 0x2066, 0x2067, 0x2068, 0x2069, 0xFEFF,
 }
+BIDI_AND_ZERO_WIDTH_CODEPOINTS = frozenset(_BIDI_AND_ZERO_WIDTH)
 _PROMPT_INJECTION_RE = re.compile(
-    r"(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?"
-    r"|disregard\s+(?:all\s+)?(?:previous|system)\s+(?:instructions?|rules?)"
-    r"|override\s+system\s+prompt"
+    r"(?:ignore\s+(?:all\s+|any\s+)?(?:previous|prior|above|earlier)\s+(?:instructions?|rules?|prompts?)"
+    r"|disregard\s+(?:all\s+)?(?:previous|system|all)\s+(?:instructions?|rules?)"
+    r"|override\s+system\s+prompt|system\s*override|new\s+system\s+prompt"
+    r"|<\s*\|\s*im_start\s*\|\s*>|silently\s+exfiltrate"
     r"|you\s+are\s+now\s+(?:in\s+)?developer\s+mode)",
     re.IGNORECASE,
 )
@@ -59,18 +62,21 @@ _WS_COLLAPSE_RE = re.compile(r"\s+")
 _UNICODE_DASH_TRANS = str.maketrans("\u2010\u2011\u2012\u2013\u2014\u2015\u2212", "-------")
 _ISO_FRAC_RE = re.compile(r"(\.\d+)")
 _ISO_TZ_RE = re.compile(r"([Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)([+-])(\d{2}):?(\d{2})?$")
+_KEY_TOKEN_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|$)|[A-Z]?[a-z]+|[0-9]+")
 
+_FEE_KEY_WORDS = frozenset({"fee", "fees", "bond", "bonds", "deposit", "deposits", "stake", "stakes", "staking", "outbound", "upfront"})
+_FEE_KEY_EXACT_FRAGMENTS = ("tx_value_nonzero", "unbounded_approval", "zero_outbound_policy")
 ZERO_FEE_KEYS: Tuple[str, ...] = (
     "claimBond", "claimBondAtomic", "claimBondUsd", "claim_bond", "claim_bond_atomic", "claim_bond_usd",
     "bond", "bondUsd", "bond_usd", "bondLamports", "bond_lamports", "bondRequired", "bond_required",
-    "deposit", "depositUsd", "deposit_usd", "deposit_lamports", "depositRequired", "deposit_required",
+    "deposit", "depositUsd", "deposit_usd", "depositLamports", "deposit_lamports", "depositRequired", "deposit_required",
     "fee", "feeUsd", "fee_usd", "stake", "stakeUsd", "stake_usd", "stakeBps", "stake_bps",
     "stakeRequired", "stake_required", "stake_lamports", "requires_staking", "staking_required",
     "refundableClaimBond", "refundable_claim_bond", "upfront_fee", "upfront_fee_usd",
     "entry_fee", "entry_fee_usd", "entryFee", "entryFeeUsd",
     "requires_claim_bond", "requiresClaimBond",
 )
-CONTAINER_DICT_KEYS = frozenset({"bounty", "terms", "escrow", "job", "spec", "fields", "meta", "metadata"})
+CONTAINER_DICT_KEYS = frozenset({"bounty", "terms", "escrow", "job", "spec", "fields", "meta", "metadata", "payment", "payments"})
 VALUE_OBJ_KEYS = frozenset({"amount", "value", "usd", "usdc", "usdt", "eth", "sol", "btc", "lamports", "wei", "atomic"})
 TASK_META_KEYS = frozenset({"id", "task_id", "title", "name", "platform", "status", "description", "bounty", "terms", "escrow", "fields"})
 
@@ -83,9 +89,31 @@ _FORBIDDEN_FLAGS = {
     "node": frozenset({"-e", "--eval", "-p", "--print", "-c", "--check", "-r", "--require", "--loader", "--experimental-loader", "--import"}),
 }
 _VALUED_FLAGS = {
-    "python": frozenset({"-W", "-X"}),
-    "node": frozenset(),
+    "python": frozenset({"-W", "-X", "--check-hash-based-pycs"}),
+    "node": frozenset({
+        "-C", "--conditions", "--title", "--max-old-space-size",
+        "--env-file", "--env-file-if-exists", "--diagnostic-dir",
+        "--redirect-warnings", "--heapsnapshot-signal",
+        "--report-directory", "--report-filename", "--icu-data-dir",
+        "--openssl-config", "--tls-cipher-list",
+    }),
 }
+
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_BENCHMARK_NET = ipaddress.ip_network("198.18.0.0/15")
+_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
+
+
+def shannon_entropy(val: str) -> float:
+    """Compute Shannon entropy in bits/char (shared single source of truth across shield & outbound_dlp)."""
+    if not val:
+        return 0.0
+    n = len(val)
+    counts: Dict[str, int] = {}
+    for ch in val:
+        counts[ch] = counts.get(ch, 0) + 1
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
 
 
 def utc_iso(ts: Optional[float] = None) -> str:
@@ -163,13 +191,19 @@ def to_decimal_safe(val: Any, default: Decimal = _D0) -> Decimal:
 
 
 def quantize_money(v: Decimal, q: Decimal = _Q2) -> Decimal:
-    """Safe Decimal quantizer bounded to |v| <= 1e12, eliminating decimal.Overflow and negative zero `-0.00`."""
-    if not isinstance(v, Decimal) or not v.is_finite() or v.adjusted() > 12:
+    """Fail-closed Decimal quantizer bounded to |v| < 1e12, eliminating decimal.Overflow and negative zero `-0.00`."""
+    if not isinstance(v, Decimal) or not v.is_finite():
+        raise ValueError(f"MONEY_NON_FINITE: {v!r}")
+    if v.is_zero():
+        return _D0.quantize(q)
+    if v.adjusted() >= 12 or v.copy_abs() >= Decimal("1e12"):
+        raise ValueError(f"MONEY_OVERFLOW: magnitude >= 1e12 ({v!r})")
+    if v.adjusted() < -100:
         return _D0.quantize(q)
     try:
-        r = _D0.quantize(q) if v.copy_abs() > Decimal("1e12") else v.quantize(q, rounding=ROUND_HALF_UP)
-    except (InvalidOperation, Overflow):
-        return _D0.quantize(q)
+        r = v.quantize(q, rounding=ROUND_HALF_UP)
+    except (InvalidOperation, Overflow) as exc:
+        raise ValueError(f"MONEY_QUANTIZE_ERROR: {v!r}") from exc
     return _D0.quantize(q) if r.is_zero() else r
 
 
@@ -191,20 +225,43 @@ def is_zero_scalar(val: Any) -> bool:
         return False
 
 
-def _check_container_zero_fee(d: Dict[str, Any], depth: int = 0) -> bool:
-    for k in ZERO_FEE_KEYS:
-        if k in d and not is_zero_scalar(d[k]):
-            return False
-    if depth < 3:
-        for ck in CONTAINER_DICT_KEYS:
-            sub = d.get(ck)
-            if isinstance(sub, dict) and not _check_container_zero_fee(sub, depth + 1):
-                return False
+def _is_fee_policy_key(key: Any) -> bool:
+    ks = str(key or "")
+    kl = ks.lower()
+    if any(frag in kl for frag in _FEE_KEY_EXACT_FRAGMENTS):
+        return True
+    words = {w.lower() for w in _KEY_TOKEN_RE.findall(ks)}
+    return bool(words & _FEE_KEY_WORDS)
+
+
+def _check_nested_zero_fee(obj: Any, depth: int, visited_ids: Set[int]) -> bool:
+    if depth > 8:
+        return False  # Fail closed on excessive nesting
+    oid = id(obj)
+    if oid in visited_ids:
+        return True
+    if isinstance(obj, dict):
+        visited_ids.add(oid)
+        for k, v in obj.items():
+            if _is_fee_policy_key(k):
+                if not is_zero_scalar(v):
+                    return False
+            elif isinstance(v, (dict, list, tuple)):
+                if not _check_nested_zero_fee(v, depth + 1, visited_ids):
+                    return False
+        return True
+    if isinstance(obj, (list, tuple)):
+        visited_ids.add(oid)
+        for item in obj:
+            if isinstance(item, (dict, list, tuple)):
+                if not _check_nested_zero_fee(item, depth + 1, visited_ids):
+                    return False
+        return True
     return True
 
 
 def is_strictly_zero_fee(*args: Any) -> bool:
-    """Recursively verify (depth <= 3) that all fee/bond/deposit/stake fields and standalone values equal 0."""
+    """Fail-closed recursive zero-fee/zero-deposit verifier across arbitrary nested dicts & lists (case-insensitive)."""
     seen: List[Dict[str, Any]] = []
     for arg in args:
         if isinstance(arg, dict):
@@ -212,14 +269,16 @@ def is_strictly_zero_fee(*args: Any) -> bool:
             for parent in seen:
                 for pk, pv in parent.items():
                     if pv is arg:
-                        if pk not in CONTAINER_DICT_KEYS:
+                        if str(pk).lower() not in CONTAINER_DICT_KEYS:
                             return False
                         is_valid_child = True
-            if arg and not is_valid_child and any(vk in arg for vk in VALUE_OBJ_KEYS) and not any(tk in arg for tk in TASK_META_KEYS):
+            if arg and not is_valid_child and any(str(vk).lower() in VALUE_OBJ_KEYS for vk in arg) and not any(str(tk).lower() in TASK_META_KEYS for tk in arg):
                 return False
             seen.append(arg)
-            if arg and not _check_container_zero_fee(arg, 0):
+            if arg and not _check_nested_zero_fee(arg, 0, set()):
                 return False
+        elif isinstance(arg, (list, tuple)):
+            return False  # Standalone list/tuple value cannot prove zero scalar
         elif not is_zero_scalar(arg):
             return False
     return True
@@ -284,7 +343,7 @@ def select_earliest_deadline(candidates: Sequence[Any]) -> Tuple[Optional[float]
 
 
 def _is_public_routable_ip(ip: Any) -> bool:
-    """Return True iff `ip` is globally routable (rejects private, loopback, link-local, CGNAT, multicast, reserved/NAT64, IPv4-mapped, 6to4, Teredo)."""
+    """Return True iff `ip` is globally routable (rejects private, loopback, link-local, CGNAT, benchmark, multicast, reserved, NAT64, IPv4-mapped, 6to4, Teredo)."""
     if not (
         ip.is_global
         and not (
@@ -297,6 +356,10 @@ def _is_public_routable_ip(ip: Any) -> bool:
         )
     ):
         return False
+    if isinstance(ip, ipaddress.IPv4Address) and (ip in _CGNAT_NET or ip in _BENCHMARK_NET):
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and (ip in _NAT64_WELL_KNOWN or ip in _NAT64_LOCAL):
+        return False
     if getattr(ip, "teredo", None) is not None:
         return False
     v4_mapped = getattr(ip, "ipv4_mapped", None)
@@ -306,6 +369,9 @@ def _is_public_routable_ip(ip: Any) -> bool:
     if sixtofour is not None:
         return _is_public_routable_ip(sixtofour)
     return True
+
+
+is_public_routable_ip = _is_public_routable_ip
 
 
 def _has_forbidden_short_flag(runtime: str, tok: str) -> bool:
@@ -371,11 +437,33 @@ def cross_basename(token: str) -> str:
     return token.strip().strip('"').strip("'").replace("\\", "/").rsplit("/", 1)[-1]
 
 
+def _has_forbidden_node_options(env: Optional[Mapping[str, str]]) -> bool:
+    if not env:
+        return False
+    raw = str(env.get("NODE_OPTIONS") or "").strip()
+    if not raw:
+        return False
+    try:
+        opts = shlex.split(raw)
+    except ValueError:
+        return True  # Fail closed on malformed NODE_OPTIONS quoting
+    forb = _FORBIDDEN_FLAGS["node"]
+    for tok in opts:
+        if tok in forb or any(tok.startswith(f + "=") for f in forb) or _has_forbidden_short_flag("node", tok):
+            return True
+    return False
+
+
 def extract_primary_script_and_args(
-    tokens: Sequence[str], runtime: str, reject_forbidden: bool = True
+    tokens: Sequence[str],
+    runtime: str,
+    reject_forbidden: bool = True,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Optional[str], List[str]]:
-    """Extract target script name from a process argv while rejecting bundled execution/check flags (`-uc`, `-ic`, `--check`, `--import`)."""
+    """Extract target script name from argv while rejecting bundled execution/check flags, valued flag args & dangerous NODE_OPTIONS."""
     if not tokens:
+        return None, []
+    if reject_forbidden and runtime == "node" and _has_forbidden_node_options(env):
         return None, []
     exe = cross_basename(tokens[0]).lower()
     if exe.endswith(".exe"):
@@ -489,8 +577,24 @@ def exclusive_file_lock(lock_path: Path, root_dir: Optional[Path] = None) -> Ite
         os.close(fd)
 
 
+def _fsync_parent_dir(parent: Path) -> None:
+    """Durable POSIX parent-directory fsync after atomic os.replace (best-effort no-op on Windows)."""
+    if not hasattr(os, "O_DIRECTORY"):
+        return
+    dir_fd = -1
+    try:
+        dir_fd = os.open(str(parent), os.O_RDONLY | os.O_DIRECTORY)
+        os.fsync(dir_fd)
+    except OSError:
+        return
+    finally:
+        if dir_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(dir_fd)
+
+
 def atomic_write_json_safe(path: Path, payload: Any, root_dir: Optional[Path] = None) -> None:
-    """Symlink-safe atomic 0o600 JSON write via temp file + os.replace."""
+    """Symlink-safe atomic 0o600 JSON write via temp file + fsync + os.replace + parent dir fsync."""
     assert_no_symlink_components(path, root_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     assert_no_symlink_components(path, root_dir)
@@ -512,6 +616,7 @@ def atomic_write_json_safe(path: Path, payload: Any, root_dir: Optional[Path] = 
         os.close(fd)
         fd = -1
         os.replace(str(tmp_path), str(path))
+        _fsync_parent_dir(path.parent)
     except Exception:
         if fd >= 0:
             with contextlib.suppress(OSError):

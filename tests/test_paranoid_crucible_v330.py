@@ -52,9 +52,14 @@ def test_sanitizer_blocks_nfkc_expansion_cc_and_whitespace() -> None:
 
 
 def test_decimal_overflow_strict_int_and_zero_fee_polymorphism() -> None:
-    for extreme in ("1e1000000", "-1e1000000", "9e999999", "1e-1000000", "0e1000000"):
-        assert quantize_money(Decimal(extreme), Decimal("0.000001")) == Decimal("0.000000")
+    for extreme in ("1e1000000", "-1e1000000", "9e999999", "NaN", "Infinity"):
+        with pytest.raises(ValueError):
+            quantize_money(Decimal(extreme), Decimal("0.000001"))
         assert to_decimal_safe(extreme) == Decimal("0")
+    for money_cap in ("1e12", "-1e12"):
+        with pytest.raises(ValueError):
+            quantize_money(Decimal(money_cap), Decimal("0.000001"))
+    assert quantize_money(Decimal("1e-1000000"), Decimal("0.000001")) == Decimal("0.000000")
     assert str(quantize_money(Decimal("-1e-1000000"))) == "0.00"
     assert is_zero_scalar("1e1000000") is False and is_zero_scalar("0e1000000") is True
     for bad_int in (0.9, True, Decimal("0.9"), Fraction(9, 10), b"9" * 105, "9" * 4301, float("inf")):
@@ -62,12 +67,28 @@ def test_decimal_overflow_strict_int_and_zero_fee_polymorphism() -> None:
     assert safe_int_strict("42", -1) == 42
     assert safe_int_strict(42, -1) == 42
 
-    # Clean container child dict allowed; standalone money dict & nested fees rejected
-    clean = {"id": "t1", "bounty": {"amount": "25.00", "currency": "USD"}}
+    # Clean container child dict allowed; standalone money dict, mixed-case keys, nested dicts & lists rejected
+    from kintsugi.shield import is_public_non_ssrf_host, is_safe_regex_pattern, is_strictly_zero_bond
+
+    clean = {"id": "t1", "bounty": {"amount": "25.00", "currency": "USD"}, "feedback": "great"}
     assert is_strictly_zero_fee(clean, clean["bounty"]) is True
-    assert is_strictly_zero_fee({"amount": "10.00"}) is False
-    assert is_strictly_zero_fee({"id": "t2", "terms": {"bond": {"amount": "5.00"}}}) is False
-    assert is_strictly_zero_fee({"id": "t3", "requires_claim_bond": True}) is False
+    assert is_strictly_zero_bond(clean, clean["bounty"]) is True
+    for bad_task in (
+        {"amount": "10.00"},
+        {"id": "t2", "terms": {"bond": {"amount": "5.00"}}},
+        {"id": "t3", "requires_claim_bond": True},
+        {"id": "t4", "terms": [{"Fee": 5}]},
+        {"id": "t5", "payment": {"depositAmount": "1.00"}},
+        {"id": "t6", "DEPOSIT": "0.01"},
+    ):
+        assert is_strictly_zero_fee(bad_task) is False, f"zero_fee should reject {bad_task}"
+        assert is_strictly_zero_bond(bad_task) is False, f"shield zero_bond should reject {bad_task}"
+
+    # Unified SSRF & isolated ReDoS checks in shield.py
+    for bad_ip in ("64:ff9b::127.0.0.1", "2002:7f00:0001::", "2001:0000:0808:0808:8000:0000:f7f7:f7f7"):
+        assert is_public_non_ssrf_host(bad_ip) is False
+    ok_re, _ = is_safe_regex_pattern(r"(?:a|aa)+$")
+    assert ok_re is False
 
 
 def test_earliest_deadline_ssrf_interpreter_kill_switch_and_atomic_io(tmp_path: Path) -> None:
@@ -117,8 +138,10 @@ def test_earliest_deadline_ssrf_interpreter_kill_switch_and_atomic_io(tmp_path: 
     assert extract_primary_script_and_args(["node", "--import=data:text/javascript,1", "srv.js"], "node") == (None, [])
     assert extract_primary_script_and_args(["node", "--experimental-loader=hook.mjs", "srv.js"], "node") == (None, [])
     assert extract_primary_script_and_args(["node", "-r", "hook.js", "srv.js"], "node") == (None, [])
+    assert extract_primary_script_and_args(["node", "-C", "dev", "srv.js"], "node") == ("srv.js", [])
+    assert extract_primary_script_and_args(["node", "srv.js"], "node", env={"NODE_OPTIONS": "--require=evil.js"}) == (None, [])
     assert extract_primary_script_and_args(["python3", "-u", "worker.py", "--daemon"], "python") == ("worker.py", ["--daemon"])
-    assert extract_primary_script_and_args(["python3", "-Wmodule", "-Xtracemalloc", "worker.py"], "python") == ("worker.py", [])
+    assert extract_primary_script_and_args(["python3", "--check-hash-based-pycs", "always", "-Wmodule", "-Xtracemalloc", "worker.py"], "python") == ("worker.py", [])
 
     assert is_kill_switch_engaged(tmp_path, env={}) == (False, "")
     (tmp_path / "KILL_SWITCH").write_text("owner_stop\n", encoding="utf-8")

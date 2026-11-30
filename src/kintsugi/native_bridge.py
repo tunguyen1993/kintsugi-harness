@@ -28,6 +28,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import warnings
 import weakref
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -401,12 +402,14 @@ class NativeBridge:
         pin_manifest_path: Optional[Union[str, Path]] = None,
         auto_build: bool = False,
         allow_fallback: bool = True,
+        fail_on_tamper: bool = False,
     ) -> None:
         self.repo_root = (
             Path(repo_root).resolve() if repo_root is not None else Path(__file__).resolve().parents[2]
         )
         self.expected_dylib_path = self.repo_root / "target" / "release" / _cdylib_filename()
         self.allow_fallback = allow_fallback
+        self.fail_on_tamper = fail_on_tamper
         self._explicit_pin_manifest_path = pin_manifest_path
         self._raw_rust_bin_candidate = self._resolve_rust_bin(rust_bin)
         self._stage_dirs: List[tempfile.TemporaryDirectory[str]] = []
@@ -420,13 +423,15 @@ class NativeBridge:
         self.rust_bin: Optional[Path] = None
         self.rust_bin_sha256: Optional[str] = None
         self.fallback_reason: Optional[str] = None
+        self.tamper_detected: bool = False
 
         self._load_verified_cdylib(
             requested_dylib=dylib_path,
             expected_sha256=expected_sha256,
             auto_build=auto_build,
         )
-        if not self.cdylib_loaded and self.allow_fallback:
+        # Fallback to independently SHA-256-pinned `kintsugi-rs` only when allow_fallback=True & not fail_on_tamper
+        if not self.cdylib_loaded and self.allow_fallback and not (self.fail_on_tamper and self.tamper_detected):
             self._load_verified_rust_bin(expected_rust_bin_sha256=expected_rust_bin_sha256)
 
     def close(self) -> None:
@@ -477,6 +482,18 @@ class NativeBridge:
         self.cdylib_loaded = False
         self.abi_version = None
         self.fallback_reason = reason
+        if "SHA256_MISMATCH" in reason:
+            self.tamper_detected = True
+            warnings.warn(
+                f"KINTSUGI_NATIVE_TAMPER_DETECTED: {reason}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            if self.fail_on_tamper:
+                self.close()
+                if exc is not None:
+                    raise exc
+                raise PermissionError(f"CDYLIB_TAMPER_DETECTED: {reason}")
         if not self.allow_fallback:
             self.close()
             if exc is not None:
@@ -580,8 +597,6 @@ class NativeBridge:
                     check_colocated_pin=False,
                 )
                 if not self.expected_dylib_path.is_file() or existing_pin is None:
-                    if self.expected_dylib_path.is_file() and existing_pin is None:
-                        self.expected_dylib_path.unlink()
                     build_verified_cdylib(
                         self.repo_root,
                         pin_manifest_path=self._explicit_pin_manifest_path,
