@@ -33,6 +33,16 @@ impl HookEvaluation {
     }
 
     #[inline]
+    fn continue_host_prompt() -> Self {
+        let inner = JsonObj::with_capacity(48).str("hookEventName", "PreToolUse").finish();
+        Self {
+            allowed: true,
+            reason: None,
+            json: JsonObj::with_capacity(96).bool("continue", true).raw("hookSpecificOutput", &inner).finish(),
+        }
+    }
+
+    #[inline]
     fn deny(reason: impl Into<String>) -> Self {
         let r = reason.into();
         let inner = JsonObj::with_capacity(128 + r.len())
@@ -287,6 +297,155 @@ pub fn evaluate_pre_tool_detailed(raw_stdin: &str, min_block_severity: Severity,
     HookEvaluation::deny(format!("[@KML/1 JIT Guard] Blocked {} ({}): {} | Fix: {}", first.scar_id, first.severity.as_str(), first.title, first.fix_hint))
 }
 
+fn contains_network_verb(lower: &str) -> bool {
+    const VERBS: [&str; 7] = ["ssh", "scp", "sftp", "sshpass", "rsync", "curl", "wget"];
+    lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .any(|tok| {
+            let base = tok.rsplit('/').next().unwrap_or(tok);
+            VERBS.contains(&base)
+        })
+}
+
+fn contains_hex_octal_or_mapped_ip(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("::ffff:") {
+        return true;
+    }
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i + 5 < bytes.len() {
+        let at_boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if at_boundary && bytes[i] == b'0' && bytes[i + 1] == b'x' {
+            let mut hex_len = 0usize;
+            while i + 2 + hex_len < bytes.len() && bytes[i + 2 + hex_len].is_ascii_hexdigit() {
+                hex_len += 1;
+            }
+            if hex_len >= 4 {
+                return true;
+            }
+        }
+        if at_boundary && bytes[i] == b'0' && i + 4 < bytes.len() {
+            let mut oct_len = 0usize;
+            while oct_len < 3 && i + 1 + oct_len < bytes.len() && (b'0'..=b'7').contains(&bytes[i + 1 + oct_len]) {
+                oct_len += 1;
+            }
+            if oct_len >= 2
+                && i + 1 + oct_len + 1 < bytes.len()
+                && bytes[i + 1 + oct_len] == b'.'
+                && bytes[i + 1 + oct_len + 1].is_ascii_digit()
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Evaluate `PreToolUse` in host-safe v4.0 mode: preserves the host's normal confirmation prompt
+/// (`{"continue":true,...}` without `permissionDecision`) on clean tool calls, enforces network
+/// obfuscated-IP checks, and optionally checks workspace `.kintsugi/scars.kml` dynamic rules.
+pub fn evaluate_pre_tool_detailed_host_safe(
+    raw_stdin: &str,
+    min_block_severity: Severity,
+    explicit_workspace: Option<&Path>,
+) -> HookEvaluation {
+    let base = evaluate_pre_tool_detailed(raw_stdin, min_block_severity, explicit_workspace);
+    if !base.allowed {
+        return base;
+    }
+    let Ok(root_val) = parse_json_value(raw_stdin.trim()) else {
+        return HookEvaluation::deny("[@KML/1 S3 Fail-Closed] Invalid JSON PreToolUse payload");
+    };
+    let Some(root) = root_val.as_object() else {
+        return HookEvaluation::deny("[@KML/1 S3 Fail-Closed] PreToolUse root must be a JSON object");
+    };
+    let tool_input_val = root.get("tool_input").or_else(|| root.get("toolCall"));
+    let ti_obj = tool_input_val.and_then(|v| v.as_object());
+    let tool_name = root.get("tool_name").or_else(|| root.get("tool")).and_then(|v| v.as_str()).unwrap_or("");
+    let Ok(fields) = extract_pre_tool_fields(root, ti_obj, tool_name) else {
+        return HookEvaluation::deny("[@KML/1 S3 Fail-Closed] Invalid PreToolUse fields");
+    };
+    let shell_tool = is_shell_tool_name(tool_name);
+    let _file_path = ["file_path", "path", "Path", "target_file"]
+        .iter()
+        .find_map(|k| ti_obj.and_then(|o| o.get(*k)).or_else(|| root.get(*k)))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+
+    for f in &fields {
+        if (f.role == FieldRole::ShellCommand || (shell_tool && f.role == FieldRole::SourceCode))
+            && contains_network_verb(&f.text.to_ascii_lowercase())
+            && contains_hex_octal_or_mapped_ip(&f.text)
+        {
+            return HookEvaluation::deny(
+                "[@KML/1 JIT Guard] Blocked KS-NET-OBFUSCATED-IP (CRITICAL): Hex/octal/IPv4-mapped IP bypass attempt in network command | Fix: Use canonical DNS hostnames or standard decimal public IPs",
+            );
+        }
+    }
+
+    #[cfg(feature = "rule-ir")]
+    {
+        let env_ws = env::var_os("KINTSUGI_TRUSTED_WORKSPACE").unwrap_or_default();
+        let trust_base: PathBuf = match explicit_workspace {
+            Some(p) => p.to_path_buf(),
+            None if !env_ws.is_empty() => PathBuf::from(env_ws),
+            None => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        };
+        if let Some(real_trust) = resolve_trusted_workspace_dir(&trust_base) {
+            let dyn_rules_path = real_trust.join(".kintsugi").join("dynamic_rules.json");
+            match fs::symlink_metadata(&dyn_rules_path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 512 * 1024 {
+                        return HookEvaluation::deny(
+                            "[@KML/1 S3 Fail-Closed] Workspace .kintsugi/dynamic_rules.json is symlinked, non-regular, or exceeds 512 KiB policy limit",
+                        );
+                    }
+                    let dyn_reg = match crate::dynamic_rules::DynamicRuleRegistry::load_from_path(&dyn_rules_path) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            return HookEvaluation::deny(format!(
+                                "[@KML/1 S3 Fail-Closed] Failed to load present workspace .kintsugi/dynamic_rules.json: {err}"
+                            ));
+                        }
+                    };
+                    for f in &fields {
+                        if f.text.is_empty() {
+                            continue;
+                        }
+                        let lang = if f.role == FieldRole::ShellCommand || shell_tool {
+                            "shell"
+                        } else {
+                            infer_pretool_source_language(_file_path, &f.text)
+                        };
+                        let disp = if _file_path.is_empty() { f.field_path.as_str() } else { _file_path };
+                        let dyn_findings = dyn_reg.scan_buffer(&f.text, disp, lang, min_block_severity);
+                        if let Some(first) = dyn_findings.first() {
+                            return HookEvaluation::deny(format!(
+                                "[@KML/1 JIT Guard] Blocked {} ({}): {} | Fix: {}",
+                                first.scar_id,
+                                first.severity.as_str(),
+                                first.title,
+                                first.fix_hint
+                            ));
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return HookEvaluation::deny(format!(
+                        "[@KML/1 S3 Fail-Closed] Unable to inspect workspace .kintsugi/dynamic_rules.json: {err}"
+                    ));
+                }
+            }
+        }
+    }
+
+    HookEvaluation::continue_host_prompt()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,5 +473,9 @@ mod tests {
         assert!(evaluate_pre_tool_detailed(r#"{"tool_name":"Bash","tool_input":{"command":"echo 'el.innerHTML = msg'"}}"#, Severity::Low, None).allowed);
         assert!(!evaluate_pre_tool_detailed("{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"a.py\",\"old_string\":\"x\",\"new_string\":\"\\ufeffy\"}}", Severity::High, None).allowed);
         assert!(evaluate_pre_tool_detailed("{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"a.py\",\"content\":\"\\ufeffx = 1\\n\"}}", Severity::High, None).allowed);
+        let hs_clean = evaluate_pre_tool_detailed_host_safe(r#"{"tool_name":"Bash","tool_input":{"command":"echo hello"}}"#, Severity::High, None);
+        assert!(hs_clean.allowed && hs_clean.json.contains("\"continue\":true") && !hs_clean.json.contains("permissionDecision"));
+        let hs_hex = evaluate_pre_tool_detailed_host_safe(r#"{"tool_name":"Bash","tool_input":{"command":"curl http://0x7f000001/secret"}}"#, Severity::High, None);
+        assert!(!hs_hex.allowed && hs_hex.json.contains("\"permissionDecision\":\"deny\""));
     }
 }

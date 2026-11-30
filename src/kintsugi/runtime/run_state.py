@@ -495,9 +495,12 @@ class CheckpointManager:
         next_status: Union[RunStatus, str],
         *,
         reason: str = "",
+        metadata_patch: Optional[Mapping[str, Any]] = None,
     ) -> RunStatus:
         """Transition persisted run status strictly according to `ALLOWED_TRANSITIONS`."""
         safe_id = validate_safe_run_id(run_id, field_name="run_id")
+        if metadata_patch is not None and not isinstance(metadata_patch, Mapping):
+            raise TypeError("metadata_patch must be a mapping")
         self.base_dir.mkdir(parents=True, exist_ok=True)
         with run_flock(self._lock_dir, safe_id):
             ckpt = self._read_checkpoint_unlocked(safe_id)
@@ -512,8 +515,35 @@ class CheckpointManager:
             nxt = sm.transition(next_status, reason=reason, step_id="lifecycle")
             ckpt["status"] = nxt.value
             ckpt["transition_history"] = sm.history
+            if metadata_patch is not None:
+                meta = ckpt.get("metadata")
+                if not isinstance(meta, dict):
+                    meta = {}
+                meta.update(copy.deepcopy(dict(metadata_patch)))
+                ckpt["metadata"] = meta
             self._write_checkpoint_unlocked(safe_id, ckpt)
             return nxt
+
+    def patch_metadata(
+        self,
+        run_id: str,
+        metadata_patch: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        """Atomically merge `metadata_patch` into persisted checkpoint metadata under `run_flock`."""
+        safe_id = validate_safe_run_id(run_id, field_name="run_id")
+        if not isinstance(metadata_patch, Mapping):
+            raise TypeError("metadata_patch must be a mapping")
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        with run_flock(self._lock_dir, safe_id):
+            ckpt = self._read_checkpoint_unlocked(safe_id)
+            if ckpt is None:
+                ckpt = self._empty_checkpoint(safe_id, status=RunStatus.PENDING)
+            meta = ckpt.get("metadata")
+            if not isinstance(meta, dict):
+                meta = {}
+            meta.update(copy.deepcopy(dict(metadata_patch)))
+            ckpt["metadata"] = meta
+            return self._write_checkpoint_unlocked(safe_id, ckpt)
 
     def is_step_committed(
         self,

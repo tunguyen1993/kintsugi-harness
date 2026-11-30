@@ -363,6 +363,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_inst = sub.add_parser("install-hooks", help="Wire Kintsugi into .claude/settings.json and .git/hooks/pre-commit")
     p_inst.add_argument("--workspace", default=".", help="Target repository root")
     p_inst.add_argument("--git", action="store_true", help="Also install .git/hooks/pre-commit")
+    p_inst.add_argument("--prefer-rust", action="store_true", help="Use native `kintsugi-rs hook claude-pre-tool --preserve-host-prompt` when available")
 
     # mcp
     p_mcp = sub.add_parser("mcp", help="Start Kintsugi stdio Model Context Protocol (MCP) server")
@@ -605,6 +606,55 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dlp.add_argument("--remote-name", default=None, help="Git remote name forwarded from pre-push hook ($1)")
     p_dlp.add_argument("--json", action="store_true", help="Output JSON report")
 
+    # gate (Kintsugi v4.0 Unified Gate: hook, mcp proxy, workspace write broker, boundary check)
+    p_gate = sub.add_parser("gate", help="Kintsugi v4.0 runtime gate (hook | mcp | write | boundary-check)")
+    gate_sub = p_gate.add_subparsers(dest="gate_action", required=True)
+    p_gh = gate_sub.add_parser("hook", help="Evaluate PreToolUse JSON on stdin (host-prompt-safe)")
+    p_gh.add_argument("--ledger", default=".kintsugi/scars.json", help="Path to scars.json")
+    p_gh.add_argument("--block-on", choices=["CRITICAL", "HIGH", "MEDIUM", "LOW"], default="HIGH")
+    p_gh.add_argument("--workspace", default=None, help="Trusted workspace root")
+
+    p_gm = gate_sub.add_parser("mcp", help="Run JSON-RPC stdio gate proxy wrapping an MCP server command")
+    p_gm.add_argument("--ledger", default=".kintsugi/scars.json", help="Path to scars.json")
+    p_gm.add_argument("--workspace", default=".", help="Trusted workspace root")
+    p_gm.add_argument("--allow-tool", action="append", default=None, help="Allowed MCP tool name (repeatable)")
+    p_gm.add_argument("--deny-tool", action="append", default=None, help="Denied MCP tool name (repeatable)")
+    p_gm.add_argument("--journal", default=None, help="Optional Ed25519 SignedActionReceipt .jsonl output path")
+    p_gm.add_argument("server_cmd", nargs=argparse.REMAINDER, help="Upstream MCP server command (after --)")
+
+    p_gw = gate_sub.add_parser("write", help="Execute a transactional brokered workspace.write")
+    p_gw.add_argument("--op-id", required=True, help="Idempotent operation ID")
+    p_gw.add_argument("--path", required=True, help="Workspace-relative target file path")
+    p_gw.add_argument("--content", default=None, help="UTF-8 content to stage and commit")
+    p_gw.add_argument("--input-file", default=None, help="Path to file containing candidate bytes")
+    p_gw.add_argument("--workspace", default=".", help="Workspace root directory")
+    p_gw.add_argument("--allow-prefix", action="append", default=None, help="Allowed relative write prefix")
+    p_gw.add_argument("--journal", default=".kintsugi/action_receipts.jsonl", help="Receipt journal path")
+    p_gw.add_argument("--ledger", default=".kintsugi/scars.json", help="Path to scars.json")
+    p_gw.add_argument("--advisory", action="store_true", help="Mark enforcement_mode='advisory' if direct shell write is not revoked")
+
+    gate_sub.add_parser("boundary-check", help="Verify Kintsugi v4.0 Core vs Ecosystem pack import boundary & LOC budget")
+
+    # verify-receipts
+    p_vr = sub.add_parser("verify-receipts", help="Offline verify Ed25519 SignedActionReceipt chain and optionally export in-toto Statement v1")
+    p_vr.add_argument("journal", help="Path to action_receipts.jsonl")
+    p_vr.add_argument("--public-key-hex", default=None, help="Trusted 64-hex Ed25519 public key")
+    p_vr.add_argument("--export-intoto", default=None, help="Output file path for in-toto Statement v1 JSON")
+    p_vr.add_argument("--subject-name", default="workspace", help="in-toto subject name")
+    p_vr.add_argument("--subject-sha256", default=None, help="in-toto subject sha256 digest")
+
+    # replay
+    p_rp = sub.add_parser("replay", help="Deterministically replay captured gate decisions offline with zero side effects")
+    p_rp.add_argument("journal", help="Path to action_receipts.jsonl")
+    p_rp.add_argument("--ledger", default=".kintsugi/scars.json", help="Candidate scars.json policy path")
+    p_rp.add_argument("--block-on", choices=["CRITICAL", "HIGH", "MEDIUM", "LOW"], default="HIGH")
+    p_rp.add_argument("--public-key-hex", default=None, help="Trusted 64-hex Ed25519 public key")
+
+    # verify-scars
+    p_vs = sub.add_parser("verify-scars", help="Verify executable fail-before/pass-after scar fixtures & benign holdout FP rate")
+    p_vs.add_argument("--ledger", default=".kintsugi/scars.json", help="Path to scars.json")
+    p_vs.add_argument("--starter-only", action="store_true", help="Verify starter pack scars only")
+
     return parser
 
 
@@ -620,9 +670,190 @@ def _load_or_seed_ledger(ledger_path: str | Path, workspace_root: str | Path = "
     return ledger
 
 
+def _fast_hook_pre_tool_entry(eff_argv: List[str]) -> Optional[int]:
+    """Fast-path `kintsugi hook claude-pre-tool` avoiding 40-subparser construction overhead."""
+    if len(eff_argv) < 2 or eff_argv[0] != "hook" or eff_argv[1] != "claude-pre-tool":
+        return None
+    if any(tok in ("-h", "--help") for tok in eff_argv[2:]):
+        return None
+    p = argparse.ArgumentParser(prog="kintsugi hook", add_help=False)
+    p.add_argument("kind")
+    p.add_argument("--ledger", default=".kintsugi/scars.json")
+    p.add_argument("--block-on", choices=["CRITICAL", "HIGH", "MEDIUM", "LOW"], default="HIGH")
+    p.add_argument("--workspace", default=None)
+    args = p.parse_args(eff_argv[1:])
+
+    from kintsugi.hooks import evaluate_claude_pre_tool_payload
+    from kintsugi.models import Severity
+
+    raw_stdin = sys.stdin.read().strip()
+    try:
+        payload = json.loads(raw_stdin) if raw_stdin else {}
+    except Exception:
+        print(
+            json.dumps(
+                {
+                    "decision": "deny",
+                    "reason": "FAIL-CLOSED HOOK GUARD: Invalid stdin JSON payload.",
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": "FAIL-CLOSED HOOK GUARD: Invalid stdin JSON payload.",
+                    },
+                }
+            )
+        )
+        return 0
+    ledger = _load_or_seed_ledger(args.ledger)
+    decision = evaluate_claude_pre_tool_payload(
+        payload,
+        ledger.all(),
+        block_threshold=Severity(args.block_on),
+        trusted_workspace_root=args.workspace,
+    )
+    print(json.dumps(decision))
+    return 0
+
+
+def _handle_v4_cli_commands(args: Any) -> Optional[int]:
+    """Handle Kintsugi v4.0 subcommands (`gate`, `verify-receipts`, `replay`, `verify-scars`) cleanly outside `main()`."""
+    cmd = getattr(args, "command", None)
+    if cmd == "gate":
+        act = args.gate_action
+        if act == "boundary-check":
+            from kintsugi.pack_manifest import verify_core_import_boundary
+
+            rep = verify_core_import_boundary()
+            print(json.dumps(rep, indent=2, ensure_ascii=False))
+            return 0 if rep["ok"] else 1
+        if act == "hook":
+            from kintsugi.hooks import evaluate_claude_pre_tool_payload
+            from kintsugi.models import Severity as _V4Severity
+
+            ledger = _load_or_seed_ledger(args.ledger)
+            raw_stdin = sys.stdin.read().strip()
+            try:
+                payload = json.loads(raw_stdin) if raw_stdin else {}
+            except Exception:
+                print(
+                    json.dumps(
+                        {
+                            "decision": "deny",
+                            "reason": "FAIL-CLOSED HOOK GUARD: Invalid stdin JSON payload.",
+                            "hookSpecificOutput": {
+                                "hookEventName": "PreToolUse",
+                                "permissionDecision": "deny",
+                                "permissionDecisionReason": "FAIL-CLOSED HOOK GUARD: Invalid stdin JSON payload.",
+                            },
+                        }
+                    )
+                )
+                return 0
+            dec = evaluate_claude_pre_tool_payload(
+                payload,
+                ledger.all(),
+                block_threshold=_V4Severity(args.block_on),
+                trusted_workspace_root=args.workspace,
+            )
+            print(json.dumps(dec))
+            return 0
+        if act == "mcp":
+            from kintsugi.gate_mcp import McpStdioGateProxy
+            from kintsugi.runtime.action_receipts import ActionReceiptJournal
+
+            mcp_cmd = list(args.server_cmd or [])
+            if mcp_cmd and mcp_cmd[0] == "--":
+                mcp_cmd = mcp_cmd[1:]
+            if not mcp_cmd:
+                print("[kintsugi gate mcp] Error: server command required after '--'.", file=sys.stderr)
+                return 2
+            ledger = _load_or_seed_ledger(args.ledger, args.workspace)
+            journal = ActionReceiptJournal(args.journal) if args.journal else None
+            proxy = McpStdioGateProxy(
+                ledger.all(),
+                workspace_root=args.workspace,
+                allowed_tools=args.allow_tool,
+                denied_tools=args.deny_tool,
+                journal=journal,
+            )
+            return proxy.run_stdio_proxy(mcp_cmd, cwd=args.workspace)
+        if act == "write":
+            from kintsugi.runtime.action_receipts import ActionReceiptJournal
+            from kintsugi.runtime.workspace_broker import WorkspaceWriteBroker
+
+            if args.input_file:
+                raw_bytes = Path(args.input_file).read_bytes()
+            elif args.content is not None:
+                raw_bytes = args.content.encode("utf-8")
+            else:
+                print("[kintsugi gate write] Error: --content or --input-file is required.", file=sys.stderr)
+                return 2
+            ws = Path(args.workspace).resolve()
+            ledger = _load_or_seed_ledger(args.ledger, ws)
+            j_path = Path(args.journal) if Path(args.journal).is_absolute() else (ws / args.journal)
+            journal = ActionReceiptJournal(j_path)
+            broker = WorkspaceWriteBroker(
+                ws,
+                allowed_rel_prefixes=tuple(args.allow_prefix or ()),
+                journal=journal,
+                scars=ledger.all(),
+                direct_shell_write_revoked=not bool(args.advisory),
+            )
+            res = broker.stage_and_commit(operation_id=args.op_id, rel_path=args.path, content_bytes=raw_bytes)
+            print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
+            return 0 if res.ok else 1
+
+    if cmd == "verify-receipts":
+        import hashlib
+        from kintsugi.runtime.action_receipts import export_intoto_statement_v1, verify_receipt_chain
+
+        rep = verify_receipt_chain(args.journal, trusted_public_key_hex=args.public_key_hex)
+        if rep.get("ok") and args.export_intoto:
+            subj_sha = args.subject_sha256 or hashlib.sha256(Path(args.journal).read_bytes()).hexdigest()
+            stmt = export_intoto_statement_v1(
+                args.journal,
+                subject_name=args.subject_name,
+                subject_sha256=subj_sha,
+                trusted_public_key_hex=args.public_key_hex,
+            )
+            Path(args.export_intoto).write_text(json.dumps(stmt, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            rep["intoto_exported"] = str(args.export_intoto)
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        return 0 if rep.get("ok") else 1
+
+    if cmd == "replay":
+        from kintsugi.models import Severity as _V4Severity
+        from kintsugi.runtime.action_receipts import replay_decision_trace
+
+        ledger = _load_or_seed_ledger(args.ledger)
+        rep = replay_decision_trace(
+            args.journal,
+            ledger.all(),
+            block_threshold=_V4Severity(args.block_on),
+            trusted_public_key_hex=args.public_key_hex,
+        )
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        return 0 if rep.get("ok") else 1
+
+    if cmd == "verify-scars":
+        from kintsugi.scar_verifier import verify_scar_fixtures
+        from kintsugi.starter_pack import get_starter_scars
+
+        scars = get_starter_scars() if args.starter_only else _load_or_seed_ledger(args.ledger).all()
+        rep = verify_scar_fixtures(scars)
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        return 0 if rep.get("ok") else 1
+
+    return None
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    eff_argv = list(sys.argv[1:] if argv is None else argv)
+    fast_rc = _fast_hook_pre_tool_entry(eff_argv)
+    if fast_rc is not None:
+        return fast_rc
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(eff_argv)
     _bind_cli_symbols(getattr(args, "command", None))
 
     if args.command == "init":
@@ -1089,7 +1320,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "install-hooks":
-        settings_file = install_claude_settings_hook(args.workspace)
+        settings_file = install_claude_settings_hook(args.workspace, prefer_rust=bool(getattr(args, "prefer_rust", False)))
         print(f"[kintsugi] Installed Claude Code PreToolUse hook -> {settings_file}")
         if args.git:
             git_hook = install_git_pre_commit_hook(args.workspace)
@@ -1894,6 +2125,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         print(json.dumps(rep, indent=2, ensure_ascii=False))
         return 0 if rep["ok"] else 1
+
+    v4_rc = _handle_v4_cli_commands(args)
+    if v4_rc is not None:
+        return v4_rc
 
     from kintsugi.workflow_base import handle_workflow_command
 

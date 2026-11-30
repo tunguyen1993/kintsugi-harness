@@ -171,6 +171,22 @@ pub fn run_scan_cmd(args: &[String]) {
 }
 
 pub fn run_gate_cmd(args: &[String]) {
+    if args.get(1).map(String::as_str) == Some("hook") {
+        let mut hook_args = Vec::with_capacity(args.len() + 1);
+        hook_args.push("hook".to_string());
+        let mut has_preserve = false;
+        for arg in &args[2..] {
+            if arg == "--preserve-host-prompt" {
+                has_preserve = true;
+            }
+            hook_args.push(arg.clone());
+        }
+        if !has_preserve {
+            hook_args.push("--preserve-host-prompt".to_string());
+        }
+        super::audit_cmds::run_hook_cmd(&hook_args);
+        return;
+    }
     let mut targets: Vec<&str> = Vec::new();
     let (mut staged, mut run_s3, mut strict_proven, mut shadow_arm_c, mut gate_telemetry_json) = (false, false, false, true, false);
     let (mut rules_dir, mut policy_file, mut policy_sha256) = (None, None, None);

@@ -906,8 +906,18 @@ def evaluate_claude_pre_tool_payload(
     return _deny_payload("\n".join(reason_lines))
 
 
-def install_claude_settings_hook(workspace_root: str | Path) -> Path:
-    """Register `kintsugi hook claude-pre-tool` inside `.claude/settings.json` idempotently."""
+def resolve_hook_command(*, prefer_rust: bool = False) -> str:
+    """Return the PreToolUse command, opting into native sub-5ms `kintsugi-rs` when requested and installed."""
+    if prefer_rust:
+        import shutil
+
+        if shutil.which("kintsugi-rs"):
+            return "kintsugi-rs hook claude-pre-tool --preserve-host-prompt"
+    return "kintsugi hook claude-pre-tool"
+
+
+def install_claude_settings_hook(workspace_root: str | Path, *, prefer_rust: bool = False) -> Path:
+    """Register `kintsugi hook claude-pre-tool` (or native `kintsugi-rs` when `prefer_rust=True`) inside `.claude/settings.json` idempotently."""
     root = Path(workspace_root)
     settings_path = root / ".claude" / "settings.json"
     assert_not_symlink(settings_path)
@@ -933,7 +943,7 @@ def install_claude_settings_hook(workspace_root: str | Path) -> Path:
 
     hooks_obj = data.setdefault("hooks", {})
     pre_tool_list = hooks_obj.setdefault("PreToolUse", [])
-    hook_cmd = "kintsugi hook claude-pre-tool"
+    hook_cmd = resolve_hook_command(prefer_rust=prefer_rust)
 
     already_installed = any(
         isinstance(entry, dict)

@@ -865,10 +865,14 @@ class KintsugiMCPServer:
         owner_public_key_path: Optional[Union[str, Path]] = None,
         owner_public_key_hex: Optional[str] = None,
     ) -> None:
-        self.ledger = ScarLedger(ledger_path, ensure_builtin_crs=True)
-        if not self.ledger.all():
-            self.ledger.bootstrap_starter_pack()
+        self._ledger_path = ledger_path
         self.profile = str(profile or "default").lower()
+        self._ledger: Optional[ScarLedger] = None
+        if self.profile != "workflow":
+            ledger = ScarLedger(ledger_path, ensure_builtin_crs=True)
+            if not ledger.all():
+                ledger.bootstrap_starter_pack()
+            self._ledger = ledger
         self._session_hit_telemetry: Dict[str, int] = {}
         self._attestation_authority: Optional[Any] = None
         self._authority_key_file: Optional[Path] = None
@@ -919,6 +923,19 @@ class KintsugiMCPServer:
                 workspace_root=ws_root,
             )
             self._authority_key_file = Path(authority_key_file).resolve()
+
+    @property
+    def ledger(self) -> ScarLedger:
+        if self._ledger is None:
+            ledger = ScarLedger(self._ledger_path, ensure_builtin_crs=True)
+            if not ledger.all():
+                ledger.bootstrap_starter_pack()
+            self._ledger = ledger
+        return self._ledger
+
+    @ledger.setter
+    def ledger(self, value: ScarLedger) -> None:
+        self._ledger = value
 
     def active_tools(self) -> list[Dict[str, Any]]:
         if self.profile == "workflow":

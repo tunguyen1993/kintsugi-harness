@@ -200,6 +200,7 @@ pub fn run_hook_cmd(args: &[String]) {
     let mut telemetry_store: Option<&str> = None;
     let mut exit_on_deny = false;
     let mut include_low_tier = false;
+    let mut preserve_host_prompt = false;
     let mut max_tokens: usize = 320;
 
     let mut cur = ArgCursor::for_subcommand(args);
@@ -211,6 +212,7 @@ pub fn run_hook_cmd(args: &[String]) {
             CliToken::Flag("--workspace") => workspace = Some(cur.require_value("--workspace")),
             CliToken::Flag("--telemetry-store") => telemetry_store = Some(cur.require_value("--telemetry-store")),
             CliToken::Flag("--exit-on-deny") => exit_on_deny = true,
+            CliToken::Flag("--preserve-host-prompt") => preserve_host_prompt = true,
             CliToken::Flag("--low-tier") => include_low_tier = true,
             CliToken::Flag("--max-tokens") => {
                 max_tokens = cur.parse_usize("--max-tokens");
@@ -252,11 +254,19 @@ pub fn run_hook_cmd(args: &[String]) {
             write_stdout_ln(&out);
             return;
         }
-        let eval = kintsugi_core::audit::evaluate_pre_tool_detailed(
-            &stdin_buf,
-            block_on,
-            workspace.map(Path::new),
-        );
+        let eval = if preserve_host_prompt {
+            kintsugi_core::audit::pre_tool::evaluate_pre_tool_detailed_host_safe(
+                &stdin_buf,
+                block_on,
+                workspace.map(Path::new),
+            )
+        } else {
+            kintsugi_core::audit::evaluate_pre_tool_detailed(
+                &stdin_buf,
+                block_on,
+                workspace.map(Path::new),
+            )
+        };
         write_stdout_ln(&eval.json);
         if exit_on_deny && !eval.allowed {
             process::exit(1);
@@ -264,7 +274,7 @@ pub fn run_hook_cmd(args: &[String]) {
     }
     #[cfg(not(feature = "audit"))]
     {
-        let _ = (mode, block_on, workspace, telemetry_store, exit_on_deny, include_low_tier, max_tokens);
+        let _ = (mode, block_on, workspace, telemetry_store, exit_on_deny, include_low_tier, preserve_host_prompt, max_tokens);
         require_audit_feature("hook");
     }
 }

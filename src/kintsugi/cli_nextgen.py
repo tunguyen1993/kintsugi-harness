@@ -203,6 +203,21 @@ def register_nextgen_parsers(sub: Any, p_evo: argparse.ArgumentParser) -> None:
         else:
             sp.add_argument("--run-id", default=None, help="Optional run_id (lists all runs if omitted)")
 
+    # safety-blocks (Runtime Safety-Block Checkpoint Pause & Human Review Gate)
+    p_sb = sub.add_parser("safety-blocks", help="Inspect and resolve safety-block paused runs awaiting human review")
+    sb_sub = p_sb.add_subparsers(dest="safety_blocks_action", required=True)
+    p_sb_list = sb_sub.add_parser("list", help="List recorded safety-block incidents")
+    p_sb_list.add_argument("--workspace", default=".", help="Workspace root directory")
+    p_sb_list.add_argument("--run-id", default=None, help="Filter by run_id")
+    p_sb_list.add_argument("--pending-only", action="store_true", help="Only show incidents awaiting human review")
+    p_sb_res = sb_sub.add_parser("resolve", help="Apply human review decision (RESUME/DEFER/ABORT)")
+    p_sb_res.add_argument("--workspace", default=".", help="Workspace root directory")
+    p_sb_res.add_argument("--run-id", required=True, help="Run ID to resolve")
+    p_sb_res.add_argument("--incident-id", required=True, help="Incident ID to resolve")
+    p_sb_res.add_argument("--decision", required=True, choices=["RESUME", "DEFER", "ABORT"], help="Human review decision")
+    p_sb_res.add_argument("--reviewer", required=True, help="Human reviewer identifier")
+    p_sb_res.add_argument("--note", default="", help="Optional review rationale note")
+
     # self-model (Stage 6 FunctionalSelfModel)
     p_sm = sub.add_parser("self-model", help="Stage 6 FunctionalSelfModel capability readiness & bounded subgoal inspection")
     sm_sub = p_sm.add_subparsers(dest="self_model_action", required=True)
@@ -313,6 +328,10 @@ def handle_nextgen_command(args: argparse.Namespace) -> Optional[int]:
         return _handle_forge(args)
     if cmd == "runs":
         return _handle_runs(args)
+    if cmd == "safety-blocks":
+        from kintsugi.runtime.safety_block_guard import handle_safety_blocks_cli
+
+        return handle_safety_blocks_cli(args)
     if cmd == "self-model":
         return _handle_self_model(args)
     if cmd == "toolwire":

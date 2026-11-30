@@ -16,6 +16,21 @@ from kintsugi.shield import assert_not_symlink, atomic_write_json
 BOUNDARY_START = "<!-- KINTSUGI:START -->"
 BOUNDARY_END = "<!-- KINTSUGI:END -->"
 
+_ROOT_TABLE_ROW_RE = re.compile(r"^\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|$", re.MULTILINE)
+_PSEUDOSCIENCE_LABELS = (
+    "symplectic hamiltonian",
+    "buckingham pi",
+    "lakatosian cegis",
+    "brier second-moment",
+)
+
+
+def is_executable_scar(scar: GoldenScar) -> bool:
+    """Return True if `scar` has a concrete scanner enforcement primitive (regex_pattern or ast_rule)."""
+    has_regex = bool(scar.regex_pattern and str(scar.regex_pattern).strip())
+    has_ast = bool(scar.ast_rule and str(scar.ast_rule).strip())
+    return has_regex or has_ast
+
 
 def _upsert_bounded_section(existing_text: str, section_body: str) -> str:
     wrapped = f"{BOUNDARY_START}\n{section_body.rstrip()}\n{BOUNDARY_END}"
@@ -43,6 +58,7 @@ class SkillCompiler:
         *,
         max_scars_in_root_doc: int = 18,
         compact_kmi: bool = False,
+        executable_only_root: bool = True,
     ) -> None:
         self.scars = sorted(
             scars,
@@ -50,12 +66,75 @@ class SkillCompiler:
         )
         self.max_scars_in_root_doc = max_scars_in_root_doc
         self.compact_kmi = compact_kmi
+        self.executable_only_root = executable_only_root
+
+    def _select_root_scars(self) -> List[GoldenScar]:
+        if not self.executable_only_root:
+            return list(self.scars[: self.max_scars_in_root_doc])
+        executable = [
+            s
+            for s in self.scars
+            if is_executable_scar(s)
+            and not any(lbl in (s.title or "").lower() for lbl in _PSEUDOSCIENCE_LABELS)
+        ]
+        if not executable:
+            executable = list(self.scars)
+        limit = min(self.max_scars_in_root_doc, 8)
+        return executable[:limit]
+
+    @staticmethod
+    def verify_prompt_integrity(
+        rendered_markdown: str,
+        scars: Sequence[GoldenScar],
+        *,
+        max_table_tokens: int = 800,
+    ) -> Dict[str, Any]:
+        """Verify every `@KML/1` root table row resolves to an executable scar and fits within token budget."""
+        scar_by_id = {s.id: s for s in scars}
+        rows = _ROOT_TABLE_ROW_RE.findall(rendered_markdown)
+        unresolved: List[str] = []
+        non_executable: List[str] = []
+        pseudoscience_hits: List[str] = []
+
+        for scar_id, _sev, _cat, title in rows:
+            lower_title = title.lower()
+            if any(lbl in lower_title for lbl in _PSEUDOSCIENCE_LABELS):
+                pseudoscience_hits.append(scar_id)
+            matched = scar_by_id.get(scar_id)
+            if matched is None:
+                unresolved.append(scar_id)
+            elif not is_executable_scar(matched):
+                non_executable.append(scar_id)
+
+        table_lines = [
+            ln
+            for ln in rendered_markdown.splitlines()
+            if ln.startswith("| `") or ln.startswith("## Kintsugi") or ln.startswith("> `@GATE:")
+        ]
+        table_text = "\n".join(table_lines)
+        estimated_tokens = max(1, (len(table_text) + 3) // 4) if table_text else 0
+        ok = (
+            len(rows) > 0
+            and not unresolved
+            and not non_executable
+            and not pseudoscience_hits
+            and estimated_tokens <= max_table_tokens
+        )
+        return {
+            "ok": ok,
+            "row_count": len(rows),
+            "unresolved_ids": unresolved,
+            "non_executable_ids": non_executable,
+            "pseudoscience_ids": pseudoscience_hits,
+            "estimated_table_tokens": estimated_tokens,
+            "max_table_tokens": max_table_tokens,
+        }
 
     def render_root_governance_block(self) -> str:
         """Render KMI/1 ultra-low-token index or KML/1 Machine-Native Opcode Table."""
         if self.compact_kmi:
             return render_kmi_index(self.scars)
-        top_scars = self.scars[: self.max_scars_in_root_doc]
+        top_scars = self._select_root_scars()
         lines = [
             "## Kintsugi Machine-Language Guardrail Index (`@KML/1`)",
             "",
@@ -65,7 +144,9 @@ class SkillCompiler:
             "| :--- | :--- | :--- | :--- |",
         ]
         for s in top_scars:
-            lines.append(f"| `{s.id}` | `{s.severity.value}` | `{s.category}` | `{s.title}` |")
+            raw_title = str(s.title or "").replace("|", "\\|")
+            disp_title = (raw_title[:68] + "...") if len(raw_title) > 71 else raw_title
+            lines.append(f"| `{s.id}` | `{s.severity.value}` | `{s.category}` | `{disp_title}` |")
         if len(self.scars) > len(top_scars):
             omitted = len(self.scars) - len(top_scars)
             lines.append(
