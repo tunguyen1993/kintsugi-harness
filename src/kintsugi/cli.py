@@ -10,26 +10,7 @@ from pathlib import Path
 from typing import Any, List, Optional
 
 from kintsugi import __version__
-
-_CLI_SUPPORTED_DOMAINS = (
-    "ai-agents-mcp",
-    "security",
-    "backend-api",
-    "frontend-ui",
-    "data-ml",
-    "devops-cloud",
-    "mobile-edge",
-    "fintech-web3",
-    "reliability",
-    "performance",
-    "finance-capital",
-    "business-negotiation",
-    "legal-contracts",
-    "psychology-relationships",
-    "decision-strategy",
-    "research-epistemology",
-    "growth-marketing",
-)
+from kintsugi.domains import SUPPORTED_DOMAINS as _CLI_SUPPORTED_DOMAINS
 
 
 def _bind_cli_symbols(command: Optional[str]) -> None:

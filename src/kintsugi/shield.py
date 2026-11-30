@@ -133,6 +133,7 @@ REDOS_NESTED_QUANTIFIER_RE = re.compile(
     r"\(([^()|]+)\|\1\)\s*(?:[+*]|\{[0-9,]+\}))"
 )
 REDOS_PATHOLOGICAL_PROBES: Tuple[str, ...] = (
+    "a" * 29 + "!",
     "a" * 1500 + "!",
     " " * 1500 + "\t!",
     "x = " + "(" * 800 + "1",
@@ -310,7 +311,7 @@ def scan_artifact_egress(payload: str, context: str = "generic") -> Dict[str, An
     }
 
 
-_REDOS_COMPLEX_RE = re.compile(r"(?:[+*]|\{\d+,).*?(?:[+*]|\{\d+,)|\|.*?(?:[+*]|\{\d+,)")
+_REDOS_HAS_QUANTIFIER_RE = re.compile(r"[+*?{]")
 
 
 @functools.lru_cache(maxsize=4096)
@@ -327,9 +328,9 @@ def _is_safe_regex_cached(pattern: str, max_probe_ms: float = 20.0) -> Tuple[boo
     except re.error as exc:
         return False, f"REJECTED_INVALID_REGEX: {exc}"
 
-    # Patterns with multiple quantifiers or alternation+quantifier are probed in a bounded subprocess
-    # so catastrophic backtracking can NEVER hang the host process!
-    if _REDOS_COMPLEX_RE.search(pattern):
+    # ALWAYS isolate ANY pattern with quantifiers in a hard-timeout subprocess (results cached via lru_cache)
+    # so catastrophic backtracking such as `(.*a){25}` or `(?:a?){30}a{30}` can NEVER hang the host process!
+    if _REDOS_HAS_QUANTIFIER_RE.search(pattern):
         timeout_sec = max(0.5, min(2.0, (max_probe_ms / 1000.0) * 25.0))
         probe_script = (
             "import json, re, sys, time\n"
@@ -735,7 +736,13 @@ def open_public_url_pinned(
 ) -> Any:
     """Open an HTTP(S) URL connecting directly to the pre-validated public IP (mitigates DNS-rebinding TOCTOU)."""
     parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme.lower() not in ("https", "http") or not parsed.hostname:
+    if (
+        parsed.scheme.lower() not in ("https", "http")
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or "@" in (parsed.netloc or "")
+    ):
         raise ValueError(f"BLOCKED_INVALID_URL: {url}")
     pinned_ip = resolve_pinned_public_ip(parsed.hostname)
     if not pinned_ip:
@@ -745,7 +752,11 @@ def open_public_url_pinned(
     import ssl
 
     host_hdr = parsed.hostname
-    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    default_port = 443 if parsed.scheme.lower() == "https" else 80
+    port = parsed.port or default_port
+    canon_host = f"[{host_hdr}]" if ":" in host_hdr else host_hdr
+    if port != default_port:
+        canon_host = f"{canon_host}:{port}"
 
     class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         def connect(self) -> None:
@@ -761,7 +772,7 @@ def open_public_url_pinned(
     else:
         conn = _PinnedHTTPConnection(host_hdr, port=port, timeout=timeout)
     path_q = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-    req_hdrs = {"Host": parsed.netloc, **(headers or {})}
+    req_hdrs = {"Host": canon_host, **(headers or {})}
     conn.request("GET", path_q, headers=req_hdrs)
     return conn.getresponse()
 

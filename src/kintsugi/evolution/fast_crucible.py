@@ -40,7 +40,8 @@ def run_adversarial_fuzz(seed: int = 20261129, n_per_family: int = 2000) -> Dict
 
     # Family 1: Randomized zero-fee polymorphism (mixed-case/camelCase keys, nested dicts & lists, overflow)
     fee_key_variants = (
-        "Fee", "DEPOSIT", "depositAmount", "claimBond", "claim_bond_atomic",
+        "Fee", "FEE_USD", "DEPOSIT", "DEPOSIT_REQUIRED", "ENTRY_FEE_USD",
+        "claimbond", "platformfee", "depositAmount", "claimBond", "claim_bond_atomic",
         "upfrontFee", "stakeRequired", "requires_claim_bond", "outbound_usd", "entry_fee",
     )
     container_variants = ("terms", "payment", "escrow", "meta", "custom_nested")

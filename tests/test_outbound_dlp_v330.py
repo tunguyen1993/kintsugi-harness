@@ -163,6 +163,20 @@ def test_pre_push_fail_closed_no_upstream_non_ascii_deleted_env_and_non_git(tmp_
     assert "note.txt" in sc_rep["scrubbed_files"]
     assert "native.so" not in sc_rep["scrubbed_files"]
     assert (repo_s / "native.so").read_bytes() == fake_so_bytes
+    assert any(s["source"] == "native.so" and s["reason"] == "SKIPPED_BINARY_SUFFIX" for s in sc_rep["skipped_files"])
+
+    # 6a. UTF-16 BOM text file with a secret MUST be decoded and caught (not silently skipped as binary!)
+    repo_u16 = tmp_path / "utf16_work"
+    repo_u16.mkdir()
+    _git(repo_u16, "init")
+    _git(repo_u16, "config", "user.name", "Test Dev")
+    _git(repo_u16, "config", "user.email", "test@users.noreply.github.com")
+    u16_tok = "gh" + "p_" + "Utf16SecretTokenLeak9876543210"
+    (repo_u16 / "win_cfg.txt").write_bytes(f"token={u16_tok}\n".encode("utf-16"))
+    _git(repo_u16, "add", "win_cfg.txt")
+    u16_rep = scan_git_repository_outbound(repo_u16)
+    assert u16_rep["ok"] is False
+    assert any(l["source"] == "win_cfg.txt" and l["category"] == "GITHUB_TOKEN" for l in u16_rep["leaks"])
 
     # 6b. Deleting a `-- comment` line in a staged diff MUST NOT trigger false-positive leak
     repo_d = tmp_path / "diff_comment_work"
@@ -177,7 +191,17 @@ def test_pre_push_fail_closed_no_upstream_non_ascii_deleted_env_and_non_git(tmp_
     _git(repo_d, "add", "q.sql")
     assert scan_git_repository_outbound(repo_d)["ok"] is True
 
-    # 7. Worktree-safe hook installation MUST backup existing custom hook & pin sys.executable
+    # 7. Worktree-safe hook installation MUST refuse symlinks, backup existing custom hook & pin sys.executable
+    sym_repo = tmp_path / "sym_hook_work"
+    sym_repo.mkdir()
+    _git(sym_repo, "init")
+    outside_target = tmp_path / "outside_file.sh"
+    outside_target.write_text("#!/bin/sh\necho untouched\n", encoding="utf-8")
+    (sym_repo / ".git" / "hooks" / "pre-push").symlink_to(outside_target)
+    with pytest.raises(PermissionError):
+        install_pre_push_hook(sym_repo)
+    assert "untouched" in outside_target.read_text(encoding="utf-8")
+
     existing_hook = repo / ".git" / "hooks" / "pre-push"
     existing_hook.parent.mkdir(parents=True, exist_ok=True)
     existing_hook.write_text("#!/bin/sh\necho custom-hook\n", encoding="utf-8")

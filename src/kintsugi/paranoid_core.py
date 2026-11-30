@@ -62,10 +62,18 @@ _WS_COLLAPSE_RE = re.compile(r"\s+")
 _UNICODE_DASH_TRANS = str.maketrans("\u2010\u2011\u2012\u2013\u2014\u2015\u2212", "-------")
 _ISO_FRAC_RE = re.compile(r"(\.\d+)")
 _ISO_TZ_RE = re.compile(r"([Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)([+-])(\d{2}):?(\d{2})?$")
-_KEY_TOKEN_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|$)|[A-Z]?[a-z]+|[0-9]+")
+_KEY_TOKEN_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|[^A-Za-z]|$)|[A-Z]?[a-z]+|[0-9]+")
 
 _FEE_KEY_WORDS = frozenset({"fee", "fees", "bond", "bonds", "deposit", "deposits", "stake", "stakes", "staking", "outbound", "upfront"})
-_FEE_KEY_EXACT_FRAGMENTS = ("tx_value_nonzero", "unbounded_approval", "zero_outbound_policy")
+_FEE_KEY_EXACT_FRAGMENTS = (
+    "tx_value_nonzero", "unbounded_approval", "zero_outbound_policy",
+    "bond", "deposit", "stake", "staking", "outbound", "upfront",
+)
+_NON_MONETARY_META_WORDS = frozenset({
+    "currency", "symbol", "address", "wallet", "recipient",
+    "denom", "unit", "label", "name", "note", "notes", "url", "description",
+})
+_FEE_BENIGN_SUFFIX_WORDS = frozenset({"coffee", "toffee", "referee"})
 ZERO_FEE_KEYS: Tuple[str, ...] = (
     "claimBond", "claimBondAtomic", "claimBondUsd", "claim_bond", "claim_bond_atomic", "claim_bond_usd",
     "bond", "bondUsd", "bond_usd", "bondLamports", "bond_lamports", "bondRequired", "bond_required",
@@ -226,12 +234,21 @@ def is_zero_scalar(val: Any) -> bool:
 
 
 def _is_fee_policy_key(key: Any) -> bool:
-    ks = str(key or "")
+    ks = str(key or "").strip()
+    if not ks:
+        return False
     kl = ks.lower()
+    raw_words = [w.lower() for w in _KEY_TOKEN_RE.findall(ks)]
+    if raw_words and raw_words[-1] in _NON_MONETARY_META_WORDS:
+        return False
     if any(frag in kl for frag in _FEE_KEY_EXACT_FRAGMENTS):
         return True
-    words = {w.lower() for w in _KEY_TOKEN_RE.findall(ks)}
-    return bool(words & _FEE_KEY_WORDS)
+    if set(raw_words) & _FEE_KEY_WORDS:
+        return True
+    # Catch compound lowercase keys like `entryfee`, `platformfee`, `gasfees` while exempting `coffee`/`toffee`
+    if (kl.endswith("fee") or kl.endswith("fees")) and kl not in _FEE_BENIGN_SUFFIX_WORDS:
+        return True
+    return False
 
 
 def _check_nested_zero_fee(obj: Any, depth: int, visited_ids: Set[int]) -> bool:

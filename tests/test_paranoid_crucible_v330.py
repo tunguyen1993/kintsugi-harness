@@ -67,10 +67,24 @@ def test_decimal_overflow_strict_int_and_zero_fee_polymorphism() -> None:
     assert safe_int_strict("42", -1) == 42
     assert safe_int_strict(42, -1) == 42
 
-    # Clean container child dict allowed; standalone money dict, mixed-case keys, nested dicts & lists rejected
-    from kintsugi.shield import is_public_non_ssrf_host, is_safe_regex_pattern, is_strictly_zero_bond
+    # Clean container child dict & non-monetary metadata allowed; ALL fee/bond/deposit uppercase/compound/nested forms rejected
+    from kintsugi.cli import _CLI_SUPPORTED_DOMAINS
+    from kintsugi.cognition import SUPPORTED_DOMAINS
+    from kintsugi.shield import (
+        is_public_non_ssrf_host,
+        is_safe_regex_pattern,
+        is_strictly_zero_bond,
+        open_public_url_pinned,
+    )
 
-    clean = {"id": "t1", "bounty": {"amount": "25.00", "currency": "USD"}, "feedback": "great"}
+    assert _CLI_SUPPORTED_DOMAINS == SUPPORTED_DOMAINS
+    clean = {
+        "id": "t1",
+        "bounty": {"amount": "25.00", "currency": "USD"},
+        "feedback": "great",
+        "fee_currency": "USDC",
+        "deposit_address": "0x000000000000000000000000000000000000dEaD",
+    }
     assert is_strictly_zero_fee(clean, clean["bounty"]) is True
     assert is_strictly_zero_bond(clean, clean["bounty"]) is True
     for bad_task in (
@@ -80,15 +94,24 @@ def test_decimal_overflow_strict_int_and_zero_fee_polymorphism() -> None:
         {"id": "t4", "terms": [{"Fee": 5}]},
         {"id": "t5", "payment": {"depositAmount": "1.00"}},
         {"id": "t6", "DEPOSIT": "0.01"},
+        {"FEE_USD": 5},
+        {"DEPOSIT_REQUIRED": 1},
+        {"ENTRY_FEE_USD": 2},
+        {"claimbond": 5},
+        {"platformfee": 1},
+        {"job": {"FEE_USD": 9}},
     ):
         assert is_strictly_zero_fee(bad_task) is False, f"zero_fee should reject {bad_task}"
         assert is_strictly_zero_bond(bad_task) is False, f"shield zero_bond should reject {bad_task}"
 
-    # Unified SSRF & isolated ReDoS checks in shield.py
+    # Unified SSRF, Host userinfo defense & isolated ReDoS checks in shield.py
     for bad_ip in ("64:ff9b::127.0.0.1", "2002:7f00:0001::", "2001:0000:0808:0808:8000:0000:f7f7:f7f7"):
         assert is_public_non_ssrf_host(bad_ip) is False
-    ok_re, _ = is_safe_regex_pattern(r"(?:a|aa)+$")
-    assert ok_re is False
+    with pytest.raises(ValueError):
+        open_public_url_pinned("https://user:pass@example.com/health")
+    for evil_re in (r"(?:a|aa)+$", r"(.*a){25}", r"(?:a?){30}a{30}"):
+        ok_re, _ = is_safe_regex_pattern(evil_re)
+        assert ok_re is False, f"ReDoS pattern should be rejected: {evil_re}"
 
 
 def test_earliest_deadline_ssrf_interpreter_kill_switch_and_atomic_io(tmp_path: Path) -> None:

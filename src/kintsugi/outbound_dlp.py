@@ -70,8 +70,14 @@ _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40,64}$")
 _SAFE_REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
+def _is_utf16_bom(raw: bytes) -> bool:
+    return raw.startswith((b"\xff\xfe", b"\xfe\xff")) and not raw.startswith(b"\xff\xfe\x00\x00")
+
+
 def _is_binary_bytes(raw: bytes) -> bool:
-    """Detect binary payloads by NUL bytes in the leading 8 KiB."""
+    """Detect binary payloads by NUL bytes in the leading 8 KiB (UTF-16 BOM text files are NOT treated as binary)."""
+    if _is_utf16_bom(raw):
+        return False
     return b"\x00" in raw[:8192]
 
 
@@ -216,10 +222,11 @@ def scan_git_repository_outbound(
 
         leaks: List[Dict[str, str]] = []
         scrubbed_files: List[str] = []
+        skipped_files: List[Dict[str, str]] = []
 
         p_ls = _run_git(repo, ["ls-files", "-z"], timeout=10)
         if p_ls.returncode != 0:
-            return {"ok": False, "status": "BLOCKED_GIT_CMD_FAILED", "files_audited": 0, "scrubbed_files": [], "leak_count": 1, "leaks": [{"source": "git ls-files", "category": "GIT_ERROR", "snippet": p_ls.stderr.decode("utf-8", "replace")[:80]}]}
+            return {"ok": False, "status": "BLOCKED_GIT_CMD_FAILED", "files_audited": 0, "scrubbed_files": [], "skipped_files": [], "leak_count": 1, "leaks": [{"source": "git ls-files", "category": "GIT_ERROR", "snippet": p_ls.stderr.decode("utf-8", "replace")[:80]}]}
         rel_files = [x for x in p_ls.stdout.decode("utf-8", "surrogateescape").split("\0") if x]
 
         for rel in rel_files:
@@ -238,24 +245,33 @@ def scan_git_repository_outbound(
                 for h in scan_text_for_secrets(target):
                     leaks.append({"source": rel, **h})
                 continue
-            if not fp.is_file() or fp.suffix.lower() in _BINARY_SUFFIXES:
+            if not fp.is_file():
+                continue
+            if fp.suffix.lower() in _BINARY_SUFFIXES:
+                skipped_files.append({"source": rel, "reason": "SKIPPED_BINARY_SUFFIX"})
                 continue
             try:
                 fsize = fp.stat().st_size
                 if fsize > MAX_SCAN_FILE_BYTES:
+                    skipped_files.append({"source": rel, "reason": f"SKIPPED_OVERSIZED:{fsize}"})
                     continue
                 raw_bytes = fp.read_bytes()
             except OSError as exc:
                 leaks.append({"source": rel, "category": "UNREADABLE_TRACKED_FILE", "snippet": str(exc)[:80]})
                 continue
             if _is_binary_bytes(raw_bytes):
+                skipped_files.append({"source": rel, "reason": "SKIPPED_BINARY_CONTENT"})
                 continue
             strict_utf8 = True
-            try:
-                txt = raw_bytes.decode("utf-8")
-            except UnicodeDecodeError:
-                strict_utf8 = False
-                txt = raw_bytes.decode("utf-8", errors="replace")
+            if _is_utf16_bom(raw_bytes):
+                strict_utf8 = False  # Scan UTF-16 secrets cleanly, but never overwrite as UTF-8
+                txt = raw_bytes.decode("utf-16", errors="replace")
+            else:
+                try:
+                    txt = raw_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    strict_utf8 = False
+                    txt = raw_bytes.decode("utf-8", errors="replace")
             hits = scan_text_for_secrets(txt)
             if hits and scrub and strict_utf8:
                 # Never mutate non-UTF-8 or binary files; only redact strict UTF-8 text files
@@ -327,6 +343,7 @@ def scan_git_repository_outbound(
             "status": "BLOCKED_OUTBOUND_DLP_SCRUBBED_RECOMMIT_REQUIRED",
             "files_audited": len(rel_files),
             "scrubbed_files": scrubbed_files,
+            "skipped_files": skipped_files,
             "leak_count": len(leaks),
             "leaks": leaks[:20],
         }
@@ -337,13 +354,14 @@ def scan_git_repository_outbound(
         "status": "PASS_OUTBOUND_DLP_CLEAN" if ok else "BLOCKED_OUTBOUND_SECRET_LEAK",
         "files_audited": len(rel_files),
         "scrubbed_files": scrubbed_files,
+        "skipped_files": skipped_files,
         "leak_count": len(leaks),
         "leaks": leaks[:20],
     }
 
 
 def install_pre_push_hook(repo_root: Path) -> Path:
-    """Install a worktree-safe fail-closed `.git/hooks/pre-push` hook, backing up any existing hook and pinning `sys.executable`."""
+    """Install a worktree-safe fail-closed `.git/hooks/pre-push` hook, refusing symlinks, backing up any existing hook & pinning `sys.executable`."""
     repo = repo_root.resolve()
     p = _run_git(repo, ["rev-parse", "--git-path", "hooks/pre-push"], timeout=5)
     if p.returncode != 0 or not p.stdout.strip():
@@ -351,7 +369,9 @@ def install_pre_push_hook(repo_root: Path) -> Path:
     raw_hp = Path(p.stdout.decode("utf-8", "surrogateescape").strip())
     hook_path = raw_hp if raw_hp.is_absolute() else (repo / raw_hp)
     hook_path.parent.mkdir(parents=True, exist_ok=True)
-    if hook_path.exists() and not hook_path.is_symlink():
+    if hook_path.is_symlink():
+        raise PermissionError(f"SECURITY_SYMLINK_REFUSED: Refusing to overwrite symlinked hook: {hook_path}")
+    if hook_path.exists():
         existing_txt = hook_path.read_text(encoding="utf-8", errors="replace")
         if _HOOK_MANAGED_MARKER not in existing_txt:
             backup_path = hook_path.with_name(f"pre-push.bak.{int(time.time())}")

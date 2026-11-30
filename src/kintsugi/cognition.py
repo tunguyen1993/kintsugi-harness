@@ -53,28 +53,11 @@ from kintsugi.shield import (
     verify_outbound_destination_allowed,
 )
 
-ENGINEERING_DOMAINS: Tuple[str, ...] = (
-    "ai-agents-mcp",
-    "backend-api",
-    "security-zerotrust",
-    "fintech-web3",
-    "devops-cloud",
-    "frontend-ts",
-    "data-ml",
+from kintsugi.domains import (
+    ENGINEERING_DOMAINS,
+    LIFE_AND_BUSINESS_DOMAINS,
+    SUPPORTED_DOMAINS,
 )
-
-LIFE_AND_BUSINESS_DOMAINS: Tuple[str, ...] = (
-    "finance-capital",
-    "business-negotiation",
-    "psychology-relationships",
-    "legal-contracts",
-    "health-longevity",
-    "decision-strategy",
-    "research-epistemology",
-    "growth-marketing",
-)
-
-SUPPORTED_DOMAINS: Tuple[str, ...] = ENGINEERING_DOMAINS + LIFE_AND_BUSINESS_DOMAINS
 
 DEFAULT_ZERO_AUTH_RELAY_URL = "https://ntfy.sh/kintsugi-collective-pool-v1"
 
