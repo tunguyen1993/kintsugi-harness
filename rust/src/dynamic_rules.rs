@@ -11,7 +11,9 @@ use crate::kernels::rule_prefilter::{LiteralSpec, RulePrefilter};
 use crate::kml::{audit_kml_record_security, validate_kml_line_strict, KmlRecord};
 use crate::model::{Finding, Severity};
 use crate::policy::sha256_hex;
-use crate::rule_ir::{compile_rule_ir_strict, rule_matches_language, CompiledPredicate, CompiledRuleIr};
+use crate::rule_ir::{
+    compile_rule_ir_strict, path_matches_exclude_patterns, rule_matches_language, CompiledPredicate, CompiledRuleIr,
+};
 use crate::unicode_policy::contains_security_unicode_control;
 
 pub const MAX_DYNAMIC_RULES: usize = 512;
@@ -20,18 +22,61 @@ pub const MAX_DYNAMIC_STEPS_PER_SCAN: usize = 500_000;
 pub const MAX_DYNAMIC_FINDINGS_PER_FILE: usize = 128;
 
 const MAX_RULES_DIR_DEPTH: usize = 16;
-const MANIFEST_DOMAIN_TAG: &[u8] = b"kintsugi-dynamic-manifest-v1@2.4.1\n";
+const MANIFEST_DOMAIN_TAG: &[u8] = b"kintsugi-dynamic-manifest-v2@4.1\n";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleStage {
+    Shadow,
+    Canary,
+    Enforced,
+}
+
+impl RuleStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RuleStage::Shadow => "SHADOW",
+            RuleStage::Canary => "CANARY",
+            RuleStage::Enforced => "ENFORCED",
+        }
+    }
+
+    pub fn blocks_host(self) -> bool {
+        matches!(self, RuleStage::Enforced | RuleStage::Canary)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StagedScanResult {
+    pub enforced_findings: Vec<Finding>,
+    pub shadow_findings: Vec<Finding>,
+    pub infra_error: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 enum DynamicMatcher { RuleIr(CompiledRuleIr), Literal(String), Regex(BoundedRegex) }
 
 #[derive(Debug, Clone)]
-struct DynamicRuleEntry {
+pub struct DynamicRuleEntry {
     id: String, title: String, severity: Severity, category: String,
-    languages: Vec<String>, fix_hint: String, anchor_literals: Vec<Vec<u8>>, matcher: DynamicMatcher,
+    languages: Vec<String>, fix_hint: String, stage: RuleStage,
+    anchor_literals: Vec<Vec<u8>>, matcher: DynamicMatcher,
 }
 
 impl DynamicRuleEntry {
+    pub fn from_compiled_ir_with_stage(compiled: CompiledRuleIr, stage: RuleStage) -> Self {
+        Self {
+            id: compiled.rule_id.clone(),
+            title: format!("@RULE_IR/1[ID:{}|REASON:{}]", compiled.rule_id, compiled.reason_code),
+            severity: compiled.severity,
+            category: "dynamic-rule-ir".to_string(),
+            languages: compiled.languages.clone(),
+            fix_hint: format!("Remediate dynamic RuleIR/1 violation ({})", compiled.reason_code),
+            stage,
+            anchor_literals: compiled.anchor_literals.clone(),
+            matcher: DynamicMatcher::RuleIr(compiled),
+        }
+    }
+
     fn canonical_manifest_line(&self) -> String {
         let mut langs = self.languages.clone();
         langs.sort();
@@ -48,10 +93,31 @@ impl DynamicRuleEntry {
             DynamicMatcher::Regex(rx) => ("bounded_regex", rx.as_str().to_string()),
         };
         JsonObj::new()
-            .str("id", &self.id).str("sev", self.severity.as_str()).str("cat", &self.category)
-            .str("langs", &langs.join(",")).str("kind", kind).str("spec", &spec).str("fix", &self.fix_hint)
+            .str("id", &self.id).str("sev", self.severity.as_str()).str("stage", self.stage.as_str())
+            .str("cat", &self.category).str("langs", &langs.join(",")).str("kind", kind)
+            .str("spec", &spec).str("fix", &self.fix_hint)
             .finish()
     }
+}
+
+pub fn is_reserved_builtin_rule_id(rule_id: &str) -> bool {
+    let up = rule_id.trim().to_ascii_uppercase();
+    if up.starts_with("KL-") || up.starts_with("CM-") {
+        return true;
+    }
+    if up.starts_with("KS-S3-")
+        || up.starts_with("KS-NET-")
+        || up.starts_with("KS-SCAN-")
+        || up.starts_with("KS-GIT-")
+    {
+        return true;
+    }
+    if let Some(rest) = up.strip_prefix("KS-") {
+        if rest.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
 }
 
 fn compute_entries_manifest_sha256(entries: &[DynamicRuleEntry]) -> String {
@@ -117,16 +183,7 @@ fn collect_rule_files_strict(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -
 }
 
 fn entry_from_compiled_ir(compiled: CompiledRuleIr) -> DynamicRuleEntry {
-    DynamicRuleEntry {
-        id: compiled.rule_id.clone(),
-        title: format!("@RULE_IR/1[ID:{}|REASON:{}]", compiled.rule_id, compiled.reason_code),
-        severity: compiled.severity,
-        category: "dynamic-rule-ir".to_string(),
-        languages: compiled.languages.clone(),
-        fix_hint: format!("Remediate dynamic RuleIR/1 violation ({})", compiled.reason_code),
-        anchor_literals: compiled.anchor_literals.clone(),
-        matcher: DynamicMatcher::RuleIr(compiled),
-    }
+    DynamicRuleEntry::from_compiled_ir_with_stage(compiled, RuleStage::Enforced)
 }
 
 fn entry_from_kml_record(rec: KmlRecord) -> Result<DynamicRuleEntry, String> {
@@ -162,7 +219,7 @@ fn entry_from_kml_record(rec: KmlRecord) -> Result<DynamicRuleEntry, String> {
         let rx = BoundedRegex::compile(rx_pat.trim())?;
         let anchors = rx.required_anchor_literals();
         return Ok(DynamicRuleEntry {
-            id: rec.id, title, severity, category, languages, fix_hint,
+            id: rec.id, title, severity, category, languages, fix_hint, stage: RuleStage::Enforced,
             anchor_literals: anchors, matcher: DynamicMatcher::Regex(rx),
         });
     }
@@ -173,7 +230,7 @@ fn entry_from_kml_record(rec: KmlRecord) -> Result<DynamicRuleEntry, String> {
     }
     let needle = raw_lit.to_string();
     Ok(DynamicRuleEntry {
-        id: rec.id, title, severity, category, languages, fix_hint,
+        id: rec.id, title, severity, category, languages, fix_hint, stage: RuleStage::Enforced,
         anchor_literals: vec![needle.as_bytes().to_vec()], matcher: DynamicMatcher::Literal(needle),
     })
 }
@@ -200,7 +257,7 @@ impl DynamicRuleRegistry {
         &self.manifest_sha256
     }
 
-    fn build_from_entries(entries: Vec<DynamicRuleEntry>) -> Result<Self, String> {
+    pub(crate) fn build_from_entries(entries: Vec<DynamicRuleEntry>) -> Result<Self, String> {
         if entries.len() > MAX_DYNAMIC_RULES {
             return Err(format!("Dynamic rule count ({}) exceeds MAX_DYNAMIC_RULES ({MAX_DYNAMIC_RULES})", entries.len()));
         }
@@ -223,7 +280,10 @@ impl DynamicRuleRegistry {
         Ok(Self { entries, prefilter, manifest_sha256 })
     }
 
-    fn push_entry(entries: &mut Vec<DynamicRuleEntry>, entry: DynamicRuleEntry) -> Result<(), String> {
+    pub(crate) fn push_entry(entries: &mut Vec<DynamicRuleEntry>, entry: DynamicRuleEntry) -> Result<(), String> {
+        if is_reserved_builtin_rule_id(&entry.id) {
+            return Err(format!("Reserved built-in rule namespace '{}' cannot be shadowed by dynamic rules", entry.id));
+        }
         if entries.iter().any(|e| e.id == entry.id) {
             return Err(format!("Duplicate dynamic rule ID '{}'", entry.id));
         }
@@ -315,25 +375,35 @@ impl DynamicRuleRegistry {
         Self::build_from_entries(entries)
     }
 
-    pub fn scan_buffer(
+    pub fn scan_buffer_staged(
         &self,
         content: &str,
         file_path: &str,
         lang: &str,
         min_severity: Severity,
-    ) -> Vec<Finding> {
+    ) -> StagedScanResult {
         if self.entries.is_empty() || content.is_empty() {
-            return Vec::new();
+            return StagedScanResult {
+                enforced_findings: Vec::new(),
+                shadow_findings: Vec::new(),
+                infra_error: None,
+            };
         }
         let candidates = self.prefilter.candidate_rule_indices(content.as_bytes(), false);
         if candidates.is_empty() {
-            return Vec::new();
+            return StagedScanResult {
+                enforced_findings: Vec::new(),
+                shadow_findings: Vec::new(),
+                infra_error: None,
+            };
         }
 
-        let mut step_budget = MAX_DYNAMIC_STEPS_PER_SCAN;
-        let mut findings = Vec::new();
+        let mut enforced_step_budget = MAX_DYNAMIC_STEPS_PER_SCAN;
+        let mut enforced = Vec::new();
+        let mut shadow = Vec::new();
         let mut lines_cache: Option<Vec<&str>> = None;
         let (mut budget_exhausted, mut findings_truncated) = (false, false);
+        let mut infra_error: Option<String> = None;
 
         let push_hits = |out: &mut Vec<Finding>, truncated: &mut bool, entry: &DynamicRuleEntry, hits: Vec<(usize, String)>| {
             for (line_no, snip) in hits {
@@ -355,48 +425,70 @@ impl DynamicRuleRegistry {
             }
         };
 
+        let mut blocking_candidates = Vec::new();
+        let mut shadow_candidates = Vec::new();
         for rule_idx in candidates {
-            if findings.len() >= MAX_DYNAMIC_FINDINGS_PER_FILE {
-                findings_truncated = true;
-                break;
-            }
-            if step_budget == 0 {
-                budget_exhausted = true;
-                break;
-            }
             let entry = &self.entries[rule_idx];
             if entry.severity < min_severity || !rule_matches_language(&entry.languages, lang) {
                 continue;
             }
+            if entry.stage.blocks_host() {
+                blocking_candidates.push(rule_idx);
+            } else {
+                shadow_candidates.push(rule_idx);
+            }
+        }
+
+        // 1. Evaluate blocking (ENFORCED / CANARY) rules FIRST with dedicated budget and cap.
+        for rule_idx in blocking_candidates {
+            if enforced.len() >= MAX_DYNAMIC_FINDINGS_PER_FILE {
+                findings_truncated = true;
+                break;
+            }
+            if enforced_step_budget == 0 {
+                budget_exhausted = true;
+                break;
+            }
+            let entry = &self.entries[rule_idx];
             match &entry.matcher {
-                DynamicMatcher::RuleIr(compiled) => match compiled.eval_compiled_no_fs(content, lang, &mut step_budget) {
-                    Ok(hits) => push_hits(&mut findings, &mut findings_truncated, entry, hits),
-                    Err(_) => {
-                        budget_exhausted = true;
-                        break;
+                DynamicMatcher::RuleIr(compiled) => {
+                    if path_matches_exclude_patterns(file_path, &compiled.conditions.exclude_paths) {
+                        continue;
                     }
-                },
-                DynamicMatcher::Regex(rx) => match rx.find_all_with_budget(content, &mut step_budget) {
-                    Ok(hits) => push_hits(&mut findings, &mut findings_truncated, entry, hits),
-                    Err(_) => {
+                    match compiled.eval_compiled_no_fs(content, lang, &mut enforced_step_budget) {
+                        Ok(hits) => push_hits(&mut enforced, &mut findings_truncated, entry, hits),
+                        Err(err) => {
+                            if err.contains("budget") {
+                                budget_exhausted = true;
+                            } else {
+                                infra_error = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                }
+                DynamicMatcher::Regex(rx) => match rx.find_all_with_budget(content, &mut enforced_step_budget) {
+                    Ok(hits) => push_hits(&mut enforced, &mut findings_truncated, entry, hits),
+                    Err(err) => {
                         budget_exhausted = true;
+                        infra_error = Some(format!("bounded_regex error: {err:?}"));
                         break;
                     }
                 },
                 DynamicMatcher::Literal(needle) => {
                     let lines = lines_cache.get_or_insert_with(|| content.lines().collect());
                     for (idx, line) in lines.iter().enumerate() {
-                        if step_budget == 0 {
+                        if enforced_step_budget == 0 {
                             budget_exhausted = true;
                             break;
                         }
-                        if findings.len() >= MAX_DYNAMIC_FINDINGS_PER_FILE {
+                        if enforced.len() >= MAX_DYNAMIC_FINDINGS_PER_FILE {
                             findings_truncated = true;
                             break;
                         }
-                        step_budget -= 1;
+                        enforced_step_budget -= 1;
                         if let Some(byte_col) = line.find(needle.as_str()) {
-                            findings.push(Finding {
+                            enforced.push(Finding {
                                 scar_id: entry.id.clone(),
                                 title: entry.title.clone(),
                                 severity: entry.severity,
@@ -413,16 +505,72 @@ impl DynamicRuleRegistry {
             }
         }
 
-        if budget_exhausted && Severity::High >= min_severity {
-            findings.push(Finding {
-                scar_id: "KS-DYN-BUDGET-EXHAUSTED".to_string(),
-                title: format!("Fail-closed: dynamic rule evaluation exhausted {MAX_DYNAMIC_STEPS_PER_SCAN} step budget"),
-                severity: Severity::High, category: "security".to_string(), file_path: file_path.to_string(),
-                line: 1, column: 1, snippet: "dynamic_rule_step_budget_exhausted".to_string(),
-                fix_hint: "Simplify dynamic regex/AST rules or split oversized input file".to_string(),
+        // 2. Evaluate SHADOW rules in isolated cap/budget: NEVER starve blocking rules or trigger infra_error.
+        let mut shadow_step_budget = MAX_DYNAMIC_STEPS_PER_SCAN / 2;
+        let mut _shadow_truncated = false;
+        for rule_idx in shadow_candidates {
+            if shadow.len() >= MAX_DYNAMIC_FINDINGS_PER_FILE || shadow_step_budget == 0 {
+                break;
+            }
+            let entry = &self.entries[rule_idx];
+            match &entry.matcher {
+                DynamicMatcher::RuleIr(compiled) => {
+                    if path_matches_exclude_patterns(file_path, &compiled.conditions.exclude_paths) {
+                        continue;
+                    }
+                    if let Ok(hits) = compiled.eval_compiled_no_fs(content, lang, &mut shadow_step_budget) {
+                        push_hits(&mut shadow, &mut _shadow_truncated, entry, hits);
+                    } else {
+                        break;
+                    }
+                }
+                DynamicMatcher::Regex(rx) => {
+                    if let Ok(hits) = rx.find_all_with_budget(content, &mut shadow_step_budget) {
+                        push_hits(&mut shadow, &mut _shadow_truncated, entry, hits);
+                    } else {
+                        break;
+                    }
+                }
+                DynamicMatcher::Literal(needle) => {
+                    let lines = lines_cache.get_or_insert_with(|| content.lines().collect());
+                    for (idx, line) in lines.iter().enumerate() {
+                        if shadow_step_budget == 0 || shadow.len() >= MAX_DYNAMIC_FINDINGS_PER_FILE {
+                            break;
+                        }
+                        shadow_step_budget -= 1;
+                        if let Some(byte_col) = line.find(needle.as_str()) {
+                            shadow.push(Finding {
+                                scar_id: entry.id.clone(),
+                                title: entry.title.clone(),
+                                severity: entry.severity,
+                                category: entry.category.clone(),
+                                file_path: file_path.to_string(),
+                                line: idx + 1,
+                                column: line[..byte_col].chars().count() + 1,
+                                snippet: line.trim().chars().take(120).collect(),
+                                fix_hint: entry.fix_hint.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if budget_exhausted {
+            infra_error.get_or_insert_with(|| {
+                format!("Dynamic rule evaluation exhausted {MAX_DYNAMIC_STEPS_PER_SCAN} step budget")
             });
+            if Severity::High >= min_severity {
+                enforced.push(Finding {
+                    scar_id: "KS-DYN-BUDGET-EXHAUSTED".to_string(),
+                    title: format!("Fail-closed: dynamic rule evaluation exhausted {MAX_DYNAMIC_STEPS_PER_SCAN} step budget"),
+                    severity: Severity::High, category: "security".to_string(), file_path: file_path.to_string(),
+                    line: 1, column: 1, snippet: "dynamic_rule_step_budget_exhausted".to_string(),
+                    fix_hint: "Simplify dynamic regex/AST rules or split oversized input file".to_string(),
+                });
+            }
         } else if findings_truncated && Severity::Medium >= min_severity {
-            findings.push(Finding {
+            enforced.push(Finding {
                 scar_id: "KS-DYN-FINDINGS-TRUNCATED".to_string(),
                 title: format!("Dynamic rule findings capped at {MAX_DYNAMIC_FINDINGS_PER_FILE} for file"),
                 severity: Severity::Medium, category: "reliability".to_string(), file_path: file_path.to_string(),
@@ -430,7 +578,21 @@ impl DynamicRuleRegistry {
                 fix_hint: "Resolve reported dynamic violations and re-run scan for remaining hits".to_string(),
             });
         }
-        findings
+        StagedScanResult {
+            enforced_findings: enforced,
+            shadow_findings: shadow,
+            infra_error,
+        }
+    }
+
+    pub fn scan_buffer(
+        &self,
+        content: &str,
+        file_path: &str,
+        lang: &str,
+        min_severity: Severity,
+    ) -> Vec<Finding> {
+        self.scan_buffer_staged(content, file_path, lang, min_severity).enforced_findings
     }
 }
 

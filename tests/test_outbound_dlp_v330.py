@@ -64,6 +64,7 @@ def test_pre_push_fail_closed_no_upstream_non_ascii_deleted_env_and_non_git(tmp_
     repo = tmp_path / "work"
     repo.mkdir()
     _git(repo, "init")
+    _git(repo, "config", "core.excludesfile", "/dev/null")
     _git(repo, "config", "user.name", "Test Dev")
     _git(repo, "config", "user.email", "test@users.noreply.github.com")
     _git(repo, "remote", "add", "origin", str(bare))

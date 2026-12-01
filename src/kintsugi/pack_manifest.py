@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 GATE_ARCHITECTURE_VERSION = "4.0"
+EVOLUTION_ENGINE_VERSION = "4.1"
 
 CORE_MODULES: Tuple[str, ...] = (
     "models",

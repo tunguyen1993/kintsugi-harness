@@ -38,7 +38,7 @@ RECEIPT_SCHEMA = "KintsugiActionReceipt/4.0"
 RECEIPT_SIGNATURE_DOMAIN = "action-receipt/4.0"
 GENESIS_RECEIPT_HASH = hashlib.sha256(b"KINTSUGI-V4-GENESIS").hexdigest()
 VALID_ENFORCEMENT_MODES = frozenset({"enforced", "advisory"})
-VALID_DECISIONS = frozenset({"ALLOW", "DENY", "RECONCILED_NOOP", "RECONCILED_AFTER_CRASH"})
+VALID_DECISIONS = frozenset({"ALLOW", "DENY", "OVERRIDE_ALLOW", "RECONCILED_NOOP", "RECONCILED_AFTER_CRASH"})
 
 
 def _canonical_json_bytes(obj: Any) -> bytes:
@@ -113,9 +113,12 @@ class SignedActionReceipt:
     receipt_hash: str
     signer_public_key_hex: str
     signature_hex: str
+    generation_digest: str = ""
+    evaluator_digest: str = ""
+    decision_kind: str = ""
 
     def body_dict(self) -> Dict[str, Any]:
-        return {
+        body: Dict[str, Any] = {
             "schema": self.schema,
             "operation_id": self.operation_id,
             "seq": int(self.seq),
@@ -136,6 +139,13 @@ class SignedActionReceipt:
             "resource_metrics": dict(self.resource_metrics),
             "replay_input": dict(self.replay_input),
         }
+        if self.generation_digest:
+            body["generation_digest"] = self.generation_digest
+        if self.evaluator_digest:
+            body["evaluator_digest"] = self.evaluator_digest
+        if self.decision_kind:
+            body["decision_kind"] = self.decision_kind
+        return body
 
     def compute_hash(self) -> str:
         return _sha256_hex(_canonical_json_bytes(self.body_dict()))
@@ -172,6 +182,9 @@ class SignedActionReceipt:
             receipt_hash=str(data["receipt_hash"]),
             signer_public_key_hex=str(data["signer_public_key_hex"]),
             signature_hex=str(data["signature_hex"]),
+            generation_digest=str(data.get("generation_digest") or ""),
+            evaluator_digest=str(data.get("evaluator_digest") or ""),
+            decision_kind=str(data.get("decision_kind") or ""),
         )
 
 
@@ -237,6 +250,36 @@ class ActionReceiptJournal:
     def _scan_tail_locked(self, *, repair_torn: bool) -> Tuple[int, str, Optional[str]]:
         if not self.path.exists():
             return 0, GENESIS_RECEIPT_HASH, None
+        assert_not_symlink(self.path)
+        size = self.path.stat().st_size
+        if size == 0:
+            return 0, GENESIS_RECEIPT_HASH, None
+
+        # O(1) tail fast-path for clean append logs (> 64 KiB) without O(N^2) full-journal reparsing.
+        if size > 65_536:
+            tail_window = 65_536
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(self.path), flags)
+            try:
+                start = max(0, size - tail_window)
+                os.lseek(fd, start, os.SEEK_SET)
+                tail = os.read(fd, tail_window)
+            finally:
+                os.close(fd)
+            trimmed = tail.rstrip(b"\n\r ")
+            if trimmed:
+                last_nl = trimmed.rfind(b"\n")
+                if start == 0 or last_nl != -1:
+                    last_chunk = trimmed[last_nl + 1 :] if last_nl != -1 else trimmed
+                    with suppress(Exception):
+                        obj = json.loads(last_chunk.decode("utf-8", errors="strict"))
+                        if isinstance(obj, dict) and "seq" in obj and "receipt_hash" in obj:
+                            return (
+                                int(obj["seq"]),
+                                str(obj["receipt_hash"]),
+                                str(obj.get("signer_public_key_hex") or "") or None,
+                            )
+
         raw = self.path.read_bytes()
         chunks = raw.split(b"\n")
         # Strip trailing empty segments after final `\n`
@@ -305,6 +348,9 @@ class ActionReceiptJournal:
         after_state_sha256: str = "",
         resource_metrics: Optional[Mapping[str, Any]] = None,
         replay_input: Optional[Mapping[str, Any]] = None,
+        generation_digest: str = "",
+        evaluator_digest: str = "",
+        decision_kind: str = "",
     ) -> SignedActionReceipt:
         if enforcement_mode not in VALID_ENFORCEMENT_MODES:
             raise ValueError(f"Invalid enforcement_mode {enforcement_mode!r}")
@@ -342,18 +388,38 @@ class ActionReceiptJournal:
                 receipt_hash="",
                 signer_public_key_hex=self.signer.public_key_hex,
                 signature_hex="",
+                generation_digest=str(generation_digest or ""),
+                evaluator_digest=str(evaluator_digest or ""),
+                decision_kind=str(decision_kind or ""),
             )
             rhash = draft.compute_hash()
             sig = self.signer.sign_hex(rhash.encode("ascii"), domain=RECEIPT_SIGNATURE_DOMAIN)
             signed = SignedActionReceipt(
-                **{
-                    **draft.body_dict(),
-                    "rule_ids": draft.rule_ids,
-                    "taint_labels": draft.taint_labels,
-                    "receipt_hash": rhash,
-                    "signer_public_key_hex": draft.signer_public_key_hex,
-                    "signature_hex": sig,
-                }
+                schema=draft.schema,
+                operation_id=draft.operation_id,
+                seq=draft.seq,
+                timestamp_utc=draft.timestamp_utc,
+                prev_receipt_hash=draft.prev_receipt_hash,
+                principal=draft.principal,
+                action_type=draft.action_type,
+                tool_name=draft.tool_name,
+                normalized_args_sha256=draft.normalized_args_sha256,
+                policy_digest=draft.policy_digest,
+                enforcement_mode=draft.enforcement_mode,
+                sandbox_backend=draft.sandbox_backend,
+                decision=draft.decision,
+                rule_ids=draft.rule_ids,
+                taint_labels=draft.taint_labels,
+                before_state_sha256=draft.before_state_sha256,
+                after_state_sha256=draft.after_state_sha256,
+                resource_metrics=draft.resource_metrics,
+                replay_input=draft.replay_input,
+                receipt_hash=rhash,
+                signer_public_key_hex=draft.signer_public_key_hex,
+                signature_hex=sig,
+                generation_digest=draft.generation_digest,
+                evaluator_digest=draft.evaluator_digest,
+                decision_kind=draft.decision_kind,
             )
 
             assert_not_symlink(self.path)
@@ -458,8 +524,13 @@ def replay_decision_trace(
     *,
     block_threshold: Severity = Severity.HIGH,
     trusted_public_key_hex: Optional[str] = None,
+    require_full_replay: bool = False,
 ) -> Dict[str, Any]:
-    """Deterministically re-evaluate captured policy decisions offline on a single verified snapshot."""
+    """Deterministically re-evaluate captured policy decisions offline on a single verified snapshot.
+
+    NEVER fabricates a match when `replay_input` is empty or the record is a broker crash-recovery
+    reconciliation state: classifies every entry strictly as `MATCH`, `MISMATCH`, or `UNREPLAYABLE`.
+    """
     from kintsugi.scanner import KintsugiScanner
 
     t0 = time.perf_counter()
@@ -479,20 +550,64 @@ def replay_decision_trace(
     scanner = KintsugiScanner(scars, min_severity=block_threshold, allow_inline_ignores=False)
 
     matches = 0
+    mismatched = 0
+    lifecycle_events = 0
+    unreplayable: List[Dict[str, Any]] = []
     regressions: List[Dict[str, Any]] = []
+    per_record: List[Dict[str, Any]] = []
+    eval_cache: Dict[Tuple[str, str, str], str] = {}
+
     for rec in receipts:
+        if rec.decision in {"RECONCILED_NOOP", "RECONCILED_AFTER_CRASH"}:
+            unreplayable.append(
+                {
+                    "seq": rec.seq,
+                    "operation_id": rec.operation_id,
+                    "reason": "reconciliation_state_requires_broker_log",
+                }
+            )
+            per_record.append({"seq": rec.seq, "status": "UNREPLAYABLE", "reason": "reconciliation_state_requires_broker_log"})
+            continue
+
+        if rec.decision_kind == "GENERATION_ACTIVATED" and rec.action_type == "policy.generation.publish":
+            lifecycle_events += 1
+            per_record.append(
+                {
+                    "seq": rec.seq,
+                    "status": "LIFECYCLE_VERIFIED",
+                    "generation_digest": rec.generation_digest,
+                    "evaluator_digest": rec.evaluator_digest,
+                }
+            )
+            continue
+
         ri = rec.replay_input
         text = str(ri.get("content") or ri.get("command") or "")
+        if not text:
+            unreplayable.append(
+                {
+                    "seq": rec.seq,
+                    "operation_id": rec.operation_id,
+                    "reason": "missing_replay_input",
+                }
+            )
+            per_record.append({"seq": rec.seq, "status": "UNREPLAYABLE", "reason": "missing_replay_input"})
+            continue
+
         lang = str(ri.get("language") or "python")
         rel_path = str(ri.get("file_path") or "<replay>")
-        replayed_decision = rec.decision
-        if text:
+        ckey = (rel_path, lang, text)
+        replayed_decision = eval_cache.get(ckey)
+        if replayed_decision is None:
             findings = scanner.scan_text(text, file_path=rel_path, language=lang, allow_inline_ignores=False)
             replayed_decision = "DENY" if any(f.severity.meets(block_threshold) for f in findings) else "ALLOW"
-        expected_base = "ALLOW" if rec.decision in {"ALLOW", "RECONCILED_NOOP", "RECONCILED_AFTER_CRASH"} else "DENY"
+            eval_cache[ckey] = replayed_decision
+        expected_base = "ALLOW" if rec.decision in {"ALLOW", "OVERRIDE_ALLOW"} else "DENY"
         if replayed_decision == expected_base:
             matches += 1
+            per_record.append({"seq": rec.seq, "status": "MATCH", "replayed": replayed_decision})
         else:
+            mismatched += 1
             regressions.append(
                 {
                     "seq": rec.seq,
@@ -501,13 +616,30 @@ def replay_decision_trace(
                     "replayed": replayed_decision,
                 }
             )
+            per_record.append({"seq": rec.seq, "status": "MISMATCH", "recorded": expected_base, "replayed": replayed_decision})
 
+    total = len(receipts)
+    evaluated_count = matches + mismatched
+    coverage = round((evaluated_count + lifecycle_events) / float(total), 4) if total > 0 else 1.0
+    ok = (
+        mismatched == 0
+        and (not require_full_replay or len(unreplayable) == 0)
+        and (total == 0 or (evaluated_count + lifecycle_events) > 0)
+    )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return {
-        "ok": len(regressions) == 0,
-        "total_replayed": len(receipts),
+        "ok": ok,
+        "total_replayed": total,
+        "evaluated_count": evaluated_count,
+        "lifecycle_events": lifecycle_events,
+        "matched": matches,
+        "mismatched": mismatched,
+        "unreplayable": len(unreplayable),
+        "unreplayable_details": unreplayable,
+        "replay_coverage_ratio": coverage,
         "decision_matches": matches,
         "policy_regressions": regressions,
+        "records": per_record,
         "elapsed_ms": elapsed_ms,
         "candidate_policy_digest": compute_policy_digest(scars),
         "zero_side_effects": True,

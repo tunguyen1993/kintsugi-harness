@@ -11,6 +11,7 @@ from typing import Dict, Tuple
 
 __version__ = "3.2.0"
 GATE_ARCHITECTURE_VERSION = "4.0"
+EVOLUTION_ENGINE_VERSION = "4.1"
 
 _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     # Core models & scanning

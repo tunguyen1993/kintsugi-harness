@@ -16,7 +16,8 @@ use crate::cli::audit_cmds::{
     run_swarm_plan_cmd, run_task_pack_cmd, run_telemetry_cmd,
 };
 use crate::cli::rule_kml_cmds::{
-    run_kml_cmd, run_rule_ir_check_cmd, run_rule_ir_eval_cmd, run_scan_bytes_cmd,
+    run_kml_cmd, run_policy_verify_cmd, run_rule_ir_check_cmd, run_rule_ir_compile_cmd,
+    run_rule_ir_eval_cmd, run_scan_bytes_cmd,
 };
 use crate::cli::scan_gate::{run_gate_cmd, run_scan_cmd};
 use crate::cli::{emit_cli_error_json, print_help};
@@ -57,7 +58,9 @@ fn dispatch_cli() {
         "kml" => run_kml_cmd(&args),
         "compress" => run_compress_cmd(&args),
         "rule-ir-check" => run_rule_ir_check_cmd(&args),
+        "rule-ir-compile" => run_rule_ir_compile_cmd(&args),
         "rule-ir-eval" => run_rule_ir_eval_cmd(&args),
+        "policy-verify" => run_policy_verify_cmd(&args),
         "scan-bytes" => run_scan_bytes_cmd(&args),
         "bench" => cli_bench::run_core_bench(),
         "logforge-bench" => cli_bench::run_logforge_bench_cmd(&args),

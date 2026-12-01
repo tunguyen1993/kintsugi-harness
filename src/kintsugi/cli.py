@@ -655,6 +655,30 @@ def _build_parser() -> argparse.ArgumentParser:
     p_vs.add_argument("--ledger", default=".kintsugi/scars.json", help="Path to scars.json")
     p_vs.add_argument("--starter-only", action="store_true", help="Verify starter pack scars only")
 
+    # evo (v4.1 closed-loop self-evolution)
+    p_evo = sub.add_parser("evo", help="Kintsugi v4.1 closed-loop self-evolution (run | rollback | status)")
+    evo_sub = p_evo.add_subparsers(dest="evo_action", required=True)
+    p_er = evo_sub.add_parser("run", help="Run 0-LLM closed-loop evolution cycle -> Ed25519 PolicyGeneration/1")
+    p_er.add_argument("--workspace", default=".", help="Workspace root")
+    p_er.add_argument("--trust-dir", default=None, help="Out-of-workspace Ed25519 trust directory")
+    p_er.add_argument("--seed", type=int, default=42, help="Deterministic seed")
+    p_er.add_argument("--journal", default=None, help="Optional SignedActionReceipt journal path")
+    p_er.add_argument("--json", action="store_true", help="Emit raw JSON report")
+
+    p_erb = evo_sub.add_parser("rollback", help="Monotonic rollback (issues gen+1 carrying target generation)")
+    p_erb.add_argument("--to", type=int, required=True, help="Target generation number")
+    p_erb.add_argument("--workspace", default=".", help="Workspace root")
+    p_erb.add_argument("--trust-dir", default=None, help="Out-of-workspace Ed25519 trust directory")
+
+    p_es = evo_sub.add_parser("status", help="Inspect current PolicyGeneration/1 high-water mark and trust root")
+    p_es.add_argument("--workspace", default=".", help="Workspace root")
+    p_es.add_argument("--trust-dir", default=None, help="Out-of-workspace Ed25519 trust directory")
+
+    # bench (Kintsugi-Bench v1.0)
+    p_bn = sub.add_parser("bench", help="Run reproducible 240-scenario Kintsugi-Bench v1.0 (Gen 0 vs Gen 1)")
+    p_bn.add_argument("--seed", type=int, default=42, help="Deterministic benchmark seed")
+    p_bn.add_argument("--json", action="store_true", help="Emit JSON output")
+
     return parser
 
 
@@ -841,6 +865,59 @@ def _handle_v4_cli_commands(args: Any) -> Optional[int]:
 
         scars = get_starter_scars() if args.starter_only else _load_or_seed_ledger(args.ledger).all()
         rep = verify_scar_fixtures(scars)
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        return 0 if rep.get("ok") else 1
+
+    if cmd == "evo":
+        import os as _os
+        from kintsugi.evolution.evo_loop import run_evolution_cycle
+        from kintsugi.evolution.fast_crucible import _locate_kintsugi_rs
+        from kintsugi.evolution.policy_generation import PolicyGenerationManager
+
+        kbin = _locate_kintsugi_rs()
+        if kbin is None:
+            print(json.dumps({"ok": False, "error": "KINTSUGI_RS_NOT_FOUND"}))
+            return 2
+        ws = Path(args.workspace).resolve()
+        trust_dir = Path(
+            args.trust_dir
+            or _os.environ.get("KINTSUGI_TRUST_DIR")
+            or (Path.home() / ".config" / "kintsugi" / "trust")
+        )
+        act = args.evo_action
+        if act == "run":
+            rep = run_evolution_cycle(
+                ws,
+                trust_dir,
+                kintsugi_bin=kbin,
+                seed=args.seed,
+                journal_path=Path(args.journal) if args.journal else None,
+            )
+            print(json.dumps(rep, indent=2, ensure_ascii=False))
+            return 0 if rep.get("ok") else 1
+        pm = PolicyGenerationManager(ws, trust_dir, kbin)
+        if act == "rollback":
+            rep = pm.rollback_to(args.to)
+            print(json.dumps(rep, indent=2, ensure_ascii=False))
+            return 0 if rep.get("ok") else 1
+        if act == "status":
+            rep = pm.status()
+            print(json.dumps(rep, indent=2, ensure_ascii=False))
+            return 0 if rep.get("ok") else 1
+
+    if cmd == "bench":
+        import importlib.util as _ilu
+
+        bench_path = Path(__file__).resolve().parent.parent.parent / "benchmarks" / "kintsugi_bench.py"
+        if not bench_path.is_file():
+            print(json.dumps({"ok": False, "error": f"Missing benchmark module: {bench_path}"}))
+            return 2
+        spec = _ilu.spec_from_file_location("kintsugi_bench", bench_path)
+        assert spec is not None and spec.loader is not None
+        mod = _ilu.module_from_spec(spec)
+        sys.modules["kintsugi_bench"] = mod
+        spec.loader.exec_module(mod)
+        rep = mod.run_benchmark(seed=args.seed)
         print(json.dumps(rep, indent=2, ensure_ascii=False))
         return 0 if rep.get("ok") else 1
 

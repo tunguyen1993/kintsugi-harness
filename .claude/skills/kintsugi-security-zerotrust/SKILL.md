@@ -1,7 +1,7 @@
 ---
 name: kintsugi-security-zerotrust
 description: "Focused security-zerotrust anti-patterns and verified code templates compiled by Kintsugi Harness."
-tags: ["auth", "auth-bypass", "authentication", "file-io", "idor", "jwt", "mass-assignment", "model:openai-frontier", "model:grok-frontier", "path-traversal"]
+tags: ["auth", "auth-bypass", "authentication", "file-io", "idor", "jwt", "mass-assignment", "model:grok-frontier", "model:openai-frontier", "path-traversal"]
 # kintsugi: ignore-file (generated guardrail reference containing bad_code examples)
 ---
 

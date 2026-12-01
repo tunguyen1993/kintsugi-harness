@@ -13,10 +13,12 @@
 | `KS-007` | `CRITICAL` | `security` | `Raw SQL string interpolation via f-string or format` |
 | `KS-012` | `CRITICAL` | `security` | `Prompt-injection or system-override directive embedded in skill or f...` |
 | `KS-014` | `CRITICAL` | `security` | `Global TLS certificate verification disabled in Node.js process` |
-| `KS-017` | `CRITICAL` | `security` | `Direct OS shell execution via os.system or os.popen` |
-| `KS-018` | `CRITICAL` | `security` | `PyTorch torch.load deserialization without weights_only=True` |
+| `KS-003` | `HIGH` | `security` | `Subprocess execution with shell=True` |
+| `KS-005` | `HIGH` | `reliability` | `Silent exception swallowing (bare except or except-pass)` |
+| `KS-008` | `HIGH` | `reliability` | `Unbounded synchronous HTTP call missing explicit timeout` |
+| `KS-011` | `HIGH` | `security` | `Non-cryptographic PRNG used for security token, nonce, or secret` |
 
-*`@DEFERRED_RECORDS: +16 in .kintsugi/scars.kml & .claude/skills/`*
+*`@DEFERRED_RECORDS: +47 in .kintsugi/scars.kml & .claude/skills/`*
 
 ### `@GUIDE/1`, `@SWARM_DISPATCH/1`, `@DUAL_COUNCIL/1` & `@COMPACT/1` Machine-Native Execution Protocol
 

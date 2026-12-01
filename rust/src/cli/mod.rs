@@ -198,7 +198,9 @@ pub fn print_help() {
          \x20 kintsugi-rs telemetry [record|report] [--client NAME] [--stage issued|included_in_input|patch_bound] [--session-id ID] [--envelope-id ID] [--passed true|false] [--store PATH]\n\
          \x20 kintsugi-rs creed | swarm-plan [TASK_DESC] | compress [--kml [--lang LANG|--for-file PATH]] | kml [PATH_TO_SCARS_KML]\n\
          \x20 kintsugi-rs rule-ir-check [PATH|-] [--strict-hash]\n\
+         \x20 kintsugi-rs rule-ir-compile [PATH|-]\n\
          \x20 kintsugi-rs rule-ir-eval --rule PATH|- [--lang LANG] [CODE_PATH|-]\n\
+         \x20 kintsugi-rs policy-verify --bundle PATH [--trust-dir DIR] [--workspace PATH] [--allow-frozen]\n\
          \x20 kintsugi-rs scan-bytes [PATH|-] [--delim SPEC] [--pattern STR] [--pattern-hex HEX] [--disable-simd] [--normalize] [--format json|offsets]\n\
          \x20 kintsugi-rs e2e-bench [PATH] [--warmup N] [--iters N] [--format json|text]\n\
          \x20 kintsugi-rs bench | scan-bench [PATH] | logforge-bench [...] | sha256-bench [...]\n\n\

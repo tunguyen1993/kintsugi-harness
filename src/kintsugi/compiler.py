@@ -22,6 +22,13 @@ _PSEUDOSCIENCE_LABELS = (
     "buckingham pi",
     "lakatosian cegis",
     "brier second-moment",
+    "causal light-cone",
+    "2nd law entropy",
+    "synaptic merge",
+    "shadow-clone",
+    "topological",
+    "homotopy",
+    "bifurcation",
 )
 
 
@@ -30,6 +37,43 @@ def is_executable_scar(scar: GoldenScar) -> bool:
     has_regex = bool(scar.regex_pattern and str(scar.regex_pattern).strip())
     has_ast = bool(scar.ast_rule and str(scar.ast_rule).strip())
     return has_regex or has_ast
+
+
+def is_fixture_verified_scar(scar: GoldenScar) -> bool:
+    """Return True if `scar` is executable AND its own `bad_code`/`good_code` fixtures pass fail-before/pass-after."""
+    if not is_executable_scar(scar):
+        return False
+    bad_text = str(scar.bad_code or "").strip()
+    good_text = str(scar.good_code or "").strip()
+    if not bad_text or not good_text:
+        return False
+    from kintsugi.models import Severity
+    from kintsugi.scanner import KintsugiScanner
+
+    lang = "python"
+    for item in (scar.languages or []):
+        clean = str(item).strip().lower()
+        if clean and clean != "*":
+            lang = clean
+            break
+    scanner = KintsugiScanner([scar], min_severity=Severity.LOW, allow_inline_ignores=False)
+    bad_hits = [
+        f
+        for f in scanner.scan_text(
+            bad_text, file_path=f"fixture_bad.{lang}", language=lang, allow_inline_ignores=False
+        )
+        if f.scar_id == scar.id
+    ]
+    if not bad_hits:
+        return False
+    good_hits = [
+        f
+        for f in scanner.scan_text(
+            good_text, file_path=f"fixture_good.{lang}", language=lang, allow_inline_ignores=False
+        )
+        if f.scar_id == scar.id
+    ]
+    return len(good_hits) == 0
 
 
 def _upsert_bounded_section(existing_text: str, section_body: str) -> str:
@@ -56,13 +100,13 @@ class SkillCompiler:
         self,
         scars: Sequence[GoldenScar],
         *,
-        max_scars_in_root_doc: int = 18,
+        max_scars_in_root_doc: int = 10,
         compact_kmi: bool = False,
         executable_only_root: bool = True,
     ) -> None:
         self.scars = sorted(
             scars,
-            key=lambda s: (-s.severity.rank, -s.hits, s.id),
+            key=lambda s: (-s.severity.rank, 0 if s.id.startswith("KS-") else 1, -s.hits, s.id),
         )
         self.max_scars_in_root_doc = max_scars_in_root_doc
         self.compact_kmi = compact_kmi
@@ -71,16 +115,35 @@ class SkillCompiler:
     def _select_root_scars(self) -> List[GoldenScar]:
         if not self.executable_only_root:
             return list(self.scars[: self.max_scars_in_root_doc])
-        executable = [
+        non_pseudo = [
             s
             for s in self.scars
             if is_executable_scar(s)
             and not any(lbl in (s.title or "").lower() for lbl in _PSEUDOSCIENCE_LABELS)
         ]
-        if not executable:
-            executable = list(self.scars)
-        limit = min(self.max_scars_in_root_doc, 8)
-        return executable[:limit]
+        # Prefer fixture-verified scars first (especially KS-* rules with fail-before/pass-after proofs)
+        verified = [s for s in non_pseudo if is_fixture_verified_scar(s)]
+        candidates = verified if verified else non_pseudo
+        if not candidates:
+            candidates = list(self.scars)
+        ks_candidates = [s for s in candidates if s.id.startswith("KS-")]
+        other_candidates = [s for s in candidates if not s.id.startswith("KS-")]
+        ordered = ks_candidates + other_candidates if ks_candidates else candidates
+
+        selected: List[GoldenScar] = []
+        # Reserve token budget <= 780 so @KML/1 root table always passes max_table_tokens=800
+        running_chars = 160
+        for s in ordered:
+            if len(selected) >= self.max_scars_in_root_doc:
+                break
+            raw_title = str(s.title or "").replace("|", "\\|")
+            disp_title = (raw_title[:68] + "...") if len(raw_title) > 71 else raw_title
+            row_chars = len(f"| `{s.id}` | `{s.severity.value}` | `{s.category}` | `{disp_title}` |\n")
+            if selected and (running_chars + row_chars + 3) // 4 > 780:
+                break
+            selected.append(s)
+            running_chars += row_chars
+        return selected
 
     @staticmethod
     def verify_prompt_integrity(

@@ -22,7 +22,15 @@ const ALLOWED_ROOT_KEYS: &[&str] = &[
 const ALLOWED_AST_MATCH_KEYS: &[&str] = &[
     "node", "target", "forbidden_value", "callee", "mode", "kwarg", "allowed_values",
 ];
-const ALLOWED_CONDITIONS_KEYS: &[&str] = &["inside_string_literal", "note", "description", "scope"];
+const ALLOWED_CONDITIONS_KEYS: &[&str] = &[
+    "inside_string_literal",
+    "not_regex",
+    "exclude_paths",
+    "min_content_bytes",
+    "note",
+    "description",
+    "scope",
+];
 const ALLOWED_RESPONSE_KEYS: &[&str] = &["decision", "reason_code", "message"];
 const ALLOWED_PROVENANCE_KEYS: &[&str] = &[
     "synthesizer", "strategy", "human_approved", "stage", "promoted_at", "author", "source", "note",
@@ -64,6 +72,14 @@ pub enum CompiledPredicate {
     PathPolicy { workspace_root: String },
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct CompiledConditions {
+    pub not_regex: Option<BoundedRegex>,
+    pub exclude_paths: Vec<String>,
+    pub min_content_bytes: Option<usize>,
+    pub exclude_comment_lines: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct CompiledRuleIr {
     pub rule_id: String,
@@ -71,6 +87,7 @@ pub struct CompiledRuleIr {
     pub languages: Vec<String>,
     pub reason_code: String,
     pub predicate: CompiledPredicate,
+    pub conditions: CompiledConditions,
     pub anchor_literals: Vec<Vec<u8>>,
 }
 
@@ -121,17 +138,19 @@ fn tokenize_python_subset(code: &str) -> Result<Vec<PyToken>, ()> {
         }
         if ch == '#' { while i < chars.len() && chars[i] != '\n' { i += 1; } continue; }
 
-        let (mut str_quote_idx, mut is_raw) = (None, false);
+        let (mut str_quote_idx, mut is_raw, mut is_fstring) = (None, false, false);
         if ch == '\'' || ch == '"' {
             str_quote_idx = Some(i);
         } else if matches!(ch, 'r' | 'R' | 'f' | 'F' | 'b' | 'B' | 'u' | 'U') {
             if chars.get(i + 1).is_some_and(|&q| q == '\'' || q == '"') {
                 is_raw = matches!(ch, 'r' | 'R');
+                is_fstring = matches!(ch, 'f' | 'F');
                 str_quote_idx = Some(i + 1);
             } else if chars.get(i + 1).is_some_and(|c| matches!(c, 'r' | 'R' | 'f' | 'F' | 'b' | 'B'))
                 && chars.get(i + 2).is_some_and(|&q| q == '\'' || q == '"')
             {
                 is_raw = matches!(ch, 'r' | 'R') || matches!(chars[i + 1], 'r' | 'R');
+                is_fstring = matches!(ch, 'f' | 'F') || matches!(chars[i + 1], 'f' | 'F');
                 str_quote_idx = Some(i + 2);
             }
         }
@@ -140,10 +159,40 @@ fn tokenize_python_subset(code: &str) -> Result<Vec<PyToken>, ()> {
             let triple = chars.get(q_idx + 1) == Some(&quote) && chars.get(q_idx + 2) == Some(&quote);
             let start_ln = line;
             let mut p = q_idx + if triple { 3 } else { 1 };
-            let (mut s, mut closed) = (String::new(), false);
+            let (mut s, mut closed, mut fbrace_depth) = (String::new(), false, 0usize);
             while p < chars.len() {
                 let c = chars[p];
-                if c == '\n' { if !triple { return Err(()); } line += 1; }
+                if c == '\n' { if !triple && fbrace_depth == 0 { return Err(()); } line += 1; }
+                if is_fstring && fbrace_depth > 0 && (c == '\'' || c == '"') {
+                    // Skip nested quotes inside PEP-701 f-string interpolation `{...}`.
+                    let iq = c;
+                    s.push(c);
+                    p += 1;
+                    while p < chars.len() {
+                        let ic = chars[p];
+                        s.push(ic);
+                        if ic == '\n' { line += 1; }
+                        if ic == '\\' && p + 1 < chars.len() {
+                            s.push(chars[p + 1]);
+                            p += 2;
+                            continue;
+                        }
+                        p += 1;
+                        if ic == iq { break; }
+                    }
+                    continue;
+                }
+                if is_fstring && c == '{' {
+                    if chars.get(p + 1) == Some(&'{') && fbrace_depth == 0 {
+                        s.push('{'); p += 2; continue;
+                    }
+                    fbrace_depth += 1;
+                    s.push(c); p += 1; continue;
+                }
+                if is_fstring && c == '}' && fbrace_depth > 0 {
+                    fbrace_depth -= 1;
+                    s.push(c); p += 1; continue;
+                }
                 if c == '\\' && p + 1 < chars.len() {
                     let nxt = chars[p + 1];
                     if is_raw {
@@ -158,14 +207,14 @@ fn tokenize_python_subset(code: &str) -> Result<Vec<PyToken>, ()> {
                     }
                     p += 2; continue;
                 }
-                if triple && chars.get(p + 1) == Some(&quote) && chars.get(p + 2) == Some(&quote) && c == quote {
+                if fbrace_depth == 0 && triple && chars.get(p + 1) == Some(&quote) && chars.get(p + 2) == Some(&quote) && c == quote {
                     p += 3; closed = true; break;
-                } else if !triple && c == quote {
+                } else if fbrace_depth == 0 && !triple && c == quote {
                     p += 1; closed = true; break;
                 }
                 s.push(c); p += 1;
             }
-            if !closed { return Err(()); }
+            if !closed || fbrace_depth != 0 { return Err(()); }
             tokens.push(PyToken { kind: PyTokenKind::Str(s), line: start_ln });
             i = p; continue;
         }
@@ -185,7 +234,20 @@ fn tokenize_python_subset(code: &str) -> Result<Vec<PyToken>, ()> {
                 while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') { i += 1; }
             }
             let raw_num: String = chars[start..i].iter().filter(|&&c| c != '_').collect();
-            let kind = if is_float { PyTokenKind::Float(raw_num.parse::<f64>().map_err(|_| ())?) } else { PyTokenKind::Int(raw_num.parse::<i64>().map_err(|_| ())?) };
+            let kind = if is_float {
+                raw_num
+                    .parse::<f64>()
+                    .map(PyTokenKind::Float)
+                    .unwrap_or(PyTokenKind::Other('0'))
+            } else {
+                match raw_num.parse::<i64>() {
+                    Ok(n) => PyTokenKind::Int(n),
+                    Err(_) => raw_num
+                        .parse::<f64>()
+                        .map(PyTokenKind::Float)
+                        .unwrap_or(PyTokenKind::Other('0')),
+                }
+            };
             tokens.push(PyToken { kind, line });
             continue;
         }
@@ -505,9 +567,13 @@ fn eval_python_ast_pattern_tokens(
             } else if mode == "kwarg_not_in" {
                 let arg_slice = &tokens[after_name + 1..rp_idx];
                 let (mut kw_val_slice, mut seg_start, mut depth) = (None, 0usize, 0usize);
+                let mut has_kwargs_unpack = false;
                 for k in 0..=arg_slice.len() {
                     if k == arg_slice.len() || (depth == 0 && matches!(arg_slice[k].kind, PyTokenKind::Comma)) {
                         let arg = &arg_slice[seg_start..k];
+                        if arg.len() >= 2 && matches!((&arg[0].kind, &arg[1].kind), (PyTokenKind::Other('*'), PyTokenKind::Other('*'))) {
+                            has_kwargs_unpack = true;
+                        }
                         if arg.len() >= 3 && matches!((&arg[0].kind, &arg[1].kind), (PyTokenKind::Ident(kwn), PyTokenKind::Eq) if kwn == kw_name) {
                             kw_val_slice = Some(&arg[2..]);
                             break;
@@ -522,7 +588,7 @@ fn eval_python_ast_pattern_tokens(
                     }
                 }
                 let is_hit = match kw_val_slice {
-                    None => !allowed_values.iter().any(|av| av.as_str() == Some("__MISSING__")),
+                    None => has_kwargs_unpack || !allowed_values.iter().any(|av| av.as_str() == Some("__MISSING__")),
                     Some(val_toks) => eval_py_simple_const_bounded(val_toks, &env, 0)
                         .map_or(true, |folded| !allowed_values.iter().any(|av| folded.matches_json_in_list(av))),
                 };
@@ -581,7 +647,196 @@ fn validate_rule_ir_subschemas(obj: &BTreeMap<String, JsonValue>, predicate_kind
             ensure_only_keys(sub, allowed, field)?;
         }
     }
+    let _ = compile_rule_conditions(obj)?;
     Ok(())
+}
+
+fn compile_rule_conditions(obj: &BTreeMap<String, JsonValue>) -> Result<CompiledConditions, String> {
+    let mut out = CompiledConditions::default();
+    let Some(cond_val) = obj.get("conditions").filter(|v| !matches!(v, JsonValue::Null)) else {
+        return Ok(out);
+    };
+    let cond = cond_val
+        .as_object()
+        .ok_or_else(|| "RuleIR 'conditions' must be a JSON object".to_string())?;
+    ensure_only_keys(cond, ALLOWED_CONDITIONS_KEYS, "conditions")?;
+
+    if let Some(v) = cond.get("inside_string_literal") {
+        let Some(flag) = v.as_bool() else {
+            return Err("RuleIR conditions.inside_string_literal must be a boolean".to_string());
+        };
+        if flag {
+            return Err("Unsupported RuleIR condition 'inside_string_literal: true' (fail-closed)".to_string());
+        }
+        out.exclude_comment_lines = true;
+    }
+    if let Some(v) = cond.get("not_regex") {
+        let Some(pat) = v.as_str() else {
+            return Err("RuleIR conditions.not_regex must be a string".to_string());
+        };
+        out.not_regex = Some(BoundedRegex::compile(pat)?);
+    }
+    if let Some(v) = cond.get("exclude_paths") {
+        let Some(arr) = v.as_array() else {
+            return Err("RuleIR conditions.exclude_paths must be an array of strings".to_string());
+        };
+        for item in arr {
+            let Some(p) = item.as_str() else {
+                return Err("RuleIR conditions.exclude_paths entries must be strings".to_string());
+            };
+            if !p.trim().is_empty() {
+                out.exclude_paths.push(p.trim().to_string());
+            }
+        }
+    }
+    if let Some(v) = cond.get("min_content_bytes") {
+        let num: usize = match v {
+            JsonValue::Number(s) => s
+                .parse::<usize>()
+                .map_err(|_| "RuleIR conditions.min_content_bytes must be a non-negative integer".to_string())?,
+            _ => return Err("RuleIR conditions.min_content_bytes must be a non-negative integer".to_string()),
+        };
+        out.min_content_bytes = Some(num);
+    }
+    Ok(out)
+}
+
+fn normalize_lexical_segments(raw: &str) -> Option<Vec<String>> {
+    if raw.contains('\0') {
+        return None;
+    }
+    let mut stack: Vec<String> = Vec::new();
+    for seg in raw.replace('\\', "/").split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            stack.pop()?;
+        } else {
+            stack.push(seg.to_string());
+        }
+    }
+    Some(stack)
+}
+
+pub fn path_matches_exclude_patterns(file_path: &str, patterns: &[String]) -> bool {
+    if file_path.is_empty() || patterns.is_empty() {
+        return false;
+    }
+    let Some(f_segs) = normalize_lexical_segments(file_path) else {
+        return false;
+    };
+    if f_segs.is_empty() {
+        return false;
+    }
+    let norm = f_segs.join("/");
+    patterns.iter().any(|pat| {
+        let Some(p_segs) = normalize_lexical_segments(pat) else {
+            return false;
+        };
+        if p_segs.is_empty() {
+            return false;
+        }
+        let p = p_segs.join("/");
+        norm == p
+            || norm.starts_with(&format!("{p}/"))
+            || norm.ends_with(&format!("/{p}"))
+            || norm.contains(&format!("/{p}/"))
+    })
+}
+
+fn clean_code_segment_for_not_regex(line_src: &str, match_hint: &str) -> String {
+    let bytes = line_src.as_bytes();
+    let mut cleaned = String::with_capacity(line_src.len());
+    let mut segments: Vec<String> = Vec::new();
+    let mut raw_segments: Vec<String> = Vec::new();
+    let mut raw_cur = String::new();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            raw_cur.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                raw_cur.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+                cleaned.push(q as char);
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' || (b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/') {
+            break;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            cleaned.push(b as char);
+            raw_cur.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b';' {
+            segments.push(std::mem::take(&mut cleaned));
+            raw_segments.push(std::mem::take(&mut raw_cur));
+            i += 1;
+            continue;
+        }
+        let ch = line_src[i..].chars().next().unwrap_or(' ');
+        cleaned.push(ch);
+        raw_cur.push(ch);
+        i += ch.len_utf8();
+    }
+    segments.push(cleaned);
+    raw_segments.push(raw_cur);
+
+    let hint = match_hint.trim();
+    if !hint.is_empty() {
+        for (idx, rseg) in raw_segments.iter().enumerate() {
+            if rseg.contains(hint) {
+                return segments[idx].clone();
+            }
+        }
+    }
+    segments.into_iter().next().unwrap_or_default()
+}
+
+fn filter_hits_with_conditions(
+    conditions: &CompiledConditions,
+    code_text: &str,
+    hits: Vec<(usize, String)>,
+) -> Result<Vec<(usize, String)>, String> {
+    if let Some(min_bytes) = conditions.min_content_bytes {
+        if code_text.len() < min_bytes {
+            return Ok(Vec::new());
+        }
+    }
+    if hits.is_empty() {
+        return Ok(hits);
+    }
+    let lines: Vec<&str> = code_text.lines().collect();
+    let mut kept = Vec::with_capacity(hits.len());
+    for (ln, snip) in hits {
+        let line_src = lines.get(ln.saturating_sub(1)).copied().unwrap_or(snip.as_str());
+        if conditions.exclude_comment_lines {
+            let trimmed = line_src.trim_start();
+            if trimmed.starts_with('#') || trimmed.starts_with("//") {
+                continue;
+            }
+        }
+        if let Some(ref rx) = conditions.not_regex {
+            let seg = clean_code_segment_for_not_regex(line_src, &snip);
+            if !rx.try_find_all(&seg)?.is_empty() {
+                continue;
+            }
+        }
+        kept.push((ln, snip));
+    }
+    Ok(kept)
 }
 
 fn parse_validated_rule_ir_object(
@@ -655,6 +910,7 @@ pub fn compile_rule_ir_strict(raw_json: &str) -> Result<CompiledRuleIr, String> 
     let severity = Severity::from_str(obj.get("severity").and_then(|v| v.as_str()).unwrap_or("HIGH"));
     let reason_code = obj.get("response").and_then(|v| v.as_object()).and_then(|r| r.get("reason_code")).or_else(|| obj.get("reason")).and_then(|v| v.as_str()).unwrap_or("EVOLVED_GUARD").to_string();
 
+    let conditions = compile_rule_conditions(&obj)?;
     let (predicate, anchor_literals) = match predicate_kind {
         "bounded_regex" => {
             let rx = BoundedRegex::compile(match_obj.get("regex").and_then(|v| v.as_str()).unwrap_or_default())?;
@@ -668,7 +924,54 @@ pub fn compile_rule_ir_strict(raw_json: &str) -> Result<CompiledRuleIr, String> 
         ),
         other => return Err(format!("Unsupported RuleIR predicate_kind: {other}")),
     };
-    Ok(CompiledRuleIr { rule_id, severity, languages, reason_code, predicate, anchor_literals })
+    Ok(CompiledRuleIr { rule_id, severity, languages, reason_code, predicate, conditions, anchor_literals })
+}
+
+/// Strictly validate a `RuleIR/1` object (filling/recomputing `rule_hash`) and return canonical JSON metadata.
+pub fn compile_rule_ir_canonical_json(raw_json: &str) -> Result<String, String> {
+    if raw_json.len() > MAX_RULE_IR_JSON_BYTES {
+        return Err(format!("RuleIR/1 JSON exceeds MAX_RULE_IR_JSON_BYTES ({MAX_RULE_IR_JSON_BYTES})"));
+    }
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return Err("Malformed JSON RuleIR/1 object".to_string());
+    }
+    let mut obj = parse_json_value(trimmed)?
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "RuleIR/1 payload must be a JSON object".to_string())?;
+    let schema = obj.get("schema").or_else(|| obj.get("schema_version")).and_then(|v| v.as_str()).unwrap_or_default();
+    if schema != "RuleIR/1" {
+        return Err(format!("Unsupported RuleIR schema: {schema}"));
+    }
+    let rule_id = obj.get("rule_id").or_else(|| obj.get("id")).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    if rule_id.is_empty() || rule_id.contains('/') || rule_id.contains('\\') || rule_id.contains("..") {
+        return Err(format!("Invalid RuleIR rule_id: {rule_id}"));
+    }
+    let predicate_kind = obj.get("predicate_kind").or_else(|| obj.get("predicate")).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    if !matches!(predicate_kind.as_str(), "ast_pattern" | "path_policy" | "bounded_regex") {
+        return Err(format!("Unsupported RuleIR predicate_kind: {predicate_kind}"));
+    }
+    validate_rule_ir_subschemas(&obj, &predicate_kind)?;
+    if !obj.get("match").is_some_and(|v| v.as_object().is_some()) {
+        return Err("RuleIR/1 missing required 'match' object".to_string());
+    }
+    if predicate_kind == "bounded_regex" {
+        let pat = obj.get("match").and_then(|v| v.as_object()).and_then(|m| m.get("regex")).and_then(|v| v.as_str()).unwrap_or_default();
+        let _ = BoundedRegex::compile(pat)?;
+    }
+    let canonical_hash = compute_rule_ir_canonical_hash(&obj)?;
+    obj.insert("rule_hash".to_string(), JsonValue::Str(canonical_hash.clone()));
+    obj.remove("canonical_sha256");
+    let canonical_ir = JsonValue::Object(obj).to_canonical_json();
+    Ok(JsonObj::new()
+        .bool("ok", true)
+        .str("schema", "RuleIR/1")
+        .str("rule_id", &rule_id)
+        .str("rule_hash", &canonical_hash)
+        .str("abi", "kintsugi-rule-ir-v1")
+        .raw("canonical_ir", &canonical_ir)
+        .finish())
 }
 
 impl CompiledRuleIr {
@@ -686,10 +989,10 @@ impl CompiledRuleIr {
         }
         if *step_budget == 0 { return Err("CompiledRuleIr step budget exhausted".to_string()); }
         if !rule_matches_language(&self.languages, lang) { return Ok(Vec::new()); }
-        match &self.predicate {
+        let raw_hits = match &self.predicate {
             CompiledPredicate::BoundedRegex(rx) => rx
                 .find_all_with_budget(code_text, step_budget)
-                .map_err(|_| "CompiledRuleIr bounded_regex resource limit exceeded".to_string()),
+                .map_err(|_| "CompiledRuleIr bounded_regex resource limit exceeded".to_string())?,
             CompiledPredicate::AstPattern(match_obj) => {
                 if !lang.is_empty() && normalize_rule_lang(lang) != "python" { return Ok(Vec::new()); }
                 let Ok(tokens) = tokenize_python_subset(code_text) else {
@@ -700,20 +1003,21 @@ impl CompiledRuleIr {
                 if cost > *step_budget { *step_budget = 0; return Err("CompiledRuleIr AST step budget exhausted".to_string()); }
                 *step_budget -= cost;
                 let lines: Vec<&str> = code_text.lines().collect();
-                Ok(eval_python_ast_pattern_tokens(match_obj, &tokens)
+                eval_python_ast_pattern_tokens(match_obj, &tokens)
                     .into_iter()
                     .map(|(ln, _)| {
                         let snip = lines.get(ln.saturating_sub(1)).map(|s| s.trim().chars().take(120).collect()).unwrap_or_else(|| self.rule_id.clone());
                         (ln, snip)
                     })
-                    .collect())
+                    .collect()
             }
             CompiledPredicate::PathPolicy { .. } => {
                 *step_budget = step_budget.saturating_sub(1);
                 let cmd = code_text.trim();
-                Ok(if path_eval.is_dangerous_path(cmd) { vec![(1, cmd.chars().take(120).collect())] } else { Vec::new() })
+                if path_eval.is_dangerous_path(cmd) { vec![(1, cmd.chars().take(120).collect())] } else { Vec::new() }
             }
-        }
+        };
+        filter_hits_with_conditions(&self.conditions, code_text, raw_hits)
     }
 
     pub fn eval_compiled_no_fs(&self, code_text: &str, lang: &str, step_budget: &mut usize) -> Result<Vec<(usize, String)>, String> {
@@ -758,14 +1062,16 @@ fn evaluate_rule_ir_json_with_fs(rule_json: &str, code_text: &str, lang: &str, a
     let reason_code = resp_obj.and_then(|r| r.get("reason_code")).or_else(|| obj.get("reason")).and_then(|v| v.as_str()).unwrap_or("EVOLVED_GUARD");
     let match_obj = obj.get("match").and_then(|v| v.as_object()).ok_or_else(|| "Missing match object".to_string())?;
 
-    let hits: Vec<BTreeMap<String, JsonValue>> = match predicate_kind {
+    let conditions = compile_rule_conditions(&obj)?;
+    let raw_hits: Vec<BTreeMap<String, JsonValue>> = match predicate_kind {
         "ast_pattern" if lang.eq_ignore_ascii_case("python") => tokenize_python_subset(code_text)
             .map(|toks| eval_python_ast_pattern_tokens(match_obj, &toks).into_iter().map(|(_, m)| m).collect())
             .unwrap_or_default(),
         "ast_pattern" => Vec::new(),
         "bounded_regex" => {
             let rx = BoundedRegex::compile(match_obj.get("regex").and_then(|v| v.as_str()).unwrap_or_default())?;
-            rx.try_find_all(code_text)?.into_iter().map(|(ln, snip)| make_hit(ln, &[("snippet", &snip)]).1).collect()
+            let filtered = filter_hits_with_conditions(&conditions, code_text, rx.try_find_all(code_text)?)?;
+            filtered.into_iter().map(|(ln, snip)| make_hit(ln, &[("snippet", &snip)]).1).collect()
         }
         "path_policy" => {
             let cmd = code_text.trim();
@@ -776,6 +1082,44 @@ fn evaluate_rule_ir_json_with_fs(rule_json: &str, code_text: &str, lang: &str, a
             if eval.is_dangerous_path(cmd) { vec![make_hit(1, &[("target", cmd)]).1] } else { Vec::new() }
         }
         other => return Err(format!("Unsupported predicate_kind: {other}")),
+    };
+    let hits: Vec<BTreeMap<String, JsonValue>> = if predicate_kind == "bounded_regex" {
+        raw_hits
+    } else if let Some(min_bytes) = conditions.min_content_bytes {
+        if code_text.len() < min_bytes { Vec::new() } else { raw_hits }
+    } else {
+        raw_hits
+    };
+    // Apply exclude_comment_lines and not_regex post-filters to AST/path_policy hits too
+    let hits: Vec<BTreeMap<String, JsonValue>> = if predicate_kind != "bounded_regex"
+        && (conditions.exclude_comment_lines || conditions.not_regex.is_some())
+    {
+        let lines: Vec<&str> = code_text.lines().collect();
+        let mut kept = Vec::with_capacity(hits.len());
+        for m in hits {
+            let ln = match m.get("line") {
+                Some(JsonValue::Number(s)) => s.parse::<usize>().unwrap_or(1).max(1),
+                _ => 1,
+            };
+            let line_src = lines.get(ln.saturating_sub(1)).copied().unwrap_or("");
+            if conditions.exclude_comment_lines {
+                let tr = line_src.trim_start();
+                if tr.starts_with('#') || tr.starts_with("//") {
+                    continue;
+                }
+            }
+            if let Some(ref not_rx) = conditions.not_regex {
+                let hint = m.get("callee").or_else(|| m.get("target")).and_then(|v| v.as_str()).unwrap_or("");
+                let seg = clean_code_segment_for_not_regex(line_src, hint);
+                if !not_rx.try_find_all(&seg)?.is_empty() {
+                    continue;
+                }
+            }
+            kept.push(m);
+        }
+        kept
+    } else {
+        hits
     };
 
     let (hits_count, matched) = (hits.len(), !hits.is_empty());

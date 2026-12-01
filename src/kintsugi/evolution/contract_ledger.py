@@ -163,8 +163,9 @@ def verify_contract_mm_erc4626_bounded(mint_shares_fn: Callable[[int, int, int],
     # Out-of-precondition counterexample: 1 * 1_000_000 // (2_000_000 + 1) == 0 -> must reject!
     zero_share_rejected = False
     try:
-        res_oob = mint_shares_fn(1, 0, 2_000_000)
-        zero_share_rejected = False if res_oob == 0 else False
+        _ = mint_shares_fn(1, 0, 2_000_000)
+        # Returning without raising ValueError means the zero-share out-of-bounds call was NOT rejected.
+        zero_share_rejected = False
     except ValueError:
         zero_share_rejected = True
 

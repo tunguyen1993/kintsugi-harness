@@ -22,6 +22,8 @@ pub mod audit;
 pub mod bounded_regex;
 #[cfg(feature = "rule-ir")]
 pub mod dynamic_rules;
+#[cfg(feature = "rule-ir")]
+pub mod ed25519;
 pub mod ffi;
 pub mod io_json;
 pub mod json_dom;
@@ -31,6 +33,8 @@ pub mod model;
 pub mod output;
 pub mod parsers;
 pub mod policy;
+#[cfg(feature = "rule-ir")]
+pub mod policy_generation;
 #[cfg(feature = "rule-ir")]
 pub mod rule_ir;
 pub mod rules;

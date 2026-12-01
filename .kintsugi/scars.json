@@ -146,7 +146,7 @@
         "starter-pack",
         "self-check"
       ],
-      "hits": 3,
+      "hits": 6,
       "created_at": "2026-11-21T14:53:54Z",
       "fingerprint": "eb32a8197cad6e8c"
     },
@@ -559,7 +559,7 @@
         "cve-2021-42574"
       ],
       "root_cause": "@TRAP/1{guard:RX#7e5e71d7,fault:SECURITY_VIOLATION,origin:CORE_LEDGER,tags:[trojan-source,unicode,bidi,cve-2021-42574]}",
-      "bad_code": "role = 'user‮' # admin check",
+      "bad_code": "role = 'user\u202e' # admin check",
       "good_code": "role = 'user' # ASCII / NFKC sanitized identifier",
       "rationale": "@LAW/1{inv:ZERO_MATCH(NEG_AST)&&SATISFY(POS_AST),xform:NEG_AST=>POS_AST,pos_sig:role_user_ASCII_/_NFKC_sanitized_identifier,verify:DETERMINISTIC_PASS}",
       "regex_pattern": "[\\u202a-\\u202e\\u2066-\\u2069]",
@@ -2579,7 +2579,7 @@
       ],
       "hits": 1,
       "created_at": "2026-04-06T00:00:15Z",
-      "fingerprint": "37582272e7e7e792"
+      "fingerprint": "9f0d41ed76984645"
     },
     {
       "id": "KS-EMP-062",
@@ -7434,7 +7434,7 @@
       "verified_by": [],
       "hits": 0,
       "created_at": "2026-11-05T18:42:59Z",
-      "fingerprint": "5548e6307ce9fdbc"
+      "fingerprint": "611f0e295f5a0cd9"
     },
     {
       "id": "KS-OSS-1153",
@@ -36138,7 +36138,7 @@
       "verified_by": [],
       "hits": 0,
       "created_at": "2026-11-05T17:29:40Z",
-      "fingerprint": "8cbf338ec2d5187a"
+      "fingerprint": "2cc4f072827a2748"
     },
     {
       "id": "KS-OSS-693",
@@ -39882,7 +39882,7 @@
       "verified_by": [],
       "hits": 0,
       "created_at": "2026-11-05T17:47:01Z",
-      "fingerprint": "0008a7c6c54d5b99"
+      "fingerprint": "7cc5f2845622cc7d"
     },
     {
       "id": "KS-OSS-849",

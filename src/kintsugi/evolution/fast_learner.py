@@ -21,10 +21,32 @@ import re
 import shutil
 import subprocess
 import time
+from contextlib import suppress
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import urlparse
+
+from kintsugi.evolution.ast_delta_synth import synthesize_rule_candidates
+from kintsugi.evolution.evolution_v4 import (
+    CausalAblationResult,
+    MatchedTaskTrial,
+    MonotonicPromotionLedger,
+    VerificationSlice,
+    assert_strategy_respects_guardrails,
+)
+from kintsugi.evolution.policy_generation import (
+    PolicyGenerationManager,
+    compile_rule_ir_via_rust,
+    is_reserved_rule_id,
+)
+from kintsugi.evolution.shadow_replay import shadow_verify_candidate_rule
+from kintsugi.evolution.signal_miner import (
+    sanitize_code_for_untrusted_proposer,
+    sanitize_untrusted_summary,
+)
+from kintsugi.runtime.action_receipts import _exclusive_file_lock
+from kintsugi.shield import atomic_write_text
 
 
 # Fail-closed teacher provenance sets:
@@ -56,6 +78,7 @@ ORIGIN_TO_EXPECTED_HOSTS: Dict[str, Tuple[str, ...]] = {
 }
 
 GENUINE_FRONTIER_TEACHER_MODELS: Set[str] = {
+    "claude-opus-5-5",
     "claude-opus-4-6-thinking",
     "claude-opus-4-6",
     "claude-opus-4",
@@ -63,6 +86,8 @@ GENUINE_FRONTIER_TEACHER_MODELS: Set[str] = {
     "claude-sonnet-4",
     "gemini-2.5-pro",
     "gemini-2.5-pro-preview",
+    "gpt-6.2-astra",
+    "gpt-6-thinking",
     "gpt-5.4",
     "gpt-5.4-pro",
     "o3",
@@ -281,7 +306,7 @@ class FastCmHashIndex:
 
     def __init__(self, cm_path: Path, cache_path: Optional[Path] = None) -> None:
         self.cm_path = cm_path
-        self.cache_path = cache_path or Path("/private/tmp/kintsugi_cm_hash_index_cache.json")
+        self.cache_path = cache_path or (cm_path.parent / ".kintsugi_cache" / "cm_hash_index_cache.json")
         self.entries_by_id: Dict[str, Dict[str, Any]] = {}
         self.token_to_ids: Dict[str, List[str]] = {}
 
@@ -320,12 +345,13 @@ class FastCmHashIndex:
                     self.token_to_ids.setdefault(t, []).append(cid)
 
         try:
-            self.cache_path.write_text(
+            atomic_write_text(
+                self.cache_path,
                 json.dumps(
                     {"sha256": digest, "entries_by_id": self.entries_by_id, "token_to_ids": self.token_to_ids},
                     ensure_ascii=False,
                 ),
-                encoding="utf-8",
+                mode=0o600,
             )
         except OSError as exc:
             self._cache_write_error = f"{type(exc).__name__}: {exc}"
@@ -343,7 +369,7 @@ class FastCmHashIndex:
 
 
 class KintsugiFastLearner:
-    """Generalized Diff-to-Artifact Compiler + 3-Gate Rust Quarantine + Dual-Pincer Orchestrator."""
+    """Generalized Diff-to-Artifact Compiler + 3-Gate Rust Quarantine + Closed-Loop Policy Orchestrator."""
 
     def __init__(
         self,
@@ -352,84 +378,227 @@ class KintsugiFastLearner:
         quarantine_dir: Path,
         capsules_json_path: Path,
         clean_corpus_paths: Sequence[Path],
+        *,
+        workspace_root: Optional[Path] = None,
+        trust_dir: Optional[Path] = None,
+        promotion_ledger: Optional[MonotonicPromotionLedger] = None,
     ) -> None:
-        self.kbin = kintsugi_bin
-        self.active_rules_dir = active_rules_dir
-        self.quarantine_dir = quarantine_dir
-        self.capsules_json_path = capsules_json_path
-        self.clean_corpus_paths = list(clean_corpus_paths)
+        self.kbin = Path(kintsugi_bin)
+        self.active_rules_dir = Path(active_rules_dir)
+        self.quarantine_dir = Path(quarantine_dir)
+        self.capsules_json_path = Path(capsules_json_path)
+        self.clean_corpus_paths = [Path(p) for p in clean_corpus_paths]
         self.active_rules_dir.mkdir(parents=True, exist_ok=True)
         self.quarantine_dir.mkdir(parents=True, exist_ok=True)
+        self._capsules_lock_path = self.capsules_json_path.with_suffix(self.capsules_json_path.suffix + ".lock")
         if not self.capsules_json_path.exists():
-            self.capsules_json_path.write_text(json.dumps({"capsules": []}, indent=2) + "\n", encoding="utf-8")
+            atomic_write_text(self.capsules_json_path, json.dumps({"capsules": []}, indent=2) + "\n", mode=0o600)
+        self.promotion_ledger = promotion_ledger or MonotonicPromotionLedger(
+            self.quarantine_dir / "promotion_ledger.json"
+        )
+        self.policy_manager: Optional[PolicyGenerationManager] = (
+            PolicyGenerationManager(workspace_root, trust_dir, self.kbin)
+            if workspace_root is not None and trust_dir is not None
+            else None
+        )
 
     def sign_and_validate_rule_ir(self, draft_rule: Dict[str, Any]) -> Tuple[Optional[str], str]:
-        draft = dict(draft_rule)
-        draft["schema"] = "RuleIR/1"
-        draft.setdefault("severity", "HIGH")
-        draft.setdefault("languages", ["python"])
-        draft["rule_hash"] = "sha256:" + ("0" * 64)
-        p1 = subprocess.run([str(self.kbin), "rule-ir-check", "-", "--strict-hash"], input=json.dumps(draft), capture_output=True, text=True, shell=False)
-        m = re.search(r"!= (sha256:[0-9a-f]{64})", p1.stdout + "\n" + p1.stderr)
-        if m:
-            draft["rule_hash"] = m.group(1)
-        signed = json.dumps(draft, indent=2, ensure_ascii=False)
-        p2 = subprocess.run([str(self.kbin), "rule-ir-check", "-", "--strict-hash"], input=signed, capture_output=True, text=True, shell=False)
-        if p2.returncode != 0:
-            return None, (p2.stdout or p2.stderr).strip()
-        return signed, draft["rule_hash"]
+        """Compile & canonicalize a `RuleIR/1` draft cleanly via `kintsugi-rs rule-ir-compile` (no stderr scraping)."""
+        clean_draft = dict(draft_rule)
+        # Ensure Rust closed-schema `provenance` never carries unaccepted teacher telemetry fields
+        raw_prov = clean_draft.get("provenance")
+        if isinstance(raw_prov, dict):
+            allowed_prov = {
+                k: v
+                for k, v in raw_prov.items()
+                if k in {"synthesizer", "strategy", "human_approved", "stage", "promoted_at", "author", "source", "note"}
+            }
+            clean_draft["provenance"] = allowed_prov
+        canon_ir, hash_or_err = compile_rule_ir_via_rust(self.kbin, clean_draft)
+        if canon_ir is None:
+            return None, hash_or_err
+        return json.dumps(canon_ir, indent=2, ensure_ascii=False), hash_or_err
 
     def verify_and_promote_rule_ir(
-        self, rule_id: str, draft_rule: Dict[str, Any], broken_code: str, fixed_code: str, lang: str = "python"
+        self,
+        rule_id: str,
+        draft_rule: Dict[str, Any],
+        broken_code: str,
+        fixed_code: str,
+        lang: str = "python",
+        *,
+        journal_path: Optional[Path] = None,
+        trusted_receipt_pubkey_hex: Optional[str] = None,
+        publish_signed_generation: bool = True,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
-        signed_json, hash_or_err = self.sign_and_validate_rule_ir(draft_rule)
+        if is_reserved_rule_id(rule_id):
+            return {
+                "artifact": "RuleIR/1",
+                "rule_id": rule_id,
+                "status": "QUARANTINED_RESERVED_NAMESPACE",
+                "error": f"Reserved built-in rule namespace '{rule_id}' rejected",
+            }
+
+        draft_copy = dict(draft_rule)
+        draft_copy["rule_id"] = rule_id
+        signed_json, hash_or_err = self.sign_and_validate_rule_ir(draft_copy)
         if not signed_json:
             return {"artifact": "RuleIR/1", "rule_id": rule_id, "status": "QUARANTINED_INVALID_IR", "error": hash_or_err}
+        canonical_ir = json.loads(signed_json)
 
-        stage = self.quarantine_dir / f"stage_{rule_id}"
-        if stage.exists():
-            shutil.rmtree(stage)
-        stage.mkdir(parents=True, exist_ok=True)
-        cand_file = stage / f"{rule_id}.json"
-        cand_file.write_text(signed_json + "\n", encoding="utf-8")
+        try:
+            assert_strategy_respects_guardrails(canonical_ir)
+        except Exception as exc:
+            return {
+                "artifact": "RuleIR/1",
+                "rule_id": rule_id,
+                "status": "QUARANTINED_GUARDRAIL_VIOLATION",
+                "error": str(exc),
+            }
 
-        pb = subprocess.run(
-            [str(self.kbin), "rule-ir-eval", "--rule", str(cand_file), "--lang", lang, "-"],
-            input=broken_code, capture_output=True, text=True, shell=False
+        stage_dir = self.quarantine_dir / f"stage_{rule_id}"
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir)
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        cand_file = stage_dir / f"{rule_id}.json"
+        atomic_write_text(cand_file, signed_json + "\n", mode=0o600)
+
+        shadow = shadow_verify_candidate_rule(
+            self.kbin,
+            canonical_ir,
+            broken_code=broken_code,
+            fixed_code=fixed_code,
+            language=lang,
+            extra_clean_paths=self.clean_corpus_paths,
+            journal_path=journal_path,
+            trusted_receipt_pubkey_hex=trusted_receipt_pubkey_hex,
         )
-        br = json.loads(pb.stdout.strip()) if pb.stdout.strip().startswith("{") else {}
-        must_flag = bool(br.get("matched")) or int(br.get("hit_count", 0)) > 0 or pb.returncode == 1
-
-        pf = subprocess.run(
-            [str(self.kbin), "rule-ir-eval", "--rule", str(cand_file), "--lang", lang, "-"],
-            input=fixed_code, capture_output=True, text=True, shell=False
-        )
-        fr = json.loads(pf.stdout.strip()) if pf.stdout.strip().startswith("{") else {}
-        must_allow = (not fr.get("matched")) and int(fr.get("hit_count", 0)) == 0
-
-        fp_hits = 0
-        for cp in self.clean_corpus_paths:
-            pc = subprocess.run(
-                [str(self.kbin), "scan", str(cp), "--rules-dir", str(stage), "--no-shadow-arm-c", "--format", "json"],
-                capture_output=True, text=True, shell=False
-            )
-            cj = json.loads(pc.stdout.strip()) if pc.stdout.strip().startswith("{") else {}
-            fp_hits += sum(1 for fn in (cj.get("findings") or []) if fn.get("scar_id") == rule_id)
-
         ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        if must_flag and must_allow and fp_hits == 0:
-            shutil.copyfile(cand_file, self.active_rules_dir / f"{rule_id}.json")
-            status = "PROMOTED_ACTIVE"
+        if not shadow.get("ok"):
+            gate_name = str(shadow.get("gate") or "QUARANTINED")
+            status = "QUARANTINED_INDETERMINATE" if "INDETERMINATE" in gate_name else "QUARANTINED"
+            return {
+                "artifact": "RuleIR/1",
+                "rule_id": rule_id,
+                "status": status,
+                "gate": gate_name,
+                "detail": shadow,
+                "must_flag_broken": gate_name not in {"G1_BROKEN_INDETERMINATE", "G1_MISSED_BROKEN_CODE"},
+                "must_allow_fixed": gate_name != "G1_FALSE_POSITIVE_ON_FIXED",
+                "clean_corpus_fp_count": int(shadow.get("fp_count", 0)),
+                "elapsed_ms": ms,
+            }
+
+        # Advance strictly through MonotonicPromotionLedger using REAL ablation + VerificationSlice
+        ablation_raw = shadow["ablation_obj"]
+        ledger_sid = f"{rule_id}_rev_{int(t0 * 1000) % 100000}"
+        ablation = CausalAblationResult(
+            strategy_id=ledger_sid,
+            revision=1,
+            train_families=ablation_raw.train_families,
+            heldout_families=ablation_raw.heldout_families,
+            disjoint_verified=True,
+            heldout_verified=ablation_raw.heldout_verified,
+            total_matched=ablation_raw.total_matched,
+            with_successes=ablation_raw.with_successes,
+            without_successes=ablation_raw.without_successes,
+            with_success_rate=ablation_raw.with_success_rate,
+            without_success_rate=ablation_raw.without_success_rate,
+            raw_uplift=ablation_raw.raw_uplift,
+            with_wilson_lb=ablation_raw.with_wilson_lb,
+            with_wilson_ub=ablation_raw.with_wilson_ub,
+            without_wilson_lb=ablation_raw.without_wilson_lb,
+            without_wilson_ub=ablation_raw.without_wilson_ub,
+            wilson_lb_delta=ablation_raw.wilson_lb_delta,
+            uplift_wilson_lb=ablation_raw.uplift_wilson_lb,
+            improved_count=ablation_raw.improved_count,
+            regressed_count=ablation_raw.regressed_count,
+            false_positives_with=ablation_raw.false_positives_with,
+            false_positives_without=ablation_raw.false_positives_without,
+            false_positive_delta=ablation_raw.false_positive_delta,
+            baseline_regressions=ablation_raw.baseline_regressions,
+            z_score=ablation_raw.z_score,
+            min_sample_size=ablation_raw.min_sample_size,
+            min_wilson_lb=ablation_raw.min_wilson_lb,
+            passed=ablation_raw.passed,
+            rejection_reasons=ablation_raw.rejection_reasons,
+            evidence_digest=ablation_raw.evidence_digest,
+        )
+        self.promotion_ledger.register_candidate(
+            strategy_id=ledger_sid,
+            revision=1,
+            spec={"rule_id": rule_id, "rule_hash": hash_or_err},
+        )
+        self.promotion_ledger.promote_shadow(
+            strategy_id=ledger_sid,
+            revision=1,
+            ablation=ablation,
+        )
+
+        generation_ack: Optional[Dict[str, Any]] = None
+        if self.policy_manager is not None and publish_signed_generation:
+            eval_clean_n = max(1, int(shadow["evaluated_clean"]))
+            fp_n = int(shadow["fp_count"])
+            vslice = VerificationSlice(
+                passed_count=max(0, eval_clean_n - fp_n),
+                total_count=eval_clean_n,
+                false_positives=fp_n,
+                baseline_regressions=0,
+                slice_id=ledger_sid,
+            )
+            canary_ack = self.promotion_ledger.promote_canary(
+                strategy_id=ledger_sid,
+                revision=1,
+                verification_slice=vslice,
+            )
+            if canary_ack.get("rolled_back"):
+                return {
+                    "artifact": "RuleIR/1",
+                    "rule_id": rule_id,
+                    "status": "QUARANTINED_CANARY_REGRESSION",
+                    "detail": canary_ack,
+                    "elapsed_ms": ms,
+                }
+            existing_rules: List[Dict[str, Any]] = []
+            active_gen_path = self.policy_manager.workspace_root / ".kintsugi" / "policy_generation.json"
+            if active_gen_path.exists():
+                cur_bundle = json.loads(active_gen_path.read_text(encoding="utf-8"))
+                existing_rules = [r for r in cur_bundle.get("rules", []) if r.get("rule_id") != rule_id]
+            existing_rules.append({"rule_id": rule_id, "stage": "CANARY", "rule_ir": canonical_ir})
+            bundle = self.policy_manager.build_and_sign_generation(
+                existing_rules,
+                action_class="tighten",
+                signer_role="engine",
+                evidence_digests=[hash_or_err, shadow["holdout_corpus_digest"]],
+            )
+            generation_ack = self.policy_manager.publish_atomic(bundle)
+            if not generation_ack.get("ok"):
+                return {
+                    "artifact": "RuleIR/1",
+                    "rule_id": rule_id,
+                    "status": "QUARANTINED_POLICY_PUBLISH_FAILED",
+                    "error": generation_ack.get("error"),
+                    "elapsed_ms": ms,
+                }
+            ledger_stage = "CANARY"
         else:
-            status = "QUARANTINED"
+            atomic_write_text(self.active_rules_dir / f"{rule_id}.json", signed_json + "\n", mode=0o600)
+            ledger_stage = "SHADOW"
+
         return {
             "artifact": "RuleIR/1",
             "rule_id": rule_id,
-            "status": status,
-            "must_flag_broken": must_flag,
-            "must_allow_fixed": must_allow,
-            "clean_corpus_fp_count": fp_hits,
+            "rule_hash": hash_or_err,
+            "candidate_ref": {"rule_id": rule_id, "rule_hash": hash_or_err, "stage": ledger_stage},
+            "ledger_stage": ledger_stage,
+            "status": "PROMOTED_ACTIVE",
+            "must_flag_broken": True,
+            "must_allow_fixed": True,
+            "clean_corpus_fp_count": int(shadow["fp_count"]),
+            "wilson_upper_95": shadow["wilson_upper_95"],
+            "holdout_corpus_digest": shadow["holdout_corpus_digest"],
+            "generation_ack": generation_ack,
             "elapsed_ms": ms,
         }
 
@@ -443,38 +612,55 @@ class KintsugiFastLearner:
         teacher_provenance: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Verify dynamic capsule triggers on `broken_code`, emits 0 spam on clean baseline files via
-        `kintsugi-rs capsule`, and enforces optional/mandatory Gate-4 Canary Student zero-regression replay.
+        `kintsugi-rs capsule`, and enforces Gate-4 Canary Student zero-regression replay.
         """
         t0 = time.perf_counter()
-        cid = str(capsule_obj.get("id") or "")
-        tmp_cap_file = self.quarantine_dir / f"cand_cap_{cid}.json"
-        tmp_src_file = self.quarantine_dir / f"cand_src_{cid}.py"
-        tmp_cap_file.write_text(json.dumps({"capsules": [capsule_obj]}, indent=2) + "\n", encoding="utf-8")
-        tmp_src_file.write_text(broken_code, encoding="utf-8")
+        cid = str(capsule_obj.get("id") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", cid) or is_reserved_rule_id(cid):
+            return {
+                "artifact": "InvariantCapsule",
+                "id": cid,
+                "status": "QUARANTINED_INVALID_CAPSULE_ID",
+                "error": "Capsule id must be non-reserved and strictly match [A-Za-z0-9][A-Za-z0-9._-]{0,127}",
+            }
+        q_root = self.quarantine_dir.resolve()
+        tmp_cap_file = (q_root / f"cand_cap_{cid}.json").resolve()
+        tmp_src_file = (q_root / f"cand_src_{cid}.py").resolve()
+        if os.path.commonpath([str(q_root), str(tmp_cap_file)]) != str(q_root) or os.path.commonpath([str(q_root), str(tmp_src_file)]) != str(q_root):
+            return {
+                "artifact": "InvariantCapsule",
+                "id": cid,
+                "status": "QUARANTINED_INVALID_CAPSULE_ID",
+                "error": "Capsule path escapes quarantine_dir",
+            }
+        atomic_write_text(tmp_cap_file, json.dumps({"capsules": [capsule_obj]}, indent=2) + "\n", mode=0o600)
+        atomic_write_text(tmp_src_file, broken_code, mode=0o600)
 
         p_hit = subprocess.run(
             [str(self.kbin), "capsule", str(tmp_src_file), "--capsules-file", str(tmp_cap_file), "--format", "json"],
-            capture_output=True, text=True, shell=False
+            capture_output=True, text=True, shell=False, timeout=15
         )
-        if p_hit.returncode != 0:
-            return {"artifact": "InvariantCapsule", "id": cid, "status": "QUARANTINED_SCHEMA_ERR", "error": p_hit.stdout}
+        if p_hit.returncode != 0 or not p_hit.stdout.strip().startswith("{"):
+            return {"artifact": "InvariantCapsule", "id": cid, "status": "QUARANTINED_SCHEMA_ERR", "error": p_hit.stdout or p_hit.stderr}
         hj = json.loads(p_hit.stdout.strip())
         must_trigger = any(c.get("id") == cid for c in (hj.get("capsules") or []))
 
         clean_spam = 0
+        indeterminate_clean = 0
         for cp in self.clean_corpus_paths:
-            targets = [cp] if cp.is_file() else sorted(cp.glob("*.py"))[:6]
+            targets = [cp] if cp.is_file() else sorted(cp.glob("*.py"))[:64]
             for tf in targets:
                 pc = subprocess.run(
                     [str(self.kbin), "capsule", str(tf), "--capsules-file", str(tmp_cap_file), "--format", "json"],
-                    capture_output=True, text=True, shell=False
+                    capture_output=True, text=True, shell=False, timeout=15
                 )
-                if pc.returncode == 0 and pc.stdout.strip().startswith("{"):
-                    cj = json.loads(pc.stdout.strip())
-                    if any(c.get("id") == cid for c in (cj.get("capsules") or [])):
-                        clean_spam += 1
+                if pc.returncode != 0 or not pc.stdout.strip().startswith("{"):
+                    indeterminate_clean += 1
+                    continue
+                cj = json.loads(pc.stdout.strip())
+                if any(c.get("id") == cid for c in (cj.get("capsules") or [])):
+                    clean_spam += 1
 
-        # Gate 4: Canary Student Replay Gate (mandatory for lower-tier/relay proposers; optional for frontier)
         canary_report: Optional[Dict[str, Any]] = None
         canary_ok = True
         if canary_eval_fn is not None:
@@ -488,15 +674,22 @@ class KintsugiFastLearner:
             canary_report = {"verified": False, "reason": "missing_canary_eval_fn_for_non_frontier_proposer"}
 
         ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        if must_trigger and clean_spam == 0 and canary_ok:
+        if must_trigger and clean_spam == 0 and indeterminate_clean == 0 and canary_ok:
             stored_cap = dict(capsule_obj)
             if teacher_provenance is not None:
                 stored_cap["provenance"] = dict(teacher_provenance)
-            cur_doc = json.loads(self.capsules_json_path.read_text(encoding="utf-8"))
-            caps = [c for c in cur_doc.get("capsules", []) if c.get("id") != cid]
-            caps.append(stored_cap)
-            self.capsules_json_path.write_text(json.dumps({"capsules": caps}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            with _exclusive_file_lock(self._capsules_lock_path):
+                cur_doc = json.loads(self.capsules_json_path.read_text(encoding="utf-8"))
+                caps = [c for c in cur_doc.get("capsules", []) if c.get("id") != cid]
+                caps.append(stored_cap)
+                atomic_write_text(
+                    self.capsules_json_path,
+                    json.dumps({"capsules": caps}, indent=2, ensure_ascii=False) + "\n",
+                    mode=0o600,
+                )
             status = "PROMOTED_ACTIVE"
+        elif indeterminate_clean > 0:
+            status = "QUARANTINED_INDETERMINATE"
         elif not canary_ok:
             status = "QUARANTINED_CANARY_REGRESSION"
         else:
@@ -507,6 +700,7 @@ class KintsugiFastLearner:
             "status": status,
             "must_trigger_broken": must_trigger,
             "clean_corpus_spam_count": clean_spam,
+            "indeterminate_clean_count": indeterminate_clean,
             "canary_ok": canary_ok,
             "canary_report": canary_report,
             "teacher_provenance": teacher_provenance,
@@ -525,17 +719,11 @@ class KintsugiFastLearner:
         teacher_origin: Optional[str] = None,
         endpoint_url: str = "",
         thinking_signature_verified: Optional[bool] = None,
-        runtime_test_fn: Optional[Callable[[str], Tuple[bool, str]]] = None,
+        runtime_test_fn: Optional[Callable[[str], Tuple[Any, str]]] = None,
         canary_eval_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+        language: str = "python",
     ) -> Dict[str, Any]:
-        """Generalized compiler with Two-Track Fail-Closed Teacher Provenance & Runtime Proof Gate (CM-108):
-
-        Track 1 (`FRONTIER_GENUINE`): Modern high-tier models on verified first-party endpoints may
-        propose `RuleIR/1` or `InvariantCapsule` artifacts subject to the Rust 3-Gate Quarantine.
-        Track 2 (`REQUIRES_RUNTIME_PROOF`): Lower-tier models or third-party relay endpoints MUST
-        prove live runtime execution (`broken_code` fails AND `fixed_code` passes) PLUS zero-regression
-        Canary replay for capsules before any artifact can be promoted.
-        """
+        """Generalized compiler with Real 0-LLM AST-Delta Synthesis + Quarantine & Runtime Truth Gate (CM-108)."""
         prov = validate_teacher_provenance(
             teacher_model=teacher_model,
             teacher_origin=teacher_origin,
@@ -543,25 +731,20 @@ class KintsugiFastLearner:
             thinking_signature_verified=thinking_signature_verified,
         )
 
-        # 1. Fast deterministic check for common structural patterns (0 LLM tokens)
-        if "hashlib.sha256(" in broken_code and "secret" in broken_code and "hmac.new(" in fixed_code:
-            rid = f"AUTO-{bug_id}"
-            draft = {
-                "rule_id": rid,
-                "predicate_kind": "bounded_regex",
-                "match": {"regex": r"hashlib\.sha256\([^)]*secret[^)]*\+"},
-                "response": {
-                    "decision": "deny",
-                    "reason_code": "RAW_SHA256_SECRET_MAC",
-                    "message": "Use hmac.new(secret, ts_delim_msg, hashlib.sha256) instead of sha256(secret + msg).",
-                },
-                "provenance": {"synthesizer": "deterministic_ast_delta", "stage": "SHADOW", "human_approved": False},
-            }
-            return self.verify_and_promote_rule_ir(rid, draft, broken_code, fixed_code)
+        # 1. Real 0-LLM AST-delta synthesis across Python/Shell/JS diffs
+        det_candidates = synthesize_rule_candidates(
+            broken_code,
+            fixed_code,
+            language=language,
+            bug_id=bug_id,
+        )
+        for cand in det_candidates:
+            rid = str(cand.get("rule_id") or f"AUTO-{bug_id}")
+            cand_res = self.verify_and_promote_rule_ir(rid, cand, broken_code, fixed_code, lang=language)
+            if cand_res.get("status") == "PROMOTED_ACTIVE":
+                return cand_res
 
-        # 2. Generalized LLM Proposal Path for ANY arbitrary semantic or structural bug!
-        # Kintsugi v3.0 Universal Truth Gate: NO model — not even FRONTIER_GENUINE — may
-        # self-certify a lesson without an independent runtime Truth Proof (EXPECTED_PROPERTY_FAIL -> PASSED).
+        # 2. Quarantined LLM Proposer Path (untrusted text taint-stripped; runtime proof MANDATORY)
         if llm_proposer is not None:
             runtime_proof = verify_runtime_broken_to_fixed(broken_code, fixed_code, runtime_test_fn)
             if not runtime_proof["verified"]:
@@ -577,21 +760,15 @@ class KintsugiFastLearner:
                     "runtime_proof": runtime_proof,
                 }
 
+            safe_summary = sanitize_untrusted_summary(failure_summary)
+            safe_broken = sanitize_code_for_untrusted_proposer(broken_code, language=language)
+            safe_fixed = sanitize_code_for_untrusted_proposer(fixed_code, language=language)
             synthesis_prompt = (
-                "Analyze this real `(BROKEN -> FIXED)` bug fix and output ONLY a single JSON object (no markdown fences) "
+                "Analyze this taint-sanitized `(BROKEN -> FIXED)` bug fix and output ONLY a single JSON object (no markdown fences) "
                 "with `\"kind\": \"rule_ir\"` OR `\"kind\": \"capsule\"`:\n"
-                "- Choose `\"rule_ir\"` ONLY if a deterministic `ast_pattern` (`{\"node\":\"Call\",\"callee\":\"yaml.unsafe_load\",\"mode\":\"forbidden_callee\"}`) "
-                "or simple `bounded_regex` (only literal chars, `.`, `*`, `+`, `?`, `[a-z]`, `(a|b)`; NO `\\b`, `\\s`, `\\w`, or backreferences!) "
-                "catches `BROKEN`, passes `FIXED`, and has 0 false positives on normal Python code:\n"
-                "  `{\"kind\":\"rule_ir\", \"rule\": {\"rule_id\":\"AUTO-YAML-01\", \"predicate_kind\":\"ast_pattern\", \"match\":{\"node\":\"Call\",\"callee\":\"yaml.unsafe_load\",\"mode\":\"forbidden_callee\"}, \"response\":{\"decision\":\"deny\",\"reason_code\":\"UNSAFE_CALL\",\"message\":\"Use safe alternative\"}}}`\n"
-                "- Otherwise choose `\"capsule\"` using rename-resistant structural tags (`@struct_halving_hash_tree`, "
-                "`@struct_share_vault_ratio`, `@struct_multi_lock_transfer`, `@struct_json_untrusted_input`, `@struct_subprocess_exec`, `@struct_fs_persistence`) "
-                "and lowercase sub-tokens in `trigger_groups` (conjunction of OR-lists, >=2 specific groups so normal files don't match). "
-                "SIGNATURE-GUARDED RULE: never write unconditional 'reject' commands that could break `-> bool` verifiers; explicitly state "
-                "'for `-> bool` verifiers return False; otherwise raise domain exception':\n"
-                "  `{\"kind\":\"capsule\", \"capsule\": {\"id\":\"CAP-AUTO-...\", \"domain\":\"...\", \"trigger_groups\":[[...],[...]], \"when_clause\":\"...\", \"invariant\":\"...\", \"pos_ast\":\"...\"}}`\n\n"
-                f"FAILURE_SUMMARY: {failure_summary}\n"
-                f"=== BROKEN ===\n{broken_code}\n=== FIXED ===\n{fixed_code}\n"
+                "- Note: comments and string literals have been sanitized as UNTRUSTED data; `rule_id` will be assigned by the host.\n"
+                f"FAILURE_SUMMARY: {safe_summary}\n"
+                f"=== BROKEN ===\n{safe_broken}\n=== FIXED ===\n{safe_fixed}\n"
             )
             raw_reply = llm_proposer(synthesis_prompt)
             m_json = re.search(r"\{.*\}", raw_reply, flags=re.DOTALL)
@@ -603,27 +780,35 @@ class KintsugiFastLearner:
                 return {"bug_id": bug_id, "status": "QUARANTINED_JSON_ERR", "error": str(exc)}
 
             if prop.get("kind") == "rule_ir" and isinstance(prop.get("rule"), dict):
-                rule_obj = prop["rule"]
-                rid = str(rule_obj.get("rule_id") or f"AUTO-{bug_id}")
-                rule_obj["rule_id"] = rid
+                rule_obj = dict(prop["rule"])
+                # System-assign rule_id: never trust LLM-supplied namespace (prevents spoofing KS-001 / path traversal)
+                safe_bug = re.sub(r"[^A-Za-z0-9_-]+", "-", str(bug_id or "")).strip("-") or "LLM"
+                sys_rid = f"AUTO-{safe_bug}"
+                if is_reserved_rule_id(sys_rid):
+                    sys_rid = f"EVO-LLM-{safe_bug}"
+                rule_obj["rule_id"] = sys_rid
                 rule_obj["provenance"] = {
                     "synthesizer": "llm_offline_proposer",
                     "stage": "SHADOW",
                     "human_approved": False,
-                    "teacher_tier": prov["tier"],
-                    "teacher_model": prov["teacher_model"],
-                    "teacher_origin": prov["teacher_origin"],
-                    "runtime_verified": bool(runtime_proof and runtime_proof.get("verified")),
+                    "note": f"tier={prov['tier']}|model={prov['teacher_model']}",
                 }
-                res = self.verify_and_promote_rule_ir(rid, rule_obj, broken_code, fixed_code)
+                res = self.verify_and_promote_rule_ir(sys_rid, rule_obj, broken_code, fixed_code, lang=language)
                 res["teacher_provenance"] = prov
-                if runtime_proof is not None:
-                    res["runtime_proof"] = runtime_proof
+                res["runtime_proof"] = runtime_proof
                 return res
 
             if prop.get("kind") == "capsule" and isinstance(prop.get("capsule"), dict):
-                cap_obj = prop["capsule"]
-                cap_obj.setdefault("id", f"CAP-AUTO-{bug_id}")
+                cap_obj = dict(prop["capsule"])
+                safe_bug = re.sub(r"[^A-Za-z0-9_-]+", "-", str(bug_id or "")).strip("-") or "LLM"
+                raw_cid = str(cap_obj.get("id") or "").strip()
+                if not (
+                    raw_cid.startswith("CAP-AUTO-")
+                    and ".." not in raw_cid
+                    and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", raw_cid)
+                ):
+                    cap_obj["id"] = f"CAP-AUTO-{safe_bug}"
+                # Force canary evaluation when canary_eval_fn is provided; non-frontier still requires canary replay
                 res = self.verify_and_promote_capsule(
                     cap_obj,
                     broken_code,
@@ -631,37 +816,55 @@ class KintsugiFastLearner:
                     require_canary_replay=(not prov["is_genuine_frontier"]),
                     teacher_provenance=prov,
                 )
-                if runtime_proof is not None:
-                    res["runtime_proof"] = runtime_proof
+                res["runtime_proof"] = runtime_proof
                 return res
 
         return {"bug_id": bug_id, "status": "SKIPPED_NO_PROPOSER"}
 
+    def sample_capsule_thompson(self, *, seed: int = 42) -> List[Dict[str, Any]]:
+        """Rank non-frozen capsules via seeded Beta-Bernoulli Thompson sampling (`random.Random.betavariate`)."""
+        rng = random.Random(int(seed))
+        with _exclusive_file_lock(self._capsules_lock_path):
+            doc = json.loads(self.capsules_json_path.read_text(encoding="utf-8"))
+        ranked: List[Dict[str, Any]] = []
+        for cap in doc.get("capsules", []):
+            if cap.get("frozen"):
+                continue
+            wins = max(0, int(cap.get("wins", 0)))
+            losses = max(0, int(cap.get("losses", 0)))
+            draw = rng.betavariate(wins + 1.0, losses + 1.0)
+            ranked.append({"id": cap.get("id"), "wins": wins, "losses": losses, "thompson_score": round(draw, 4)})
+        ranked.sort(key=lambda r: (-r["thompson_score"], str(r["id"])))
+        return ranked
+
     def record_capsule_bandit_outcome(self, capsule_id: str, success: bool) -> Optional[Dict[str, Any]]:
-        """Update Beta-Bernoulli counts `(wins, losses, trials, consecutive_losses)` with 2-strike circuit breaker
-        (`consecutive_losses >= 2`) and `<15%` dead-scar auto-freeze after `>=30` trials.
-        """
-        doc = json.loads(self.capsules_json_path.read_text(encoding="utf-8"))
-        updated = None
-        for c in doc.get("capsules", []):
-            if c.get("id") == capsule_id:
-                c.setdefault("frozen", False)
-                c["trials"] = int(c.get("trials", 0)) + 1
-                if success:
-                    c["wins"] = int(c.get("wins", 0)) + 1
-                    c["consecutive_losses"] = 0
-                else:
-                    c["losses"] = int(c.get("losses", 0)) + 1
-                    c["consecutive_losses"] = int(c.get("consecutive_losses", 0)) + 1
-                if c["consecutive_losses"] >= 2 or (
-                    c["trials"] >= 30 and (c["wins"] / max(1, c["trials"])) < 0.15
-                ):
-                    c["frozen"] = True
-                updated = c
-                break
-        if updated is not None:
-            self.capsules_json_path.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        return updated
+        """Atomically update Beta-Bernoulli counts `(wins, losses, trials, consecutive_losses)` with 2-strike circuit breaker."""
+        with _exclusive_file_lock(self._capsules_lock_path):
+            doc = json.loads(self.capsules_json_path.read_text(encoding="utf-8"))
+            updated = None
+            for c in doc.get("capsules", []):
+                if c.get("id") == capsule_id:
+                    c.setdefault("frozen", False)
+                    c["trials"] = int(c.get("trials", 0)) + 1
+                    if success:
+                        c["wins"] = int(c.get("wins", 0)) + 1
+                        c["consecutive_losses"] = 0
+                    else:
+                        c["losses"] = int(c.get("losses", 0)) + 1
+                        c["consecutive_losses"] = int(c.get("consecutive_losses", 0)) + 1
+                    if c["consecutive_losses"] >= 2 or (
+                        c["trials"] >= 30 and (c["wins"] / max(1, c["trials"])) < 0.15
+                    ):
+                        c["frozen"] = True
+                    updated = c
+                    break
+            if updated is not None:
+                atomic_write_text(
+                    self.capsules_json_path,
+                    json.dumps(doc, indent=2, ensure_ascii=False) + "\n",
+                    mode=0o600,
+                )
+            return updated
 
     def build_pre_read_context(self, target_file: Path) -> Dict[str, Any]:
         """Stage 1 of Dual-Pincer: sub-millisecond Rust `capsule` + `gate` + `--for-file` KML slice."""

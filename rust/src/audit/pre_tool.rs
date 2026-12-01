@@ -395,19 +395,38 @@ pub fn evaluate_pre_tool_detailed_host_safe(
             None => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         };
         if let Some(real_trust) = resolve_trusted_workspace_dir(&trust_base) {
-            let dyn_rules_path = real_trust.join(".kintsugi").join("dynamic_rules.json");
-            match fs::symlink_metadata(&dyn_rules_path) {
+            let trust_dir_opt = crate::policy_generation::default_trust_dir();
+            let policy_gen_path = real_trust.join(".kintsugi").join("policy_generation.json");
+            let require_signed = env::var_os("KINTSUGI_REQUIRE_SIGNED_GENERATION")
+                .is_some_and(|v| v == "1" || v == "true");
+            let allow_unsigned_dyn = env::var_os("KINTSUGI_ALLOW_UNSIGNED_DYNAMIC_RULES")
+                .is_some_and(|v| v == "1" || v == "true");
+
+            match fs::symlink_metadata(&policy_gen_path) {
                 Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 512 * 1024 {
+                    if meta.file_type().is_symlink()
+                        || !meta.is_file()
+                        || meta.len() > crate::policy_generation::MAX_POLICY_BUNDLE_BYTES
+                    {
                         return HookEvaluation::deny(
-                            "[@KML/1 S3 Fail-Closed] Workspace .kintsugi/dynamic_rules.json is symlinked, non-regular, or exceeds 512 KiB policy limit",
+                            "[@KML/1 S3 Fail-Closed] Workspace .kintsugi/policy_generation.json is symlinked, non-regular, or exceeds size limit",
                         );
                     }
-                    let dyn_reg = match crate::dynamic_rules::DynamicRuleRegistry::load_from_path(&dyn_rules_path) {
-                        Ok(r) => r,
+                    let Some(trust_dir) = trust_dir_opt.as_ref() else {
+                        return HookEvaluation::deny(
+                            "[@KML/1 S3 Fail-Closed] Signed policy_generation.json present but KINTSUGI_TRUST_DIR / user trust root missing",
+                        );
+                    };
+                    let verified = match crate::policy_generation::verify_and_compile_policy_generation_file(
+                        &policy_gen_path,
+                        trust_dir,
+                        &real_trust,
+                        false,
+                    ) {
+                        Ok(v) => v,
                         Err(err) => {
                             return HookEvaluation::deny(format!(
-                                "[@KML/1 S3 Fail-Closed] Failed to load present workspace .kintsugi/dynamic_rules.json: {err}"
+                                "[@KML/1 S3 Fail-Closed] Signed PolicyGeneration/1 verification failed: {err}"
                             ));
                         }
                     };
@@ -421,10 +440,18 @@ pub fn evaluate_pre_tool_detailed_host_safe(
                             infer_pretool_source_language(_file_path, &f.text)
                         };
                         let disp = if _file_path.is_empty() { f.field_path.as_str() } else { _file_path };
-                        let dyn_findings = dyn_reg.scan_buffer(&f.text, disp, lang, min_block_severity);
-                        if let Some(first) = dyn_findings.first() {
+                        let staged = verified.registry.scan_buffer_staged(&f.text, disp, lang, min_block_severity);
+                        if let Some(infra_err) = staged.infra_error {
                             return HookEvaluation::deny(format!(
-                                "[@KML/1 JIT Guard] Blocked {} ({}): {} | Fix: {}",
+                                "[@KML/1 S3 Fail-Closed] Dynamic evaluator error (gen={}): {infra_err}",
+                                verified.generation
+                            ));
+                        }
+                        if let Some(first) = staged.enforced_findings.first() {
+                            return HookEvaluation::deny(format!(
+                                "[@KML/1 JIT Guard gen={} digest={}] Blocked {} ({}): {} | Fix: {}",
+                                verified.generation,
+                                verified.payload_digest,
                                 first.scar_id,
                                 first.severity.as_str(),
                                 first.title,
@@ -432,12 +459,87 @@ pub fn evaluate_pre_tool_detailed_host_safe(
                             ));
                         }
                     }
+                    return HookEvaluation::continue_host_prompt();
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(ref trust_dir) = trust_dir_opt {
+                        match crate::policy_generation::has_committed_hwm(trust_dir) {
+                            Ok(true) => {
+                                return HookEvaluation::deny(
+                                    "[@KML/1 S3 Fail-Closed] Signed .kintsugi/policy_generation.json missing while trusted gen_hwm.json requires generation >= 1",
+                                );
+                            }
+                            Ok(false) => {}
+                            Err(hwm_err) => {
+                                return HookEvaluation::deny(format!(
+                                    "[@KML/1 S3 Fail-Closed] Trusted gen_hwm.json verification failed: {hwm_err}"
+                                ));
+                            }
+                        }
+                    }
+                    if require_signed {
+                        return HookEvaluation::deny(
+                            "[@KML/1 S3 Fail-Closed] KINTSUGI_REQUIRE_SIGNED_GENERATION=1 but .kintsugi/policy_generation.json is missing",
+                        );
+                    }
+                }
                 Err(err) => {
                     return HookEvaluation::deny(format!(
-                        "[@KML/1 S3 Fail-Closed] Unable to inspect workspace .kintsugi/dynamic_rules.json: {err}"
+                        "[@KML/1 S3 Fail-Closed] Unable to inspect workspace .kintsugi/policy_generation.json: {err}"
                     ));
+                }
+            }
+
+            if allow_unsigned_dyn {
+                let dyn_rules_path = real_trust.join(".kintsugi").join("dynamic_rules.json");
+                match fs::symlink_metadata(&dyn_rules_path) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 512 * 1024 {
+                            return HookEvaluation::deny(
+                                "[@KML/1 S3 Fail-Closed] Workspace .kintsugi/dynamic_rules.json is symlinked, non-regular, or exceeds 512 KiB policy limit",
+                            );
+                        }
+                        let dyn_reg = match crate::dynamic_rules::DynamicRuleRegistry::load_from_path(&dyn_rules_path) {
+                            Ok(r) => r,
+                            Err(err) => {
+                                return HookEvaluation::deny(format!(
+                                    "[@KML/1 S3 Fail-Closed] Failed to load present workspace .kintsugi/dynamic_rules.json: {err}"
+                                ));
+                            }
+                        };
+                        for f in &fields {
+                            if f.text.is_empty() {
+                                continue;
+                            }
+                            let lang = if f.role == FieldRole::ShellCommand || shell_tool {
+                                "shell"
+                            } else {
+                                infer_pretool_source_language(_file_path, &f.text)
+                            };
+                            let disp = if _file_path.is_empty() { f.field_path.as_str() } else { _file_path };
+                            let staged = dyn_reg.scan_buffer_staged(&f.text, disp, lang, min_block_severity);
+                            if let Some(infra_err) = staged.infra_error {
+                                return HookEvaluation::deny(format!(
+                                    "[@KML/1 S3 Fail-Closed] Dynamic rule evaluator failure: {infra_err}"
+                                ));
+                            }
+                            if let Some(first) = staged.enforced_findings.first() {
+                                return HookEvaluation::deny(format!(
+                                    "[@KML/1 JIT Guard] Blocked {} ({}): {} | Fix: {}",
+                                    first.scar_id,
+                                    first.severity.as_str(),
+                                    first.title,
+                                    first.fix_hint
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return HookEvaluation::deny(format!(
+                            "[@KML/1 S3 Fail-Closed] Unable to inspect workspace .kintsugi/dynamic_rules.json: {err}"
+                        ));
+                    }
                 }
             }
         }

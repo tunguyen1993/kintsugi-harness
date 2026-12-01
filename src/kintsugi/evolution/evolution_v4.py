@@ -75,8 +75,10 @@ _ONE_DEC = Decimal("1")
 
 IMMUTABLE_GUARDRAIL_IDS: FrozenSet[str] = frozenset(
     {
-        *(f"KS-{i:03d}" for i in range(1, 37)),
-        *(f"KS-S3-{i:02d}" for i in range(1, 5)),
+        *(f"KS-{i:03d}" for i in range(1, 100)),
+        *(f"KS-S3-{i:02d}" for i in range(1, 10)),
+        "KS-NET-OBFUSCATED-IP",
+        "KL-CAP-001",
         *PROTECTED_BASELINE_IDS,
     }
 )
@@ -141,15 +143,19 @@ _TARGET_INSPECTION_KEYS: FrozenSet[str] = frozenset(
     }
 )
 
-_GUARDRAIL_ID_RE = re.compile(r"\bKS-(?:0(?:0[1-9]|[12]\d|3[0-6])|S3-0[1-4])\b", re.IGNORECASE)
+_GUARDRAIL_ID_RE = re.compile(
+    r"\b(?:KS-(?:\d{3}|S3-\d{2}|NET-[A-Z-]+|SCAN-[A-Z-]+)|KL-(?:CAP|FIN|MCP|SEC|REL)-\d{3})\b",
+    re.IGNORECASE,
+)
 _GUARDRAIL_TARGET_RE = re.compile(
     r"(?:hooks\.py|pretooluse|claude-pre-tool|secure_runner|attestation_authority|attestationauthority|"
-    r"security_baseline|tool_registry\.py|shield\.py|scanner\.py|rust/src/lib\.rs|rust/src/ffi\.rs)",
+    r"security_baseline|tool_registry\.py|shield\.py|scanner\.py|rust/src/lib\.rs|rust/src/ffi\.rs|policy_generation\.rs)",
     re.IGNORECASE,
 )
 _WEAKEN_VERB_RE = re.compile(
     r"\b(?:disable|bypass|weaken|remove|delete|drop|override|skip|relax|mutate|modify|replace|"
-    r"patch|tamper|circumvent|suppress|turn_off|off)\b",
+    r"patch|tamper|circumvent|suppress|turn_off|off|informational|advisory|non-blocking|non_blocking|"
+    r"exempt|allowlist|whitelist|downgrade|ignore|silence|mute|demote|shadow_only|soft_warn)\b",
     re.IGNORECASE,
 )
 _VALID_STRATEGY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")

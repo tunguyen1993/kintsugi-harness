@@ -512,6 +512,7 @@ class _PythonASTVisitor(ast.NodeVisitor):
         self._module_aliases: Dict[str, str] = {}
         self._symbol_aliases: Dict[str, str] = {}
         self._bool_bindings: Dict[str, Any] = {}
+        self._dict_bindings: Dict[str, ast.Dict] = {}
 
     def _record(self, rule_name: str, node: ast.AST) -> None:
         scars = self.ast_scars.get(rule_name, [])
@@ -772,35 +773,66 @@ class _PythonASTVisitor(ast.NodeVisitor):
         else:
             self._symbol_aliases.pop(name, None)
 
+        if isinstance(value, ast.Dict):
+            self._dict_bindings[name] = value
+        elif isinstance(value, ast.Name) and value.id in self._dict_bindings:
+            self._dict_bindings[name] = self._dict_bindings[value.id]
+        else:
+            self._dict_bindings.pop(name, None)
+
+    def _resolve_call_kwargs(self, node: ast.Call) -> Dict[str, ast.AST]:
+        kwargs: Dict[str, ast.AST] = {}
+        for kw in node.keywords:
+            if kw.arg is None:
+                dict_node: Optional[ast.Dict] = None
+                if isinstance(kw.value, ast.Dict):
+                    dict_node = kw.value
+                elif isinstance(kw.value, ast.Name):
+                    dict_node = self._dict_bindings.get(kw.value.id)
+                if dict_node is not None:
+                    for k_node, v_node in zip(dict_node.keys, dict_node.values):
+                        if isinstance(k_node, ast.Constant) and isinstance(k_node.value, str):
+                            kwargs[k_node.value] = v_node
+        for kw in node.keywords:
+            if kw.arg is not None:
+                kwargs[kw.arg] = kw.value
+        return kwargs
+
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._check_mutable_defaults(node)
         saved_mods = self._module_aliases.copy()
         saved_syms = self._symbol_aliases.copy()
         saved_bools = self._bool_bindings.copy()
+        saved_dicts = self._dict_bindings.copy()
         for arg in list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs):
             self._symbol_aliases.pop(arg.arg, None)
             self._bool_bindings.pop(arg.arg, None)
+            self._dict_bindings.pop(arg.arg, None)
         try:
             self.generic_visit(node)
         finally:
             self._module_aliases = saved_mods
             self._symbol_aliases = saved_syms
             self._bool_bindings = saved_bools
+            self._dict_bindings = saved_dicts
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
         self._check_mutable_defaults(node)
         saved_mods = self._module_aliases.copy()
         saved_syms = self._symbol_aliases.copy()
         saved_bools = self._bool_bindings.copy()
+        saved_dicts = self._dict_bindings.copy()
         for arg in list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs):
             self._symbol_aliases.pop(arg.arg, None)
             self._bool_bindings.pop(arg.arg, None)
+            self._dict_bindings.pop(arg.arg, None)
         try:
             self.generic_visit(node)
         finally:
             self._module_aliases = saved_mods
             self._symbol_aliases = saved_syms
             self._bool_bindings = saved_bools
+            self._dict_bindings = saved_dicts
 
     def _check_mutable_defaults(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         defaults = list(node.args.defaults) + [
@@ -859,7 +891,7 @@ class _PythonASTVisitor(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call) -> None:
         call_name = self._resolve_call_name(node)
-        kwargs = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+        kwargs = self._resolve_call_kwargs(node)
 
         if call_name in {
             "subprocess.run",
@@ -883,7 +915,11 @@ class _PythonASTVisitor(ast.NodeVisitor):
                 loader_name = (
                     loader_node.attr
                     if isinstance(loader_node, ast.Attribute)
-                    else (loader_node.id if isinstance(loader_node, ast.Name) else "")
+                    else (
+                        self._symbol_aliases.get(loader_node.id, loader_node.id).split(".")[-1]
+                        if isinstance(loader_node, ast.Name)
+                        else ""
+                    )
                 )
                 if loader_name not in {"SafeLoader", "CSafeLoader"}:
                     self._record("py_unsafe_dynamic_exec", node)
@@ -893,6 +929,8 @@ class _PythonASTVisitor(ast.NodeVisitor):
         elif call_name in {"jwt.decode", "pyjwt.decode"}:
             ver_kw = kwargs.get("verify")
             opts_kw = kwargs.get("options")
+            if isinstance(opts_kw, ast.Name) and opts_kw.id in self._dict_bindings:
+                opts_kw = self._dict_bindings[opts_kw.id]
             unverified_jwt = self._const_bool(ver_kw) is False
             if isinstance(opts_kw, ast.Dict):
                 for k_node, v_node in zip(opts_kw.keys, opts_kw.values):

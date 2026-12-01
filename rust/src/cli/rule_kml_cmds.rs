@@ -120,6 +120,89 @@ pub fn run_rule_ir_check_cmd(args: &[String]) {
     }
 }
 
+pub fn run_rule_ir_compile_cmd(args: &[String]) {
+    let mut src_arg = "-";
+    let mut cur = ArgCursor::for_subcommand(args);
+    while let Some(tok) = cur.next_item() {
+        match tok {
+            CliToken::Positional(p) => src_arg = p,
+            CliToken::Flag(other) => reject_unknown_flag(other),
+        }
+    }
+
+    #[cfg(feature = "rule-ir")]
+    {
+        let raw = read_source_text(src_arg);
+        match kintsugi_core::rule_ir::compile_rule_ir_canonical_json(&raw) {
+            Ok(out) => write_stdout_ln(&out),
+            Err(err) => emit_cli_error_json("RULE_IR_INVALID", &err, 1),
+        }
+    }
+    #[cfg(not(feature = "rule-ir"))]
+    {
+        let _ = src_arg;
+        emit_cli_error_json("FEATURE_DISABLED", "Subcommand 'rule-ir-compile' requires Cargo feature 'rule-ir'", 2);
+    }
+}
+
+pub fn run_policy_verify_cmd(args: &[String]) {
+    let (mut bundle_arg, mut trust_arg, mut ws_arg, mut allow_frozen) = (None, None, ".", false);
+    let mut cur = ArgCursor::for_subcommand(args);
+    while let Some(tok) = cur.next_item() {
+        match tok {
+            CliToken::Flag("--bundle") => bundle_arg = Some(cur.require_value("--bundle")),
+            CliToken::Flag("--trust-dir") => trust_arg = Some(cur.require_value("--trust-dir")),
+            CliToken::Flag("--workspace") => ws_arg = cur.require_value("--workspace"),
+            CliToken::Flag("--allow-frozen") => allow_frozen = true,
+            CliToken::Positional(p) if bundle_arg.is_none() => bundle_arg = Some(p),
+            CliToken::Positional(other) => emit_cli_error_json("UNEXPECTED_ARGUMENT", &format!("Unexpected argument '{other}'"), 2),
+            CliToken::Flag(other) => reject_unknown_flag(other),
+        }
+    }
+    let Some(bundle_path) = bundle_arg else {
+        emit_cli_error_json("MISSING_BUNDLE_OPTION", "Missing required '--bundle PATH'", 2);
+    };
+
+    #[cfg(feature = "rule-ir")]
+    {
+        let trust_dir = trust_arg
+            .map(std::path::PathBuf::from)
+            .or_else(kintsugi_core::policy_generation::default_trust_dir)
+            .unwrap_or_else(|| emit_cli_error_json("MISSING_TRUST_DIR", "Missing '--trust-dir' and KINTSUGI_TRUST_DIR", 2));
+        match kintsugi_core::policy_generation::verify_and_compile_policy_generation_file(
+            Path::new(bundle_path),
+            &trust_dir,
+            Path::new(ws_arg),
+            !allow_frozen,
+        ) {
+            Ok(v) => {
+                let out = JsonObj::with_capacity(320)
+                    .bool("ok", true)
+                    .str("schema", kintsugi_core::policy_generation::POLICY_GENERATION_SCHEMA)
+                    .str("abi", kintsugi_core::policy_generation::POLICY_GENERATION_ABI)
+                    .u64("generation", v.generation)
+                    .str("parent_digest", &v.parent_digest)
+                    .str("protected_floor_digest", &v.protected_floor_digest)
+                    .str("action_class", &v.action_class)
+                    .str("signer_role", &v.signer_role)
+                    .str("signer_key_id", &v.signer_key_id)
+                    .str("payload_digest", &v.payload_digest)
+                    .str("rules_merkle_root", &v.rules_merkle_root)
+                    .str("manifest_sha256", v.registry.manifest_sha256())
+                    .usize("rule_count", v.registry.len())
+                    .finish();
+                write_stdout_ln(&out);
+            }
+            Err(err) => emit_cli_error_json("POLICY_GENERATION_INVALID", &err, 1),
+        }
+    }
+    #[cfg(not(feature = "rule-ir"))]
+    {
+        let _ = (bundle_path, trust_arg, ws_arg, allow_frozen);
+        emit_cli_error_json("FEATURE_DISABLED", "Subcommand 'policy-verify' requires Cargo feature 'rule-ir'", 2);
+    }
+}
+
 pub fn run_rule_ir_eval_cmd(args: &[String]) {
     let (mut rule_arg, mut code_arg, mut lang) = (None, "-", "python");
     let mut cur = ArgCursor::for_subcommand(args);
