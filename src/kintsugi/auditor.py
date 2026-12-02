@@ -47,34 +47,34 @@ def run_posture_audit(
     # verified by exact SHA-256 digest (any tampered/untrusted file still triggers findings).
     if report.findings:
         comp = SkillCompiler(scars)
-        expected_hashes: Dict[Path, str] = {}
-        master_text = comp.render_skill_markdown(
-            "kintsugi-guardrails",
-            "Self-evolved security, reliability, and correctness guardrails enforced by Kintsugi AST/Regex scanner. Activate before editing code or running shell commands.",
-            comp.scars,
+        expected_hashes: Dict[Path, set[str]] = defaultdict(set)
+        master_p = (root / ".claude" / "skills" / "kintsugi-guardrails" / "SKILL.md").resolve()
+        master_desc = "Self-evolved security, reliability, and correctness guardrails enforced by Kintsugi AST/Regex scanner. Activate before editing code or running shell commands."
+        expected_hashes[master_p].add(
+            hashlib.sha256(comp.render_skill_markdown("kintsugi-guardrails", master_desc, comp.scars).encode("utf-8")).hexdigest()
         )
-        expected_hashes[(root / ".claude" / "skills" / "kintsugi-guardrails" / "SKILL.md").resolve()] = hashlib.sha256(
-            master_text.encode("utf-8")
-        ).hexdigest()
+        expected_hashes[master_p].add(
+            hashlib.sha256(comp.render_compact_skill_index("kintsugi-guardrails", master_desc, comp.scars).encode("utf-8")).hexdigest()
+        )
         by_cat: Dict[str, list[GoldenScar]] = defaultdict(list)
         for s in comp.scars:
             slug_cat = re.sub(r"[^a-z0-9]+", "-", s.category.lower()).strip("-") or "general"
             by_cat[slug_cat].append(s)
         for cat, cat_scars in by_cat.items():
             if len(cat_scars) >= 2:
-                cat_text = comp.render_skill_markdown(
-                    f"kintsugi-{cat}",
-                    f"Focused {cat} anti-patterns and verified code templates compiled by Kintsugi Harness.",
-                    cat_scars,
+                cat_p = (root / ".claude" / "skills" / f"kintsugi-{cat}" / "SKILL.md").resolve()
+                cat_desc = f"Focused {cat} anti-patterns and verified code templates compiled by Kintsugi Harness."
+                expected_hashes[cat_p].add(
+                    hashlib.sha256(comp.render_skill_markdown(f"kintsugi-{cat}", cat_desc, cat_scars).encode("utf-8")).hexdigest()
                 )
-                expected_hashes[(root / ".claude" / "skills" / f"kintsugi-{cat}" / "SKILL.md").resolve()] = hashlib.sha256(
-                    cat_text.encode("utf-8")
-                ).hexdigest()
+                expected_hashes[cat_p].add(
+                    hashlib.sha256(comp.render_compact_skill_index(f"kintsugi-{cat}", cat_desc, cat_scars).encode("utf-8")).hexdigest()
+                )
         verified_paths: set[Path] = set()
-        for cand_p, exp_sha in expected_hashes.items():
+        for cand_p, exp_shas in expected_hashes.items():
             if cand_p.is_file() and not cand_p.is_symlink():
                 try:
-                    if hashlib.sha256(cand_p.read_bytes()).hexdigest() == exp_sha:
+                    if hashlib.sha256(cand_p.read_bytes()).hexdigest() in exp_shas:
                         verified_paths.add(cand_p)
                 except OSError:
                     continue

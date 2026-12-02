@@ -86,6 +86,8 @@ impl DynamicRuleEntry {
                     CompiledPredicate::AstPattern(m) => JsonValue::Object(m.clone()).to_canonical_json(),
                     CompiledPredicate::BoundedRegex(rx) => rx.as_str().to_string(),
                     CompiledPredicate::PathPolicy { workspace_root } => workspace_root.clone(),
+                    CompiledPredicate::ImportBoundary(b) => format!("import_boundary:{:?}->{:?}", b.from_paths, b.forbidden_imports),
+                    CompiledPredicate::BannedApi(b) => format!("banned_api:call_only={}:{:?}", b.call_only, b.apis),
                 };
                 ("rule_ir", format!("{}:{}", ir.reason_code, pred_str))
             }
@@ -455,7 +457,7 @@ impl DynamicRuleRegistry {
                     if path_matches_exclude_patterns(file_path, &compiled.conditions.exclude_paths) {
                         continue;
                     }
-                    match compiled.eval_compiled_no_fs(content, lang, &mut enforced_step_budget) {
+                    match compiled.eval_compiled_with_path(content, file_path, lang, &mut enforced_step_budget) {
                         Ok(hits) => push_hits(&mut enforced, &mut findings_truncated, entry, hits),
                         Err(err) => {
                             if err.contains("budget") {
@@ -518,7 +520,7 @@ impl DynamicRuleRegistry {
                     if path_matches_exclude_patterns(file_path, &compiled.conditions.exclude_paths) {
                         continue;
                     }
-                    if let Ok(hits) = compiled.eval_compiled_no_fs(content, lang, &mut shadow_step_budget) {
+                    if let Ok(hits) = compiled.eval_compiled_with_path(content, file_path, lang, &mut shadow_step_budget) {
                         push_hits(&mut shadow, &mut _shadow_truncated, entry, hits);
                     } else {
                         break;

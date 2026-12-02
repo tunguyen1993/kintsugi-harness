@@ -2251,7 +2251,7 @@ def test_v32_round4c_all_p0_p1_p2_hardening_locks(tmp_path: Path) -> None:
     )
     from kintsugi.workflow_base.engine import _parse_date_flex
 
-    assert WORKFLOW_BASE_VERSION == "3.2.0"
+    assert WORKFLOW_BASE_VERSION == "4.2.0"
 
     # 1. P0-1: Real Vietnamese Unicode diacritics auto-learn & match 100% in engine!
     vn_dir = tmp_path / "vn_unicode_hist"

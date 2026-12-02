@@ -95,7 +95,7 @@ from kintsugi.workflow_base.vault import (
     scan_text_for_inline_pii,
 )
 
-WORKFLOW_BASE_VERSION = "3.2.0"
+WORKFLOW_BASE_VERSION = "4.2.0"
 
 __all__ = [
     "ApprovalLedger",

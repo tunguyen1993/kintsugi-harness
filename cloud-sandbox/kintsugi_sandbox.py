@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Kintsugi Harness v3.2.0 — Cloud Sandbox Edition (Zero-Dependency Cloud Sandbox CLI).
+"""Kintsugi Harness v4.2.0 — Cloud Sandbox Edition (Zero-Dependency Cloud Sandbox CLI).
 
 Self-contained pure-Python stdlib orchestrator built for cloud sandboxes and coding-agent
 containers (zero external pip installs, zero Rust toolchain, zero secrets, zero host paths).
@@ -27,16 +27,17 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 sys.dont_write_bytecode = True
 
 BUNDLE_ROOT = Path(__file__).resolve().parent
-if (BUNDLE_ROOT / "src" / "kintsugi").is_dir():
-    SRC_DIR, SRC_ROOT_DIR, LAYOUT_MODE = BUNDLE_ROOT / "src", BUNDLE_ROOT, "standalone_bundle"
-elif (BUNDLE_ROOT.parent / "src" / "kintsugi").is_dir():
-    SRC_DIR, SRC_ROOT_DIR, LAYOUT_MODE = BUNDLE_ROOT.parent / "src", BUNDLE_ROOT.parent, "github_repo"
-else:
-    SRC_DIR, SRC_ROOT_DIR, LAYOUT_MODE = BUNDLE_ROOT / "src", BUNDLE_ROOT, "unknown"
+_l_src, _p_src = BUNDLE_ROOT / "src", BUNDLE_ROOT.parent / "src"
+if _l_src.is_symlink() or (_l_src / "kintsugi").is_symlink(): raise PermissionError("SYMLINK_LOCAL_SRC_REFUSED")
+if (_l_src / "kintsugi").is_dir(): SRC_DIR, SRC_ROOT_DIR, LAYOUT_MODE = _l_src, BUNDLE_ROOT, "standalone_bundle"
+elif (_p_src / "kintsugi").is_dir():
+    if _p_src.is_symlink() or (_p_src / "kintsugi").is_symlink(): raise PermissionError("SYMLINK_PARENT_SRC_REFUSED")
+    SRC_DIR, SRC_ROOT_DIR, LAYOUT_MODE = _p_src, BUNDLE_ROOT.parent, "github_repo"
+else: SRC_DIR, SRC_ROOT_DIR, LAYOUT_MODE = _l_src, BUNDLE_ROOT, "unknown"
 DATA_DIR = BUNDLE_ROOT / "data"
-for _p in (BUNDLE_ROOT, SRC_DIR):
-    if _p.is_dir() and str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+if str(BUNDLE_ROOT) in sys.path: sys.path.remove(str(BUNDLE_ROOT))
+sys.path.insert(0, str(BUNDLE_ROOT))
+if SRC_DIR.is_dir() and str(SRC_DIR) not in sys.path: sys.path.insert(1, str(SRC_DIR))
 os.environ.setdefault("KINTSUGI_DISABLE_NATIVE", "1")
 
 import security_io  # noqa: E402
@@ -57,6 +58,12 @@ from scanner_sandbox import (  # noqa: E402
     push_ident_subtokens, scan_target,
 )
 from truth_gate import run_builtin_truth_gate, run_custom_truth_gate  # noqa: E402
+from verify_bundle_sandbox import (  # noqa: E402
+    attribute_findings_to_tracked as _attribute_findings_to_tracked,
+    is_immutable_security_scar,
+    run_sandbox_verification_bundle,
+    write_sandbox_bundle,
+)
 
 from kintsugi.compressor import estimate_tokens  # noqa: E402
 import kintsugi.evolution.delivery_telemetry as delivery_telemetry  # noqa: E402
@@ -81,32 +88,6 @@ _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 _HEX_INT_RE = re.compile(r"^[+-]?0x[0-9a-f]+$")
 _PEM_BEGIN_LINE_RE = re.compile("-----BEG" + r"IN [A-Z0-9 ]*PRIVATE KEY-----")
 _PEM_END_LINE_RE = re.compile("-----END" + r" [A-Z0-9 ]*PRIVATE KEY-----")
-_SCAN_RULE_TO_SCAR_PREFIXES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
-    ("KS-001", ("LT-062",)),
-    ("DLP-PEM-PRIVATE-KEY", ("LT-062",)),
-    ("DLP-API-TOKEN", ("LT-062",)),
-    ("DLP-JWT", ("LT-062",)),
-    ("DLP-SECRET-ASSIGNMENT", ("LT-062",)),
-    ("DLP-SECRET-KV-PAIR", ("LT-062",)),
-    ("DLP-RFC1918-IP", ("LT-062",)),
-    ("DLP-HOST-USER-PATH", ("LT-062",)),
-    ("DLP-HEX-KEY-OR-WALLET", ("LT-062",)),
-    ("DLP-BIDI-OR-NUL", ("CAP-SEC-RUNTIME-BIDI-MAC", "LT-015")),
-    ("KS-003", ("CAP-SEC-SUBPROCESS-ARGV", "LT-005")),
-    ("KS-004", ("LT-008",)),
-    ("KS-005", ("LT-007",)),
-    ("LT-007", ("LT-007",)),
-    ("KS-007", ("LT-003", "LT-041")),
-    ("SEC-SQL-", ("LT-003", "LT-041")),
-    ("KS-013", ("CAP-SEC-SUBPROCESS-ARGV", "LT-005")),
-    ("KS-016", ("LT-072",)),
-    ("KS-017", ("CAP-SEC-SUBPROCESS-ARGV", "LT-005")),
-    ("SEC-SHELL-", ("CAP-SEC-SUBPROCESS-ARGV", "LT-005")),
-    ("KS-019", ("CAP-SEC-RUNTIME-BIDI-MAC", "LT-015")),
-    ("SEC-BIDI-", ("CAP-SEC-RUNTIME-BIDI-MAC", "LT-015")),
-    ("KS-020", ("LT-021",)),
-    ("SYMLINK-", ("CAP-SEC-PATH-NOFOLLOW-0600", "LT-004", "LT-020", "LT-076")),
-)
 
 
 def _load_json(path: Path) -> Dict[str, Any]:
@@ -206,7 +187,10 @@ def build_brief(
         frozen_ids = _load_frozen_ids_strict(telemetry_store)
 
     def _active(rec: Dict[str, Any]) -> bool:
-        return (str(rec.get("id", "")).strip().upper() not in frozen_ids) and (not rec.get("frozen")) and (int(rec.get("consecutive_losses", 0)) < 2)
+        rid = str(rec.get("id", "")).strip().upper()
+        if is_immutable_security_scar(rid):
+            return True
+        return (rid not in frozen_ids) and (not rec.get("frozen")) and (int(rec.get("consecutive_losses", 0)) < 2)
 
     capsules = [c for c in cap_doc["capsules"] if _active(c)]
     entries = [e for e in lex_doc["entries"] if _active(e)]
@@ -353,8 +337,8 @@ def evaluate_tx_guard(payload: Any) -> Dict[str, Any]:
 
     blocks: List[str] = []
     owner_decisions: List[str] = []
-    fee_canons = {"entryfee", "upfrontfee", "deposit", "collateral", "bond"}
-    fee_words = ("entryfee", "upfrontfee", "collateral", "bond")
+    fee_canons = {"entryfee", "upfrontfee", "deposit", "collateral", "bond", "stakeamount", "applicationfee", "lockamount", "guarantee"}
+    fee_words = ("entryfee", "upfrontfee", "collateral", "bond", "stakeamount", "applicationfee", "lockamount", "guarantee")
     card_sub_toks = (
         "payment_card", "payment card", "credit_card", "credit card",
         "debit_card", "debit card", "card_identity", "card_verification",
@@ -376,7 +360,7 @@ def evaluate_tx_guard(payload: Any) -> Dict[str, Any]:
     }
     tx_val_canons = {"value", "txvalue", "transactionvalue", "wei", "amountwei", "gasvalue", "lamports"}
     always_tx_val_canons = {"txvalue", "transactionvalue"}
-    tx_act_canons = {"action", "txaction", "signingaction", "method", "operation"}
+    tx_act_canons = {"action", "txaction", "signingaction", "method", "operation", "call"}
     always_tx_act_canons = {"signingaction", "txmethod", "txaction"}
     safe_tx_actions = {"personalsign", "eip191", "ed25519auth", "siwe", "readonly", "none"}
     blocked_tx_actions = {
@@ -614,31 +598,13 @@ def verify_decimal_ledger(raw_lines: List[Any], expected_total: Any, fx_rate: An
     }
 
 
-def _attribute_findings_to_tracked(findings: Sequence[Dict[str, Any]], tracked: Sequence[str]) -> List[str]:
-    tmap = {t.upper(): t for t in tracked}
-    matched: Set[str] = set()
-    for f in findings:
-        ru = str(f.get("rule", "")).upper()
-        for up, orig in tmap.items():
-            if ru == up or ru.startswith(f"{up}-"):
-                matched.add(orig)
-        for rule_key, scar_prefs in _SCAN_RULE_TO_SCAR_PREFIXES:
-            hit = ru.startswith(rule_key) if rule_key.endswith("-") else (ru == rule_key or ru.startswith(f"{rule_key}-"))
-            if not hit:
-                continue
-            for pref in scar_prefs:
-                for up, orig in tmap.items():
-                    if up == pref or up.startswith(f"{pref}-"):
-                        matched.add(orig)
-    return sorted(matched)
-
-
 def verify_delivery(
     target_path: Path, *, envelope_id: str, telemetry_store: Path, client: str = DEFAULT_TELEMETRY_CLIENT,
     session_id: str = "", capsule_ids: Sequence[str] = (), pitfall_ids: Sequence[str] = (),
     relevant_ids: Sequence[str] = (), include_self: bool = False, confirm_included: bool = False,
+    cmd_argv: Sequence[str] = (), bypass_flags: Sequence[str] = (),
 ) -> Dict[str, Any]:
-    """Scan deliverable and bind `patch_bound` with content-byte digest, strict 8 MiB telemetry, and atomic lock."""
+    """Scan deliverable, optionally run real command bundle, and bind `patch_bound` atomically."""
     scan_res = scan_target(target_path, include_self=include_self, include_build_dirs=True)
     scan_ok = bool(scan_res.get("ok"))
     patch_digest = str(scan_res.get("content_sha256") or "").strip().lower()
@@ -650,6 +616,8 @@ def verify_delivery(
             "telemetry_note": "MISSING_SCAN_CONTENT_SHA256_FAIL_CLOSED",
             "scan": scan_res, "telemetry": {"included": None, "patch_bound": None},
         }
+    clean_bypass = sorted({str(f).strip() for f in bypass_flags if str(f).strip()})
+    bundle_res = run_sandbox_verification_bundle(target_path, cmd_argv, bypass_flags=clean_bypass) if cmd_argv else None
 
     # Acquire distinct `<telemetry_store>.delivery.lock` (never `<telemetry_store>.lock`) to serialize
     # read-check-allocate-record across processes with zero nested self-deadlock against delivery_telemetry.
@@ -698,22 +666,27 @@ def verify_delivery(
         def _ret(ok: bool, status: str, eid: str, attr_ids: List[str], unattr: bool, pb: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             out: Dict[str, Any] = {
                 "ok": ok, "status": status, "envelope_id": eid, "session_id": env_session, "patch_digest": patch_digest,
-                "attributed_ids": attr_ids, "unattributed_failure": unattr, "scan": scan_res, "telemetry": {"included": inc_res, "patch_bound": pb},
+                "attributed_ids": attr_ids, "unattributed_failure": unattr,
+                "verification_mode": "EXECUTED_BUNDLE" if bundle_res is not None else "STATIC_SCAN_ONLY",
+                "scan": scan_res, "telemetry": {"included": inc_res, "patch_bound": pb},
             }
-            if telemetry_note:
-                out["telemetry_note"] = telemetry_note
+            if bundle_res is not None: out["verification_bundle"] = bundle_res
+            if clean_bypass: out["bypass_flags_used"] = clean_bypass
+            if any(is_immutable_security_scar(x) for x in attr_ids) or any(is_immutable_security_scar(x) for x in env_tracked): out["security_scars_freeze_protected"] = True
+            if telemetry_note: out["telemetry_note"] = telemetry_note
             return out
 
-        if scan_ok:
-            if already_patch_bound:
-                target_env = _next_retry_id()
-                pb_res = _bind_followup(target_env, env_caps, env_pits, True)
-            else:
-                target_env = envelope_id
-                pb_res = record_telemetry_event(telemetry_store, client=client, stage="patch_bound", session_id=env_session, envelope_id=target_env, patch_digest=patch_digest, passed=True)
+        bundle_ok = True if bundle_res is None else bool(bundle_res.get("ok"))
+        if scan_ok and bundle_ok and not clean_bypass:
+            target_env = _next_retry_id() if already_patch_bound else envelope_id
+            pb_res = _bind_followup(target_env, env_caps, env_pits, True) if already_patch_bound else record_telemetry_event(telemetry_store, client=client, stage="patch_bound", session_id=env_session, envelope_id=target_env, patch_digest=patch_digest, passed=True)
             return _ret(True, "DELIVERY_VERIFIED_PASS", target_env, env_tracked, False, pb_res)
+        if scan_ok and (clean_bypass or not bundle_ok):
+            fail_st = "UNVERIFIED_BYPASS_USED" if clean_bypass else str((bundle_res or {}).get("verdict") or "VERIFICATION_FAILED")
+            return _ret(False, fail_st, envelope_id, [], True, None)
 
-        rel = [r.strip().upper() for r in relevant_ids if r.strip()] or _attribute_findings_to_tracked(scan_res.get("findings", []), env_tracked)
+        auto_attr = _attribute_findings_to_tracked(scan_res.get("findings", []), env_tracked)
+        rel = auto_attr if any(is_immutable_security_scar(x) for x in auto_attr) else ([r.strip().upper() for r in relevant_ids if r.strip()] or auto_attr)
         is_infra = scan_res.get("status") in {"PATH_NOT_FOUND", "EMPTY_OR_UNINSPECTED", "IO_ERROR", "INCOMPLETE_SCAN"} or (
             bool(scan_res.get("findings")) and all(f.get("rule") == "IO-READ-ERR" for f in scan_res["findings"])
         )
@@ -732,7 +705,7 @@ def verify_delivery(
 
 
 # ---------------------------------------------------------------------------
-# End-to-End Self-Test Suite (v3.2.0)
+# End-to-End Self-Test Suite (v4.2.0)
 # ---------------------------------------------------------------------------
 
 
@@ -983,7 +956,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="kintsugi_sandbox.py", description=EDITION_NAME)
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("boot", help="Quick readiness & self-check")
-    sub.add_parser("self-test", help="Run full v3.2.0 test suite")
+    sub.add_parser("self-test", help="Run full v4.2.0 test suite")
     sub.add_parser("verify-manifest", help="Fail-closed SHA-256 manifest check").add_argument("--expected-sha256", default="")
 
     p_u = sub.add_parser("update", help="Self-update with SHA-256 verification")
@@ -1019,9 +992,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_vd = sub.add_parser("verify-delivery", help="Scan deliverable + bind DeliveryTelemetry/1")
     p_vd.add_argument("path")
     p_vd.add_argument("--envelope-id", required=True)
-    _add_str_flags(p_vd, "--state-dir", "--telemetry-store", "--session-id", "--capsule-ids", "--pitfall-ids", "--relevant-ids")
+    _add_str_flags(p_vd, "--state-dir", "--telemetry-store", "--session-id", "--capsule-ids", "--pitfall-ids", "--relevant-ids", "--cmd-json")
     p_vd.add_argument("--client", default=DEFAULT_TELEMETRY_CLIENT)
+    p_vd.add_argument("--bypass-flag", action="append", default=[])
     _add_bool_flags(p_vd, "--include-self", "--confirm-included")
+    p_vb = sub.add_parser("verify-bundle", help="Execute command (`--cmd-json`) -> unsigned VerificationBundle/1")
+    p_vb.add_argument("target", nargs="?", default=".")
+    p_vb.add_argument("--cmd-json", required=True)
+    p_vb.add_argument("--timeout", type=int, default=120)
+    p_vb.add_argument("--bypass-flag", action="append", default=[])
+    p_vb.add_argument("--out", default="")
 
     p_tx = sub.add_parser("tx-guard", help="Zero-Outbound Agent Transaction & Policy Guard")
     p_tx.add_argument("--meta", "--payload", dest="meta", default="")
@@ -1120,11 +1100,19 @@ def main(argv: List[str]) -> int:
             return _emit_rc(audit_deliverable(Path(args.path), include_self=args.include_self))
         if args.cmd == "verify-delivery":
             _, tel_p = _stores(args)
+            vd_cmd = security_io.strict_json_loads(args.cmd_json) if args.cmd_json else ()
             return _emit_rc(verify_delivery(
                 Path(args.path), envelope_id=args.envelope_id, telemetry_store=tel_p, client=args.client,
                 session_id=args.session_id, capsule_ids=_split_csv(args.capsule_ids), pitfall_ids=_split_csv(args.pitfall_ids),
                 relevant_ids=_split_csv(args.relevant_ids), include_self=args.include_self, confirm_included=args.confirm_included,
+                cmd_argv=vd_cmd, bypass_flags=args.bypass_flag,
             ))
+        if args.cmd == "verify-bundle":
+            vb_cmd = security_io.strict_json_loads(args.cmd_json)
+            vb_res = run_sandbox_verification_bundle(Path(args.target), vb_cmd, timeout_sec=args.timeout, bypass_flags=args.bypass_flag)
+            if args.out:
+                write_sandbox_bundle(Path(args.out), vb_res)
+            return _emit_rc(vb_res)
         if args.cmd == "tx-guard":
             if args.file:
                 raw_meta = security_io.read_regular_bytes_secure(Path(args.file), max_bytes=security_io.MAX_DEFAULT_FILE_BYTES).decode("utf-8")

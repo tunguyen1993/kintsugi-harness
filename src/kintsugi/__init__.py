@@ -9,9 +9,10 @@ from __future__ import annotations
 import importlib
 from typing import Dict, Tuple
 
-__version__ = "3.2.0"
+__version__ = "4.2.0"
 GATE_ARCHITECTURE_VERSION = "4.0"
 EVOLUTION_ENGINE_VERSION = "4.1"
+VERIFICATION_ENGINE_VERSION = "4.2"
 
 _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     # Core models & scanning
@@ -58,6 +59,14 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "verify_receipt_chain": ("kintsugi.runtime.action_receipts", "verify_receipt_chain"),
     "replay_decision_trace": ("kintsugi.runtime.action_receipts", "replay_decision_trace"),
     "export_intoto_statement_v1": ("kintsugi.runtime.action_receipts", "export_intoto_statement_v1"),
+    "run_and_sign_verification_bundle": ("kintsugi.runtime.verification_bundle", "run_and_sign_verification_bundle"),
+    "verify_and_replay_bundle": ("kintsugi.runtime.verification_bundle", "verify_and_replay_bundle"),
+    "export_verification_intoto_v1": ("kintsugi.runtime.verification_bundle", "export_verification_intoto_v1"),
+    "format_verification_summary": ("kintsugi.runtime.verification_bundle", "format_verification_summary"),
+    "verify_file_size_ratchet": ("kintsugi.software_garden", "verify_file_size_ratchet"),
+    "verify_version_parity": ("kintsugi.software_garden", "verify_version_parity"),
+    "verify_layer_import_boundaries": ("kintsugi.software_garden", "verify_layer_import_boundaries"),
+    "run_software_garden_check": ("kintsugi.software_garden", "run_software_garden_check"),
     "WorkspaceWriteBroker": ("kintsugi.runtime.workspace_broker", "WorkspaceWriteBroker"),
     "BrokerCommitResult": ("kintsugi.runtime.workspace_broker", "BrokerCommitResult"),
     "BrokeredWorkflowFinalizer": ("kintsugi.runtime.workspace_broker", "BrokeredWorkflowFinalizer"),
@@ -240,6 +249,16 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
 __all__ = [
     "__version__",
     "GATE_ARCHITECTURE_VERSION",
+    "EVOLUTION_ENGINE_VERSION",
+    "VERIFICATION_ENGINE_VERSION",
+    "run_and_sign_verification_bundle",
+    "verify_and_replay_bundle",
+    "export_verification_intoto_v1",
+    "format_verification_summary",
+    "verify_file_size_ratchet",
+    "verify_version_parity",
+    "verify_layer_import_boundaries",
+    "run_software_garden_check",
     "Severity",
     "FailureTrace",
     "GoldenScar",

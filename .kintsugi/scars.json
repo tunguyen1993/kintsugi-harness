@@ -146,7 +146,7 @@
         "starter-pack",
         "self-check"
       ],
-      "hits": 6,
+      "hits": 7,
       "created_at": "2026-11-21T14:53:54Z",
       "fingerprint": "eb32a8197cad6e8c"
     },
@@ -559,7 +559,7 @@
         "cve-2021-42574"
       ],
       "root_cause": "@TRAP/1{guard:RX#7e5e71d7,fault:SECURITY_VIOLATION,origin:CORE_LEDGER,tags:[trojan-source,unicode,bidi,cve-2021-42574]}",
-      "bad_code": "role = 'user\u202e' # admin check",
+      "bad_code": "role = 'user‮' # admin check",
       "good_code": "role = 'user' # ASCII / NFKC sanitized identifier",
       "rationale": "@LAW/1{inv:ZERO_MATCH(NEG_AST)&&SATISFY(POS_AST),xform:NEG_AST=>POS_AST,pos_sig:role_user_ASCII_/_NFKC_sanitized_identifier,verify:DETERMINISTIC_PASS}",
       "regex_pattern": "[\\u202a-\\u202e\\u2066-\\u2069]",

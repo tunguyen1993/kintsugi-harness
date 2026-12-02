@@ -1,5 +1,5 @@
 // kintsugi: ignore-file
-//! Kintsugi Core (`kintsugi_core` v3.2.0) — Zero-dependency modular Rust scanner,
+//! Kintsugi Core (`kintsugi_core` v4.2.0) — Zero-dependency modular Rust scanner,
 //! Flat-CSR SIMD prefilter, Multi-core deterministic repo walker, Feature-Gated
 //! `RuleIR/1` & `@CT2` Grade-S3 Seam Auditor, Agent-Native `gate` formatters, and C-ABI FFI.
 //!
@@ -37,6 +37,12 @@ pub mod policy;
 pub mod policy_generation;
 #[cfg(feature = "rule-ir")]
 pub mod rule_ir;
+#[cfg(feature = "rule-ir")]
+pub mod rule_ir_arch;
+#[cfg(feature = "rule-ir")]
+pub mod rule_ir_arch_imp;
+#[cfg(feature = "rule-ir")]
+pub mod rule_ir_arch_lex;
 pub mod rules;
 pub mod scanner;
 pub mod token_est;

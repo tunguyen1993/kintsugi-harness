@@ -77,7 +77,7 @@ def _d(label: bytes) -> str:
 
 
 def test_p0_compiler_root_table_and_erc4626_and_receipt_replay(tmp_path: Path) -> None:
-    assert __version__ == "3.2.0"
+    assert __version__ == "4.2.0"
     assert GATE_ARCHITECTURE_VERSION == "4.0"
     assert EVOLUTION_ENGINE_VERSION == "4.1"
 

@@ -1,8 +1,8 @@
-# Kintsugi Workflow Base (`v3.2.0`) — Zero-CLI Production Book-Closing & Business Harness
+# Kintsugi Workflow Base (`v4.2.0`) — Zero-CLI Production Book-Closing & Business Harness
 
 Build reusable, named, privacy-protected workflows (`workflows/<workflow-name>/`) for **ANY industry** (**accounting, audit, HR/payroll, sales/e-commerce, operations/logistics, legal, and CEO reporting**) with zero third-party dependencies (100% pure Python `3.9+` stdlib).
 
-## What's New in Workflow Base `v3.2.0` (Production Book-Closing Grade)
+## What's New in Workflow Base `v4.2.0` (Production Book-Closing Grade)
 
 1. **Asymmetric Ed25519 Owner Signing & 3-Tier Release Ladder (`approval_ledger.py`):**
    - Pure-stdlib Ed25519 key separation (`provision_owner_keypair` + `OwnerApprovalSigner` holding the `0600` private key strictly outside workflow folders, while `ApprovalLedger` and `LocalWorkflowCompanion` hold ONLY the public key for verification) backed by a `0600` SQLite ledger (`vault/approvals.sqlite`) so neither an LLM nor the companion runtime can self-sign a blueprint, Holdout seal, OCR review, or period close.

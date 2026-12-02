@@ -61,6 +61,7 @@ REPO_URL = f"https://github.com/{REPO_OWNER}/{REPO_NAME}"
 ALLOWED_HTTPS_HOSTS = frozenset({"github.com", "codeload.github.com", "raw.githubusercontent.com"})
 MANIFEST_SCHEMA = "KintsugiCloudSandboxManifest/1"
 INSTALL_MARKER_FILE = ".kintsugi_sandbox_install.json"
+UNVERIFIED_UPDATE_MARKER_FILE = ".unverified_update_marker.json"
 
 MAX_ARCHIVE_BYTES = 15 * 1024 * 1024
 MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
@@ -206,7 +207,7 @@ def _download_bounded_bytes(url: str, timeout: int = 30) -> bytes:
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "kintsugi-cloud-sandbox-bootstrap/3.2.0",
+            "User-Agent": "kintsugi-cloud-sandbox-bootstrap/4.2.0",
             "Cache-Control": "no-cache",
             "Accept-Encoding": "identity",
             "Accept": "application/gzip, application/zip, application/octet-stream, */*",
@@ -1249,33 +1250,41 @@ def _build_allowed_tree_sets(allowed_files: Set[str]) -> Tuple[Set[str], Set[str
     return allowed_dirs, known_code_dirs
 
 
+def _pyc_header_ok(name: str, dir_fd: Optional[int] = None) -> bool:
+    fl = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(name, fl, dir_fd=dir_fd) if dir_fd is not None else os.open(name, fl)
+    except OSError:
+        return False
+    try:
+        hdr = os.read(fd, 16)
+    finally:
+        os.close(fd)
+    return len(hdr) >= 16 and not ((int.from_bytes(hdr[4:8], "little") & 1) and not (int.from_bytes(hdr[4:8], "little") & 2))
+
+
 def _scan_unexpected_inodes_under_dir_fd(
     bundle_fd: int,
     files_map: Dict[str, str],
     *,
     allow_install_marker: bool = True,
+    allow_unverified_marker: bool = False,
     include_src_prefix: bool = True,
     allowed_files: Optional[Set[str]] = None,
     allow_pycache: bool = False,
 ) -> List[str]:
     """Walk EVERY inode under pinned `bundle_fd` using `dir_fd` + `O_NOFOLLOW` only (zero path walk)."""
     if allowed_files is None:
-        if include_src_prefix:
-            eff_allowed: Set[str] = set(files_map.keys()) | {"manifest.json"}
-        else:
-            eff_allowed = {k for k in files_map.keys() if not k.startswith("src/kintsugi/")} | {"manifest.json"}
+        eff_allowed = set(files_map.keys()) | {"manifest.json"} if include_src_prefix else {k for k in files_map if not k.startswith("src/kintsugi/")} | {"manifest.json"}
         if allow_install_marker:
             eff_allowed.add(INSTALL_MARKER_FILE)
+        if allow_unverified_marker:
+            eff_allowed.add(UNVERIFIED_UPDATE_MARKER_FILE)
     else:
         eff_allowed = set(allowed_files)
 
     allowed_dirs, known_code_dirs = _build_allowed_tree_sets(eff_allowed)
-    dir_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
     extras: List[str] = []
     stack: List[Tuple[int, str, bool]] = [(bundle_fd, "", False)]
@@ -1321,6 +1330,8 @@ def _scan_unexpected_inodes_under_dir_fd(
                                             expected_py = f"{cur_rel}/{stem}.py" if cur_rel else f"{stem}.py"
                                             if not stem or expected_py not in eff_allowed:
                                                 extras.append(f"ORPHAN_PYC:{pyc_rel}")
+                                            elif not _pyc_header_ok(pyc_name, dir_fd=pyc_dir_fd):
+                                                extras.append(f"UNCHECKED_HASH_PYC:{pyc_rel}")
                                 finally:
                                     os.close(pyc_dir_fd)
                                 continue
@@ -1410,6 +1421,8 @@ def _scan_unexpected_inodes(
                                     expected_py = f"{cur_rel}/{stem}.py" if cur_rel else f"{stem}.py"
                                     if not stem or expected_py not in allowed_files:
                                         extras.append(f"ORPHAN_PYC:{pyc_rel}")
+                                    elif not _pyc_header_ok(pyc_entry.path):
+                                        extras.append(f"UNCHECKED_HASH_PYC:{pyc_rel}")
                         continue
                 if entry_rel not in allowed_dirs:
                     extras.append(f"UNEXPECTED_DIR:{entry_rel}")
@@ -1450,13 +1463,43 @@ def _parse_and_validate_manifest_bytes(
     if not isinstance(files_map, dict) or len(files_map) < len(REQUIRED_CORE_FILES):
         raise ValueError("INVALID_MANIFEST_FILES_MAP")
     if "total_files" in doc and doc.get("total_files") != len(files_map):
-        raise ValueError(
-            f"MANIFEST_TOTAL_FILES_MISMATCH: manifest={doc.get('total_files')!r} actual={len(files_map)}"
-        )
+        raise ValueError(f"MANIFEST_TOTAL_FILES_MISMATCH: manifest={doc.get('total_files')!r} actual={len(files_map)}")
     missing_core = sorted(REQUIRED_CORE_FILES - set(files_map.keys()))
     if missing_core:
         raise ValueError(f"MANIFEST_MISSING_CORE_FILES: {', '.join(missing_core)}")
     return actual_manifest_sha, doc, files_map
+
+
+def _assert_no_symlink_local_src_fd(b_fd: int) -> None:
+    try:
+        st_s = os.lstat("src", dir_fd=b_fd)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st_s.st_mode) or not stat.S_ISDIR(st_s.st_mode):
+        raise PermissionError("SYMLINK_OR_INVALID_LOCAL_SRC_REFUSED")
+    s_sub = _open_relative_dir_fd_nofollow(b_fd, ("src",))
+    try:
+        try:
+            st_k = os.lstat("kintsugi", dir_fd=s_sub)
+            if stat.S_ISLNK(st_k.st_mode) or not stat.S_ISDIR(st_k.st_mode):
+                raise PermissionError("SYMLINK_OR_INVALID_LOCAL_SRC_KINTSUGI_REFUSED")
+        except FileNotFoundError:
+            return
+    finally:
+        os.close(s_sub)
+
+
+def _assert_no_symlink_local_src_path(bundle_dir: Path) -> None:
+    l_src = bundle_dir / "src"
+    if os.path.lexists(l_src):
+        st_s = os.lstat(l_src)
+        if stat.S_ISLNK(st_s.st_mode) or not stat.S_ISDIR(st_s.st_mode):
+            raise PermissionError("SYMLINK_OR_INVALID_LOCAL_SRC_REFUSED")
+        l_k = l_src / "kintsugi"
+        if os.path.lexists(l_k):
+            st_k = os.lstat(l_k)
+            if stat.S_ISLNK(st_k.st_mode) or not stat.S_ISDIR(st_k.st_mode):
+                raise PermissionError("SYMLINK_OR_INVALID_LOCAL_SRC_KINTSUGI_REFUSED")
 
 
 def verify_manifest_tree(
@@ -1466,28 +1509,23 @@ def verify_manifest_tree(
     expected_manifest_sha256: str = "",
     reject_extra_files: bool = False,
     allow_install_marker: bool = True,
+    allow_unverified_marker: bool = False,
     allow_pycache: bool = False,
     bundle_fd: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Fail-closed SHA-256 and data-count verification of EVERY file recorded in `manifest.json`."""
     if _SUPPORTS_DIR_FD and _SUPPORTS_STAT_DIR_FD and _SUPPORTS_LISTDIR_FD:
-        b_fd = bundle_fd
-        owns_b_fd = False
-        s_fd: Optional[int] = None
-        owns_s_fd = False
+        b_fd, owns_b_fd, s_fd, owns_s_fd = bundle_fd, False, None, False
         try:
             if b_fd is None:
                 b_fd = _open_parent_dir_fd_nofollow(bundle_dir)
                 owns_b_fd = True
-            else:
-                bst_chk = os.fstat(b_fd)
-                if not stat.S_ISDIR(bst_chk.st_mode):
-                    raise PermissionError(f"ANCESTOR_NOT_DIR: {bundle_dir}")
+            elif not stat.S_ISDIR(os.fstat(b_fd).st_mode):
+                raise PermissionError(f"ANCESTOR_NOT_DIR: {bundle_dir}")
 
             raw_manifest = _read_rel_bytes_under_dir_fd(b_fd, "manifest.json", MAX_MANIFEST_BYTES)
-            actual_manifest_sha, doc, files_map = _parse_and_validate_manifest_bytes(
-                raw_manifest, expected_manifest_sha256=expected_manifest_sha256
-            )
+            actual_manifest_sha, doc, files_map = _parse_and_validate_manifest_bytes(raw_manifest, expected_manifest_sha256=expected_manifest_sha256)
+            _assert_no_symlink_local_src_fd(b_fd)
 
             resolved_src_root = src_root
             if resolved_src_root is None:
@@ -1496,37 +1534,37 @@ def verify_manifest_tree(
                     probe_fd = _open_relative_dir_fd_nofollow(b_fd, ("src", "kintsugi"))
                     os.close(probe_fd)
                     has_local_src = True
-                except (FileNotFoundError, PermissionError, OSError):
+                except PermissionError:
+                    raise
+                except (FileNotFoundError, OSError):
                     has_local_src = False
                 if has_local_src:
-                    resolved_src_root = bundle_dir
-                    s_fd = b_fd
+                    resolved_src_root, s_fd = bundle_dir, b_fd
                 else:
-                    parent_cand = Path(os.path.abspath(str(bundle_dir))).parent
+                    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
                     try:
-                        parent_fd = _open_parent_dir_fd_nofollow(parent_cand)
-                    except (FileNotFoundError, PermissionError, OSError):
+                        parent_fd = os.open("..", dir_flags, dir_fd=b_fd)
+                    except OSError:
                         raise FileNotFoundError("KINTSUGI_SRC_DIR_NOT_FOUND") from None
                     try:
                         probe_fd = _open_relative_dir_fd_nofollow(parent_fd, ("src", "kintsugi"))
                         os.close(probe_fd)
-                    except (FileNotFoundError, PermissionError, OSError):
+                    except PermissionError:
+                        os.close(parent_fd)
+                        raise
+                    except (FileNotFoundError, OSError):
                         os.close(parent_fd)
                         raise FileNotFoundError("KINTSUGI_SRC_DIR_NOT_FOUND") from None
-                    resolved_src_root = parent_cand
-                    s_fd = parent_fd
-                    owns_s_fd = True
+                    resolved_src_root, s_fd, owns_s_fd = Path(os.path.abspath(str(bundle_dir))).parent, parent_fd, True
             else:
                 norm_bundle = _normalize_macos_root_path(Path(os.path.abspath(str(bundle_dir))))
                 norm_src = _normalize_macos_root_path(Path(os.path.abspath(str(resolved_src_root))))
                 if resolved_src_root == bundle_dir or norm_src == norm_bundle:
                     s_fd = b_fd
                 else:
-                    s_fd = _open_parent_dir_fd_nofollow(resolved_src_root)
-                    owns_s_fd = True
+                    s_fd, owns_s_fd = _open_parent_dir_fd_nofollow(resolved_src_root), True
 
-            verified = 0
-            mismatches: List[str] = []
+            verified, mismatches = 0, []
             for rel_key, expected_hex in sorted(files_map.items()):
                 if not isinstance(rel_key, str) or not isinstance(expected_hex, str) or not HEX64_PATTERN.fullmatch(expected_hex):
                     raise ValueError(f"INVALID_MANIFEST_ENTRY: {rel_key!r}")
@@ -1544,36 +1582,32 @@ def verify_manifest_tree(
                     mismatches.append(f"HASH_MISMATCH:{rel_key}")
                 else:
                     verified += 1
-
             if mismatches:
                 raise ValueError(f"MANIFEST_HASH_MISMATCH: {'; '.join(mismatches[:8])}")
-
             actual_capsules, actual_pitfalls = _verify_data_counts(bundle_dir, doc, bundle_fd=b_fd)
 
             if reject_extra_files:
                 b_st = os.fstat(b_fd)
                 s_st = b_st if s_fd == b_fd else os.fstat(s_fd)
                 same_root = (b_st.st_dev, b_st.st_ino) == (s_st.st_dev, s_st.st_ino)
-                extras = _scan_unexpected_inodes_under_dir_fd(
-                    b_fd,
-                    files_map,
-                    allow_install_marker=allow_install_marker,
-                    include_src_prefix=same_root,
-                    allow_pycache=allow_pycache,
-                )
+                extras = _scan_unexpected_inodes_under_dir_fd(b_fd, files_map, allow_install_marker=allow_install_marker, allow_unverified_marker=allow_unverified_marker, include_src_prefix=same_root, allow_pycache=allow_pycache)
+                if not same_root:
+                    src_allowed = {k[4:] for k in files_map.keys() if k.startswith("src/kintsugi/")}
+                    if src_allowed:
+                        src_sub_fd = _open_relative_dir_fd_nofollow(s_fd, ("src",))
+                        try:
+                            for e_src in _scan_unexpected_inodes_under_dir_fd(src_sub_fd, files_map, allowed_files=src_allowed, allow_pycache=allow_pycache):
+                                pfx, _, rst = e_src.partition(":")
+                                extras.append(f"{pfx}:src/{rst}" if rst else f"src/{e_src}")
+                        finally:
+                            os.close(src_sub_fd)
                 if extras:
-                    raise ValueError(f"MANIFEST_UNEXPECTED_EXTRA_FILES: {', '.join(extras[:8])}")
+                    raise ValueError(f"MANIFEST_UNEXPECTED_EXTRA_FILES: {', '.join(sorted(extras)[:8])}")
 
             return {
-                "ok": True,
-                "status": "PASS_MANIFEST_VERIFIED",
-                "schema": MANIFEST_SCHEMA,
-                "version": str(doc.get("version", "")),
+                "ok": True, "status": "PASS_MANIFEST_VERIFIED", "schema": MANIFEST_SCHEMA, "version": str(doc.get("version", "")),
                 "cloud_sandbox_edition_version": str(doc.get("cloud_sandbox_edition_version") or doc.get("version", "")),
-                "manifest_sha256": actual_manifest_sha,
-                "files_verified": verified,
-                "capsules_count": actual_capsules,
-                "pitfalls_count": actual_pitfalls,
+                "manifest_sha256": actual_manifest_sha, "files_verified": verified, "capsules_count": actual_capsules, "pitfalls_count": actual_pitfalls,
             }
         finally:
             if owns_s_fd and s_fd is not None:
@@ -1581,24 +1615,21 @@ def verify_manifest_tree(
             if owns_b_fd and b_fd is not None:
                 os.close(b_fd)
 
-    # Non-POSIX fallback (no dir_fd support)
     manifest_path = _ensure_no_symlink_segment_under(bundle_dir, "manifest.json")
     raw_manifest = _read_regular_bytes_nofollow(manifest_path, MAX_MANIFEST_BYTES)
-    actual_manifest_sha, doc, files_map = _parse_and_validate_manifest_bytes(
-        raw_manifest, expected_manifest_sha256=expected_manifest_sha256
-    )
+    actual_manifest_sha, doc, files_map = _parse_and_validate_manifest_bytes(raw_manifest, expected_manifest_sha256=expected_manifest_sha256)
+    _assert_no_symlink_local_src_path(bundle_dir)
 
     resolved_src_root = src_root
     if resolved_src_root is None:
-        if (bundle_dir / "src" / "kintsugi").is_dir() and not (bundle_dir / "src").is_symlink():
+        if (bundle_dir / "src" / "kintsugi").is_dir():
             resolved_src_root = bundle_dir
-        elif (bundle_dir.parent / "src" / "kintsugi").is_dir() and not (bundle_dir.parent / "src").is_symlink():
+        elif (bundle_dir.parent / "src" / "kintsugi").is_dir() and not (bundle_dir.parent / "src").is_symlink() and not (bundle_dir.parent / "src" / "kintsugi").is_symlink():
             resolved_src_root = bundle_dir.parent
         else:
             raise FileNotFoundError("KINTSUGI_SRC_DIR_NOT_FOUND")
 
-    verified = 0
-    mismatches = []
+    verified, mismatches = 0, []
     for rel_key, expected_hex in sorted(files_map.items()):
         if not isinstance(rel_key, str) or not isinstance(expected_hex, str) or not HEX64_PATTERN.fullmatch(expected_hex):
             raise ValueError(f"INVALID_MANIFEST_ENTRY: {rel_key!r}")
@@ -1606,8 +1637,7 @@ def verify_manifest_tree(
             raise ValueError(f"UNSAFE_MANIFEST_PATH: {rel_key!r}")
         base_root = resolved_src_root if rel_key.startswith("src/kintsugi/") else bundle_dir
         try:
-            target = _ensure_no_symlink_segment_under(base_root, rel_key)
-            actual_hex = _sha256_file_nofollow(target)
+            actual_hex = _sha256_file_nofollow(_ensure_no_symlink_segment_under(base_root, rel_key))
         except PermissionError:
             raise
         except (FileNotFoundError, OSError, ValueError) as exc:
@@ -1617,38 +1647,32 @@ def verify_manifest_tree(
             mismatches.append(f"HASH_MISMATCH:{rel_key}")
         else:
             verified += 1
-
     if mismatches:
         raise ValueError(f"MANIFEST_HASH_MISMATCH: {'; '.join(mismatches[:8])}")
-
     actual_capsules, actual_pitfalls = _verify_data_counts(bundle_dir, doc)
 
     if reject_extra_files:
         same_root = os.path.realpath(str(resolved_src_root)) == os.path.realpath(str(bundle_dir))
-        if same_root:
-            allowed_files = set(files_map.keys()) | {"manifest.json"}
-        else:
-            allowed_files = {k for k in files_map.keys() if not k.startswith("src/kintsugi/")} | {"manifest.json"}
+        allowed_files = (set(files_map.keys()) if same_root else {k for k in files_map.keys() if not k.startswith("src/kintsugi/")}) | {"manifest.json"}
         if allow_install_marker:
             allowed_files.add(INSTALL_MARKER_FILE)
-        extras = _scan_unexpected_inodes(
-            bundle_dir,
-            allowed_files=allowed_files,
-            allow_pycache=allow_pycache,
-        )
+        if allow_unverified_marker:
+            allowed_files.add(UNVERIFIED_UPDATE_MARKER_FILE)
+        extras = _scan_unexpected_inodes(bundle_dir, allowed_files=allowed_files, allow_pycache=allow_pycache)
+        if not same_root:
+            src_allowed = {k[4:] for k in files_map.keys() if k.startswith("src/kintsugi/")}
+            if src_allowed:
+                src_sub = _ensure_no_symlink_segment_under(resolved_src_root, "src")
+                for e_src in _scan_unexpected_inodes(src_sub, allowed_files=src_allowed, allow_pycache=allow_pycache):
+                    pfx, _, rst = e_src.partition(":")
+                    extras.append(f"{pfx}:src/{rst}" if rst else f"src/{e_src}")
         if extras:
-            raise ValueError(f"MANIFEST_UNEXPECTED_EXTRA_FILES: {', '.join(extras[:8])}")
+            raise ValueError(f"MANIFEST_UNEXPECTED_EXTRA_FILES: {', '.join(sorted(extras)[:8])}")
 
     return {
-        "ok": True,
-        "status": "PASS_MANIFEST_VERIFIED",
-        "schema": MANIFEST_SCHEMA,
-        "version": str(doc.get("version", "")),
+        "ok": True, "status": "PASS_MANIFEST_VERIFIED", "schema": MANIFEST_SCHEMA, "version": str(doc.get("version", "")),
         "cloud_sandbox_edition_version": str(doc.get("cloud_sandbox_edition_version") or doc.get("version", "")),
-        "manifest_sha256": actual_manifest_sha,
-        "files_verified": verified,
-        "capsules_count": actual_capsules,
-        "pitfalls_count": actual_pitfalls,
+        "manifest_sha256": actual_manifest_sha, "files_verified": verified, "capsules_count": actual_capsules, "pitfalls_count": actual_pitfalls,
     }
 
 
@@ -1656,33 +1680,15 @@ def _parse_install_marker_doc(raw_bytes: bytes, dest_abs: Path) -> Dict[str, Any
     try:
         doc = _strict_json_loads(raw_bytes.decode("utf-8"))
     except Exception as exc:
-        raise PermissionError(
-            f"REFUSING_NON_KINTSUGI_NONEMPTY_DEST: {dest_abs} "
-            f"(invalid {INSTALL_MARKER_FILE}: {exc})"
-        ) from exc
+        raise PermissionError(f"REFUSING_NON_KINTSUGI_NONEMPTY_DEST: {dest_abs} (invalid {INSTALL_MARKER_FILE}: {exc})") from exc
     if not isinstance(doc, dict) or doc.get("schema") != "KintsugiSandboxInstallMarker/1":
-        raise PermissionError(
-            f"REFUSING_NON_KINTSUGI_NONEMPTY_DEST: {dest_abs} "
-            f"(destination is non-empty and lacks valid {INSTALL_MARKER_FILE} schema KintsugiSandboxInstallMarker/1)"
-        )
+        raise PermissionError(f"REFUSING_NON_KINTSUGI_NONEMPTY_DEST: {dest_abs} (lacks {INSTALL_MARKER_FILE})")
     return doc
 
 
-def _enforce_pin_continuity(
-    marker_doc: Dict[str, Any],
-    *,
-    expected_manifest_sha256: str,
-    allow_downgrade_to_tofu: bool,
-) -> None:
-    if (
-        marker_doc.get("trust_mode") == "PINNED_MANIFEST_SHA256"
-        and not (expected_manifest_sha256 or "").strip()
-        and not allow_downgrade_to_tofu
-    ):
-        raise PermissionError(
-            "REFUSING_PIN_DOWNGRADE_TO_TOFU: existing install is pinned; "
-            "supply --expected-manifest-sha256 or --allow-unpinned-downgrade"
-        )
+def _enforce_pin_continuity(marker_doc: Dict[str, Any], *, expected_manifest_sha256: str, allow_downgrade_to_tofu: bool) -> None:
+    if marker_doc.get("trust_mode") == "PINNED_MANIFEST_SHA256" and not (expected_manifest_sha256 or "").strip() and not allow_downgrade_to_tofu:
+        raise PermissionError("REFUSING_PIN_DOWNGRADE_TO_TOFU: existing install is pinned; supply --expected-manifest-sha256")
 
 
 def _validate_safe_dest_dir(
@@ -1792,27 +1798,11 @@ def _validate_safe_dest_dir(
                         except (FileNotFoundError, OSError, PermissionError, ValueError):
                             existing_files_map = None
                         if existing_files_map is not None:
-                            unexpected = _scan_unexpected_inodes_under_dir_fd(
-                                dest_fd,
-                                existing_files_map,
-                                allow_install_marker=True,
-                                include_src_prefix=True,
-                                allow_pycache=True,
-                            )
+                            unexpected = _scan_unexpected_inodes_under_dir_fd(dest_fd, existing_files_map, allow_install_marker=True, allow_unverified_marker=True, include_src_prefix=True, allow_pycache=True)
                         else:
-                            unexpected = _scan_unexpected_inodes_under_dir_fd(
-                                dest_fd,
-                                {},
-                                allow_install_marker=True,
-                                include_src_prefix=True,
-                                allowed_files={INSTALL_MARKER_FILE},
-                                allow_pycache=True,
-                            )
+                            unexpected = _scan_unexpected_inodes_under_dir_fd(dest_fd, {}, allow_install_marker=True, allow_unverified_marker=True, include_src_prefix=True, allowed_files={INSTALL_MARKER_FILE, UNVERIFIED_UPDATE_MARKER_FILE}, allow_pycache=True)
                         if unexpected:
-                            raise PermissionError(
-                                f"REFUSING_DEST_WITH_USER_FILES: {dest_abs} contains unexpected entries "
-                                f"outside installed manifest ({', '.join(unexpected[:8])})"
-                            )
+                            raise PermissionError(f"REFUSING_DEST_WITH_USER_FILES: {dest_abs} contains unexpected entries outside installed manifest ({', '.join(unexpected[:8])})")
             finally:
                 os.close(dest_fd)
             return dest_abs
@@ -1876,19 +1866,12 @@ def _validate_safe_dest_dir(
                 manifest_path = _ensure_no_symlink_segment_under(dest_abs, "manifest.json")
                 raw_existing_manifest = _read_regular_bytes_nofollow(manifest_path, MAX_MANIFEST_BYTES)
                 _m_sha, _m_doc, parsed_files_map = _parse_and_validate_manifest_bytes(raw_existing_manifest)
-                allowed_existing = set(parsed_files_map.keys()) | {"manifest.json", INSTALL_MARKER_FILE}
+                allowed_existing = set(parsed_files_map.keys()) | {"manifest.json", INSTALL_MARKER_FILE, UNVERIFIED_UPDATE_MARKER_FILE}
             except (FileNotFoundError, OSError, PermissionError, ValueError):
-                allowed_existing = {INSTALL_MARKER_FILE}
-            unexpected = _scan_unexpected_inodes(
-                dest_abs,
-                allowed_files=allowed_existing,
-                allow_pycache=True,
-            )
+                allowed_existing = {INSTALL_MARKER_FILE, UNVERIFIED_UPDATE_MARKER_FILE}
+            unexpected = _scan_unexpected_inodes(dest_abs, allowed_files=allowed_existing, allow_pycache=True)
             if unexpected:
-                raise PermissionError(
-                    f"REFUSING_DEST_WITH_USER_FILES: {dest_abs} contains unexpected entries "
-                    f"outside installed manifest ({', '.join(unexpected[:8])})"
-                )
+                raise PermissionError(f"REFUSING_DEST_WITH_USER_FILES: {dest_abs} contains unexpected entries outside installed manifest ({', '.join(unexpected[:8])})")
     return dest_abs
 
 
@@ -1963,6 +1946,7 @@ def _atomic_swap_and_verify(
     *,
     expected_manifest_sha256: str = "",
     parent_fd: Optional[int] = None,
+    allow_unverified_marker: bool = False,
 ) -> Dict[str, Any]:
     """Atomically swap `stage_bundle_dir` into `dest_dir` via POSIX `dir_fd`, post-verify, and rollback on failure."""
     dest_abs = Path(os.path.abspath(str(dest_dir)))
@@ -2060,14 +2044,7 @@ def _atomic_swap_and_verify(
                         raise PermissionError(f"REFUSING_NON_DIR_DEST: {dest_abs}")
                     if (post_dest_st.st_dev, post_dest_st.st_ino) != (stage_st.st_dev, stage_st.st_ino):
                         raise PermissionError(f"DEST_CHANGED_DURING_VERIFY: {dest_abs}")
-                    post_manifest = verify_manifest_tree(
-                        dest_abs,
-                        src_root=dest_abs,
-                        expected_manifest_sha256=expected_manifest_sha256,
-                        reject_extra_files=True,
-                        allow_install_marker=True,
-                        bundle_fd=post_dest_fd,
-                    )
+                    post_manifest = verify_manifest_tree(dest_abs, src_root=dest_abs, expected_manifest_sha256=expected_manifest_sha256, reject_extra_files=True, allow_install_marker=True, allow_unverified_marker=allow_unverified_marker, bundle_fd=post_dest_fd)
                     try:
                         after_st = os.lstat(dest_name, dir_fd=pinned_parent_fd)
                     except OSError as exc:
@@ -2139,13 +2116,7 @@ def _atomic_swap_and_verify(
         os.rename(str(stage_bundle_dir), str(dest_abs))
         moved_new = True
         _fsync_dir(dest_abs.parent)
-        post_manifest = verify_manifest_tree(
-            dest_abs,
-            src_root=dest_abs,
-            expected_manifest_sha256=expected_manifest_sha256,
-            reject_extra_files=True,
-            allow_install_marker=True,
-        )
+        post_manifest = verify_manifest_tree(dest_abs, src_root=dest_abs, expected_manifest_sha256=expected_manifest_sha256, reject_extra_files=True, allow_install_marker=True, allow_unverified_marker=allow_unverified_marker)
         verified_ok = True
         return post_manifest
     except BaseException:
@@ -2213,6 +2184,7 @@ def install_or_update(
     require_full_sha: bool = False,
     allow_downgrade_to_tofu: bool = False,
     run_post_stage_smoke: bool = True,
+    unverified_marker_payload: Optional[Dict[str, Any]] = None,
     timeout: int = 30,
 ) -> Dict[str, Any]:
     """Download (or load local `.tar.gz`/`.zip`), verify manifest fail-closed, and atomically install."""
@@ -2341,12 +2313,17 @@ def install_or_update(
             if run_post_stage_smoke:
                 _run_post_stage_smoke_test(stage_dir)
                 smoke_passed = True
+            if unverified_marker_payload is not None:
+                raw_um = (json.dumps(unverified_marker_payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+                _write_new_regular_file(stage_dir / UNVERIFIED_UPDATE_MARKER_FILE, raw_um, mode=0o600)
+                _fsync_dir(stage_dir)
 
             post_manifest = _atomic_swap_and_verify(
                 stage_dir,
                 dest_abs,
                 expected_manifest_sha256=clean_pin,
                 parent_fd=parent_fd,
+                allow_unverified_marker=(unverified_marker_payload is not None),
             )
 
     return {

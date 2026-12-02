@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing or target release tag (e.g. v3.2.0)"
+        description: "Existing or target release tag (e.g. v4.2.0)"
         required: true
-        default: "v3.2.0"
+        default: "v4.2.0"
         type: string
 
 permissions:

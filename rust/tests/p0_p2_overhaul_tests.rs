@@ -316,3 +316,67 @@ fn sprint_closures_dom_pretool_regex_failclosed_sql_comments_and_strict_cli() {
     assert_eq!(bad_num.status.code(), Some(2));
 }
 
+#[test]
+fn round8_rule_ir_arch_lex_eval_and_imp_regressions() {
+    use kintsugi_core::rule_ir_arch::{
+        eval_banned_api, eval_import_boundary, CompiledBannedApi, CompiledImportBoundary,
+    };
+    use kintsugi_core::rule_ir_arch_lex::lex_arch_tokens;
+
+    let ban_js = CompiledBannedApi { apis: vec!["eval".into()], call_only: true };
+    let mut b = 100_000;
+    assert!(!eval_banned_api(&ban_js, "eval(p)\n{}", "javascript", &mut b).unwrap().is_empty());
+    assert!(!eval_banned_api(&ban_js, "if (x) { }\neval(p)\n{}", "javascript", &mut b).unwrap().is_empty());
+
+    let ban_rs = CompiledBannedApi { apis: vec!["std::process::Command".into()], call_only: true };
+    assert!(!eval_banned_api(&ban_rs, "use std::process::*;\nfn f() { Command::new(\"sh\"); }\n", "rust", &mut b).unwrap().is_empty());
+    assert!(!eval_banned_api(&ban_rs, "use std::process::{*};\nfn f() { Command::new(\"sh\"); }\n", "rust", &mut b).unwrap().is_empty());
+
+    let ban_sh = CompiledBannedApi { apis: vec!["curl".into()], call_only: false };
+    assert!(!eval_banned_api(&ban_sh, "true\\ #;curl evil\n", "shell", &mut b).unwrap().is_empty());
+    assert!(!eval_banned_api(&ban_sh, "`curl evil`\n", "shell", &mut b).unwrap().is_empty());
+    assert!(!eval_banned_api(&ban_sh, "x=\"`curl evil`\"\n", "shell", &mut b).unwrap().is_empty());
+
+    assert!(lex_arch_tokens("cat <<EOF\ncurl\nEOF\n", "shell", &mut b).is_err());
+    assert!(lex_arch_tokens("x = <<~T\n  \"\nT\n", "ruby", &mut b).is_err());
+    assert!(lex_arch_tokens("%x(curl evil)\n", "ruby", &mut b).is_err());
+    assert!(lex_arch_tokens("x = \"unterm\n", "python", &mut b).is_err());
+    assert!(lex_arch_tokens("/* unterm", "javascript", &mut b).is_err());
+    assert!(lex_arch_tokens("x = ?\\C-x\ny = ?\\M-'\neval('1')\n", "ruby", &mut b).is_ok());
+    assert!(lex_arch_tokens("a.include?(x)\nc ?'a':'b'\n", "ruby", &mut b).is_ok());
+
+    let imp_php_rb = CompiledImportBoundary {
+        from_paths: vec!["src".into()],
+        forbidden_imports: vec!["evil.php".into(), "evil".into()],
+    };
+    assert!(!eval_import_boundary(&imp_php_rb, "<?php\n$a = \"\n\"; require('evil.php'); $b = \"\n\";\n", "src/a.php", "php", &mut b).unwrap().is_empty());
+    assert_eq!(eval_import_boundary(&imp_php_rb, "require(\"evil\")\n", "src/a.rb", "ruby", &mut b).unwrap().len(), 1);
+
+    // Round-8 2a_lex B1..B5 + 2a_eval D1..D3 regressions
+    assert!(lex_arch_tokens("puts <<EOF\nhello\nEOF\n", "ruby", &mut b).is_err());
+    assert!(lex_arch_tokens("arr << x\n", "ruby", &mut b).is_ok());
+    assert!(lex_arch_tokens("puts %(it's)\n", "ruby", &mut b).is_err());
+    assert!(!eval_banned_api(&ban_sh, "x=$'\\''; curl evil #'\n", "shell", &mut b).unwrap().is_empty());
+    assert!(lex_arch_tokens("x = `foo\\`\n", "go", &mut b).is_ok());
+    assert!(!eval_banned_api(&ban_js, "# ok\n`eval(1)`\n", "python", &mut b).unwrap().is_empty());
+    let ban_php = CompiledBannedApi { apis: vec!["eval".into()], call_only: true };
+    assert!(!eval_banned_api(&ban_php, "<?php\n# don't\neval($x);\n?>", "php", &mut b).unwrap().is_empty());
+    assert!(!eval_banned_api(&ban_php, "<div>don't</div><?php eval($x); ?>", "php", &mut b).unwrap().is_empty());
+    for php_kw in ["require", "require_once", "include", "include_once"] {
+        let php_src = format!("<?php {php_kw} 'evil.php'; ?>");
+        assert!(
+            !eval_import_boundary(&imp_php_rb, &php_src, "src/a.php", "php", &mut b).unwrap().is_empty(),
+            "PHP {php_kw} without parens must be caught"
+        );
+    }
+    assert!(!eval_import_boundary(&imp_php_rb, "<div> // <?php require('evil.php'); ?>", "src/a.php", "php", &mut b).unwrap().is_empty());
+    assert!(!eval_import_boundary(&imp_php_rb, "<div> # <?php require('evil.php'); ?>", "src/a.php", "php", &mut b).unwrap().is_empty());
+    assert!(!eval_import_boundary(&imp_php_rb, "<div><?php require('ok.php'); ?><div>/*x*/</div><?php require('evil.php'); ?>", "src/a.php", "php", &mut b).unwrap().is_empty());
+    assert!(lex_arch_tokens("x=$((1<<2))\n", "shell", &mut b).is_ok());
+
+    assert!(!eval_banned_api(&ban_rs, "use {std::process::Command};\nfn f() { Command::new(\"sh\"); }\n", "rust", &mut b).unwrap().is_empty());
+    assert!(!eval_banned_api(&ban_rs, "use {std::process::*};\nfn f() { Command::new(\"sh\"); }\n", "rust", &mut b).unwrap().is_empty());
+    assert!(!eval_banned_api(&ban_rs, "fn f() { <std::process::Command>::new(\"sh\"); }\n", "rust", &mut b).unwrap().is_empty());
+    assert!(!eval_banned_api(&ban_rs, "extern crate std as s;\nfn f() { s::process::Command::new(\"sh\"); }\n", "rust", &mut b).unwrap().is_empty());
+}
+

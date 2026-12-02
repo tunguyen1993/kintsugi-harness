@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Closed-Loop Self-Learning & Evolution Engine for Kintsugi Harness — Cloud Sandbox Edition (v3.2.0).
+"""Closed-Loop Self-Learning & Evolution Engine for Kintsugi Harness — Cloud Sandbox Edition (v4.2.0).
 
 Enables cloud-sandbox coding agents to learn, verify, persist, export, and import scars fail-closed:
   1. `evolve_learn(...)` — Forges a new pitfall/scar ONLY after passing ALL 5 gates:
@@ -33,22 +33,29 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 BUNDLE_ROOT = Path(__file__).resolve().parent
-if (BUNDLE_ROOT / "src" / "kintsugi").is_dir():
-    _SRC_DIR = BUNDLE_ROOT / "src"
-elif (BUNDLE_ROOT.parent / "src" / "kintsugi").is_dir():
-    _SRC_DIR = BUNDLE_ROOT.parent / "src"
+_l_src, _p_src = BUNDLE_ROOT / "src", BUNDLE_ROOT.parent / "src"
+if _l_src.is_symlink() or (_l_src / "kintsugi").is_symlink() or (_l_src.exists() and not _l_src.is_dir()) or ((_l_src / "kintsugi").exists() and not (_l_src / "kintsugi").is_dir()):
+    raise PermissionError("SYMLINK_OR_INVALID_LOCAL_SRC_REFUSED")
+if (_l_src / "kintsugi").is_dir():
+    _SRC_DIR = _l_src
+elif (_p_src / "kintsugi").is_dir():
+    if _p_src.is_symlink() or (_p_src / "kintsugi").is_symlink() or not _p_src.is_dir():
+        raise PermissionError("SYMLINK_OR_INVALID_PARENT_SRC_REFUSED")
+    _SRC_DIR = _p_src
 else:
-    _SRC_DIR = BUNDLE_ROOT / "src"
+    raise RuntimeError("KINTSUGI_SRC_DIR_NOT_FOUND")
 
-if str(BUNDLE_ROOT) not in sys.path:
-    sys.path.insert(0, str(BUNDLE_ROOT))
-if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(_SRC_DIR))
+for _sp in (str(BUNDLE_ROOT), str(_SRC_DIR)):
+    while _sp in sys.path:
+        sys.path.remove(_sp)
+sys.path.insert(0, str(BUNDLE_ROOT))
+sys.path.insert(1, str(_SRC_DIR))
 os.environ.setdefault("KINTSUGI_DISABLE_NATIVE", "1")
 
 from scanner_sandbox import extract_code_capsule_signals  # noqa: E402
@@ -88,20 +95,13 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 TRIGGER_TOKEN_RE = re.compile(r"^(?:@struct_[a-z0-9_]{2,48}|[a-z][a-z0-9_$]{1,63})$")
 RESERVED_ID_PREFIXES = ("LT-", "CAP-")
 
-ALLOWED_LANGUAGES = frozenset(
-    {"python", "typescript", "javascript", "solidity", "sql", "bash", "markdown", "json", "*"}
-)
+ALLOWED_LANGUAGES = frozenset({"python", "typescript", "javascript", "solidity", "sql", "bash", "markdown", "json", "*"})
 ALLOWED_ROLES = frozenset({"detect_bug", "context_reminder"})
-
-COMMON_STOPWORDS = frozenset(
-    {
-        "def", "class", "return", "import", "from", "self", "cls", "if", "else", "elif",
-        "for", "while", "in", "is", "not", "and", "or", "try", "except", "finally",
-        "with", "as", "pass", "none", "true", "false", "int", "str", "dict", "list",
-        "set", "tuple", "bool", "float", "bytes", "any", "function", "const", "let",
-        "var", "fn", "pub", "async", "await", "new", "this", "value", "data", "item",
-    }
-)
+COMMON_STOPWORDS = frozenset({
+    "def", "class", "return", "import", "from", "self", "cls", "if", "else", "elif", "for", "while", "in", "is", "not", "and", "or",
+    "try", "except", "finally", "with", "as", "pass", "none", "true", "false", "int", "str", "dict", "list", "set", "tuple", "bool",
+    "float", "bytes", "any", "function", "const", "let", "var", "fn", "pub", "async", "await", "new", "this", "value", "data", "item",
+})
 
 _CANARY_CACHE: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
 
@@ -197,7 +197,7 @@ def _is_verified_lang_compatible(
         return True
     if v in declared_langs:
         return True
-    if v == "javascript" and "typescript" in declared_langs:
+    if (v == "javascript" and "typescript" in declared_langs) or (v == "typescript" and "javascript" in declared_langs):
         return True
     return False
 
@@ -242,22 +242,24 @@ def _check_dlp_clean(obj: Any, *, err_code: str = "DLP_BLOCKED_LEARNED_SCAR") ->
         raise ValueError(f"{err_code}: {rule_name} ({len(findings)} finding(s))")
 
 
-def _check_single_line_text(val: Any, field_name: str) -> str:
+_FORBIDDEN_UNI_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs"})
+_ALLOWED_PROOF_KEYS = frozenset({"verdict", "runner", "verified_language", "property_id", "assertions_run", "broken_sha256", "fixed_sha256", "test_sha256", "verified_utc"})
+
+
+def _clean_meta_str(val: Any, field_name: str, max_len: int) -> str:
     if not isinstance(val, str):
         raise ValueError(f"INVALID_{field_name.upper()}: must be string")
     s = val.strip()
-    if not s or len(s) > MAX_DESC_CHARS:
-        raise ValueError(f"INVALID_{field_name.upper()}: length must be 1..{MAX_DESC_CHARS}")
-    if any(ch in s for ch in ("\n", "\r", "\x00")):
-        raise ValueError(f"INVALID_{field_name.upper()}: control characters/newlines forbidden")
+    if not s or len(s) > max_len or any(unicodedata.category(ch) in _FORBIDDEN_UNI_CATS for ch in s):
+        raise ValueError(f"INVALID_{field_name.upper()}: invalid length or forbidden unicode characters")
     return s
 
 
-def _validate_languages_and_role(
-    languages: Sequence[str],
-    role: str,
-    trigger_groups: Sequence[Sequence[str]],
-) -> Tuple[List[str], str]:
+def _check_single_line_text(val: Any, field_name: str) -> str:
+    return _clean_meta_str(val, field_name, MAX_DESC_CHARS)
+
+
+def _validate_languages_and_role(languages: Sequence[str], role: str) -> Tuple[List[str], str]:
     role_norm = (role or "detect_bug").strip().lower()
     if role_norm not in ALLOWED_ROLES:
         raise ValueError(f"INVALID_ROLE: {role!r} (expected one of {sorted(ALLOWED_ROLES)})")
@@ -319,13 +321,15 @@ def _validate_trigger_groups(
 
     # Multi-canary 0% FP verification across all matching benign samples.
     canaries = _load_canary_corpus(canary_path)
+    matched_samples = 0
     for sample in canaries:
         if not _language_matches_sample(languages, sample["language"]):
             continue
+        matched_samples += 1
         if all(any(tok in sample["signals"] for tok in grp) for grp in cleaned):
-            raise ValueError(
-                f"TRIGGER_GROUPS_FIRE_ON_BENIGN_CANARY: {sample['id']} ({sample['language']})"
-            )
+            raise ValueError(f"TRIGGER_GROUPS_FIRE_ON_BENIGN_CANARY: {sample['id']} ({sample['language']})")
+    if matched_samples == 0:
+        raise ValueError(f"NO_CANARY_SAMPLES_FOR_LANGUAGES: {list(languages)}")
     return cleaned
 
 
@@ -370,7 +374,7 @@ def _validate_stored_scar(
         return None
 
     proof = entry.get("truth_gate_proof")
-    if not isinstance(proof, dict) or proof.get("verdict") != "PROMOTE_ELIGIBLE":
+    if not isinstance(proof, dict) or proof.get("verdict") != "PROMOTE_ELIGIBLE" or (set(proof.keys()) - _ALLOWED_PROOF_KEYS):
         return None
     b_sha = proof.get("broken_sha256")
     f_sha = proof.get("fixed_sha256")
@@ -389,18 +393,30 @@ def _validate_stored_scar(
         or v_lang.strip().lower() == "*"
     ):
         return None
+    try:
+        clean_proof: Dict[str, Any] = {
+            "verdict": "PROMOTE_ELIGIBLE", "verified_language": v_lang,
+            "broken_sha256": b_sha, "fixed_sha256": f_sha, "test_sha256": t_sha,
+        }
+        if "runner" in proof:
+            clean_proof["runner"] = _clean_meta_str(proof["runner"], "runner", 64)
+        if "property_id" in proof:
+            clean_proof["property_id"] = _clean_meta_str(proof["property_id"], "property_id", 128)
+        if "verified_utc" in proof:
+            clean_proof["verified_utc"] = _clean_meta_str(proof["verified_utc"], "verified_utc", 64)
+        if "assertions_run" in proof:
+            ar = proof["assertions_run"]
+            if not isinstance(ar, int) or isinstance(ar, bool) or ar < 0:
+                return None
+            clean_proof["assertions_run"] = ar
+    except ValueError:
+        return None
 
     try:
-        langs, role = _validate_languages_and_role(
-            raw_langs, raw_role, entry.get("trigger_groups") or []  # type: ignore[arg-type]
-        )
+        langs, role = _validate_languages_and_role(raw_langs, raw_role)
         if not _is_verified_lang_compatible(v_lang, langs, role=role):
             return None
-        groups = _validate_trigger_groups(
-            entry.get("trigger_groups"),  # type: ignore[arg-type]
-            languages=langs,
-            canary_path=canary_path,
-        )
+        groups = _validate_trigger_groups(entry.get("trigger_groups"), languages=langs, canary_path=canary_path)  # type: ignore[arg-type]
         _check_dlp_clean(entry)
     except (ValueError, OSError, PermissionError):
         return None
@@ -409,51 +425,36 @@ def _validate_stored_scar(
     if not isinstance(rev_sha, str) or not HEX64_RE.fullmatch(rev_sha):
         return None
 
-    core = {
-        "id": sid,
-        "slug": slug,
-        "category": cat,
-        "languages": langs,
-        "role": role,
-        "trigger_groups": groups,
-        "bad_pattern": bad_p,
-        "good_pattern": good_p,
-        "precondition": pre_p,
-        "truth_gate_proof": proof,
-    }
+    core = {"id": sid, "slug": slug, "category": cat, "languages": langs, "role": role, "trigger_groups": groups, "bad_pattern": bad_p, "good_pattern": good_p, "precondition": pre_p, "truth_gate_proof": clean_proof}
     expected_rev_sha = _compute_revision_sha256(core)
     if rev_sha != expected_rev_sha:
         return None
-
     rev_num = entry.get("revision", 1)
     if not isinstance(rev_num, int) or isinstance(rev_num, bool) or rev_num < 1:
         return None
     prev_revs_raw = entry.get("previous_revisions", [])
-    if not isinstance(prev_revs_raw, list) or not all(
-        isinstance(h, str) and HEX64_RE.fullmatch(h) for h in prev_revs_raw
-    ):
+    if not isinstance(prev_revs_raw, list) or not all(isinstance(h, str) and HEX64_RE.fullmatch(h) for h in prev_revs_raw):
         return None
     raw_parent_rev = entry.get("parent_revision_sha256", "")
     if not isinstance(raw_parent_rev, str) or (raw_parent_rev != "" and not HEX64_RE.fullmatch(raw_parent_rev)):
         return None
-
-    clean = dict(entry)
-    clean["id"] = sid
-    clean["slug"] = slug
-    clean["category"] = cat
-    clean["languages"] = langs
-    clean["role"] = role
-    clean["trigger_groups"] = groups
-    clean["bad_pattern"] = bad_p
-    clean["good_pattern"] = good_p
-    clean["precondition"] = pre_p
-    clean["revision"] = rev_num
-    clean["revision_id"] = f"{sid}@r{rev_num}"
-    clean["revision_sha256"] = expected_rev_sha
-    clean["parent_revision_sha256"] = raw_parent_rev
-    clean["previous_revisions"] = list(prev_revs_raw[-MAX_PREVIOUS_REVISIONS:])
-    # Always rebuild compact from validated fields; ignore tampered on-disk compact text.
-    clean["compact"] = _build_compact(sid, slug, cat, bad_p, good_p, pre_p)
+    clean: Dict[str, Any] = {
+        "id": sid, "slug": slug, "category": cat, "languages": langs, "role": role, "trigger_groups": groups,
+        "bad_pattern": bad_p, "good_pattern": good_p, "precondition": pre_p, "compact": _build_compact(sid, slug, cat, bad_p, good_p, pre_p),
+        "revision": rev_num, "revision_id": f"{sid}@r{rev_num}", "revision_sha256": expected_rev_sha,
+        "parent_revision_sha256": raw_parent_rev, "previous_revisions": list(prev_revs_raw[-MAX_PREVIOUS_REVISIONS:]), "truth_gate_proof": dict(clean_proof),
+    }
+    try:
+        if "learned_utc" in entry:
+            clean["learned_utc"] = _clean_meta_str(entry["learned_utc"], "learned_utc", 64)
+        if "kintsugi_version" in entry:
+            clean["kintsugi_version"] = _clean_meta_str(entry["kintsugi_version"], "kintsugi_version", 32)
+    except ValueError:
+        return None
+    if "frozen" in entry:
+        if not isinstance(entry["frozen"], bool):
+            return None
+        clean["frozen"] = entry["frozen"]
     return clean
 
 
@@ -467,7 +468,7 @@ def load_evolution_store(store_path: Path) -> Dict[str, Any]:
     reject_symlink(spath)
     reject_symlink_ancestors(spath.parent)
     if not spath.exists():
-        return {"schema": EVOLUTION_SCHEMA, "version": "3.2.0", "scars": []}
+        return {"schema": EVOLUTION_SCHEMA, "version": "4.2.0", "scars": []}
     raw = read_regular_bytes_secure(spath, max_bytes=MAX_STORE_BYTES)
     if len(raw) == 0:
         raise ValueError("CORRUPT_EMPTY_STORE")
@@ -538,43 +539,38 @@ def evolve_learn(
     role: str = "detect_bug",
     runner: str = "auto",
     timeout_s: int = 15,
-    kintsugi_version: str = "3.2.0",
+    kintsugi_version: str = "4.2.0",
     telemetry_store: Optional[Path] = DEFAULT_TELEMETRY_STORE,
     canary_path: Path = DEFAULT_CANARY_CORPUS,
 ) -> Dict[str, Any]:
     """Verify a candidate scar via trusted internal Truth Gate + Matcher-on-Broken + Multi-Canary + DLP."""
     sid = (scar_id or "").strip().upper()
+    kintsugi_version = _clean_meta_str(kintsugi_version, "kintsugi_version", 32)
     if not ID_RE.fullmatch(sid):
         raise ValueError(f"INVALID_SCAR_ID: {scar_id!r} (expected e.g. CSB-001)")
     if sid.startswith(RESERVED_ID_PREFIXES):
         raise ValueError(f"RESERVED_SCAR_PREFIX: {sid!r} (cannot collide with built-in LT-/CAP- IDs)")
     if sid in _load_frozen_ids_safe(telemetry_store):
         raise ValueError(f"SCAR_ID_ALREADY_FROZEN: {sid!r}")
-
+    spath = Path(store_path)
+    if spath.exists():
+        for raw_pre in load_evolution_store(spath)["scars"]:
+            if not isinstance(raw_pre, dict):
+                raise ValueError("CORRUPT_EXISTING_EVOLUTION_STORE: non-dict entry")
+            if "frozen" in raw_pre and not isinstance(raw_pre["frozen"], bool):
+                raise ValueError("CORRUPT_EXISTING_EVOLUTION_STORE: non-boolean frozen field")
+            if str(raw_pre.get("id", "")).strip().upper() == sid and raw_pre.get("frozen") is True:
+                return {"ok": False, "status": "REFUSED_FROZEN_SCAR", "scar_id": sid}
     sl = (slug or "").strip().lower()
     if not SLUG_RE.fullmatch(sl):
         raise ValueError(f"INVALID_SLUG: {slug!r}")
     cat = (category or "").strip().lower()
     if not CATEGORY_RE.fullmatch(cat):
         raise ValueError(f"INVALID_CATEGORY: {category!r}")
-
-    langs, role_norm = _validate_languages_and_role(languages, role, trigger_groups)
+    langs, role_norm = _validate_languages_and_role(languages, role)
     groups = _validate_trigger_groups(trigger_groups, languages=langs, canary_path=canary_path)
-    bad_p = _check_single_line_text(bad_pattern, "bad_pattern")
-    good_p = _check_single_line_text(good_pattern, "good_pattern")
-    pre_p = _check_single_line_text(precondition, "precondition")
-
-    candidate_fields: Dict[str, Any] = {
-        "id": sid,
-        "slug": sl,
-        "category": cat,
-        "languages": langs,
-        "role": role_norm,
-        "trigger_groups": groups,
-        "bad_pattern": bad_p,
-        "good_pattern": good_p,
-        "precondition": pre_p,
-    }
+    bad_p, good_p, pre_p = _check_single_line_text(bad_pattern, "bad_pattern"), _check_single_line_text(good_pattern, "good_pattern"), _check_single_line_text(precondition, "precondition")
+    candidate_fields: Dict[str, Any] = {"id": sid, "slug": sl, "category": cat, "languages": langs, "role": role_norm, "trigger_groups": groups, "bad_pattern": bad_p, "good_pattern": good_p, "precondition": pre_p}
     _check_dlp_clean(candidate_fields)
 
     b_path = Path(broken_path)
@@ -616,65 +612,53 @@ def evolve_learn(
     if sha256_bytes(fixed_bytes) != f_sha:
         return {"ok": False, "status": "REJECTED_FIXED_FILE_MODIFIED_TOCTOU", "scar_id": sid}
 
-    broken_signals = extract_code_capsule_signals(broken_bytes.decode("utf-8"), lang=verified_lang)[0]
+    try:
+        b_text, f_text = broken_bytes.decode("utf-8"), fixed_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return {"ok": False, "status": "REJECTED_NON_UTF8_ARTIFACT", "scar_id": sid}
+    broken_signals = extract_code_capsule_signals(b_text, lang=verified_lang)[0]
     missed_groups = [grp for grp in groups if not any(tok in broken_signals for tok in grp)]
     if missed_groups:
-        return {
-            "ok": False,
-            "status": "REJECTED_TRIGGERS_MISS_BROKEN_REPRO",
-            "scar_id": sid,
-            "role": role_norm,
-            "verified_language": verified_lang,
-            "missed_groups": missed_groups,
-            "broken_signals_sample": sorted(broken_signals)[:40],
-        }
-
+        return {"ok": False, "status": "REJECTED_TRIGGERS_MISS_BROKEN_REPRO", "scar_id": sid, "role": role_norm, "verified_language": verified_lang, "missed_groups": missed_groups, "broken_signals_sample": sorted(broken_signals)[:40]}
     if role_norm == "detect_bug":
-        fixed_signals = extract_code_capsule_signals(fixed_bytes.decode("utf-8"), lang=verified_lang)[0]
+        fixed_signals = extract_code_capsule_signals(f_text, lang=verified_lang)[0]
         if all(any(tok in fixed_signals for tok in grp) for grp in groups):
-            return {
-                "ok": False,
-                "status": "REJECTED_TRIGGERS_STILL_MATCH_FIXED",
-                "scar_id": sid,
-                "verified_language": verified_lang,
-                "hint": "Tighten trigger_groups to match only the buggy construct, or pass role='context_reminder'",
-                "fixed_signals_sample": sorted(fixed_signals)[:40],
-            }
+            return {"ok": False, "status": "REJECTED_TRIGGERS_STILL_MATCH_FIXED", "scar_id": sid, "verified_language": verified_lang, "hint": "Tighten trigger_groups or pass role='context_reminder'", "fixed_signals_sample": sorted(fixed_signals)[:40]}
 
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        assertions_run = max(1, int(tg.get("fixed_assertions_run") or 1))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"INVALID_TRUTH_GATE_ASSERTIONS_RUN: {exc}") from exc
     truth_gate_proof = {
-        "verdict": "PROMOTE_ELIGIBLE",
-        "runner": str(tg.get("runner") or runner),
-        "verified_language": verified_lang,
-        "property_id": str(tg.get("fixed_property_id") or "ASSERTION"),
-        "assertions_run": int(tg.get("fixed_assertions_run") or 1),
-        "broken_sha256": b_sha,
-        "fixed_sha256": f_sha,
-        "test_sha256": t_sha,
-        "verified_utc": now_utc,
+        "verdict": "PROMOTE_ELIGIBLE", "runner": str(tg.get("runner") or runner), "verified_language": verified_lang,
+        "property_id": str(tg.get("fixed_property_id") or "ASSERTION"), "assertions_run": assertions_run,
+        "broken_sha256": b_sha, "fixed_sha256": f_sha, "test_sha256": t_sha, "verified_utc": now_utc,
     }
-
     core_for_hash = {**candidate_fields, "truth_gate_proof": truth_gate_proof}
-    rev_sha = _compute_revision_sha256(core_for_hash)
-    compact = _build_compact(sid, sl, cat, bad_p, good_p, pre_p)
-
-    spath = Path(store_path)
+    rev_sha, compact = _compute_revision_sha256(core_for_hash), _build_compact(sid, sl, cat, bad_p, good_p, pre_p)
     with file_lock(spath):
+        if sid in _load_frozen_ids_safe(telemetry_store):
+            raise ValueError(f"SCAR_ID_ALREADY_FROZEN: {sid!r}")
         store = load_evolution_store(spath)
         existing_match: Optional[Dict[str, Any]] = None
         others: List[Dict[str, Any]] = []
-        seen_other_ids: Set[str] = set()
-        for s in store["scars"]:
-            if not isinstance(s, dict):
-                continue
-            eid = str(s.get("id", "")).strip().upper()
+        seen_ids: Set[str] = set()
+        for raw_s in store["scars"]:
+            ev = _validate_stored_scar(raw_s, canary_path=canary_path)
+            if ev is None:
+                raise ValueError("CORRUPT_EXISTING_EVOLUTION_STORE: existing scar failed validation")
+            eid = ev["id"]
+            if eid in seen_ids:
+                raise ValueError(f"CORRUPT_EXISTING_EVOLUTION_STORE: duplicate scar id {eid}")
+            seen_ids.add(eid)
             if eid == sid:
-                if existing_match is None:
-                    existing_match = s
-            elif eid and eid not in seen_other_ids:
-                seen_other_ids.add(eid)
-                others.append(s)
+                existing_match = ev
+            else:
+                others.append(ev)
 
+        if existing_match is not None and existing_match.get("frozen"):
+            return {"ok": False, "status": "REFUSED_FROZEN_SCAR", "scar_id": sid}
         if existing_match is None and len(others) >= MAX_ACTIVE_LEARNED_SCARS:
             raise ValueError(f"EVOLUTION_STORE_CAPACITY_REACHED: max {MAX_ACTIVE_LEARNED_SCARS} learned scars")
 
@@ -697,7 +681,7 @@ def evolve_learn(
                 else:
                     if old_sha not in prev_revs:
                         prev_revs.append(old_sha)
-                    prev_revs = prev_revs[-MAX_PREVIOUS_REVISIONS:]
+                    prev_revs = [h for h in prev_revs if h != rev_sha][-MAX_PREVIOUS_REVISIONS:]
                     parent_rev_sha = old_sha
                     rev_num = prev_rev_num + 1
             else:
@@ -718,6 +702,8 @@ def evolve_learn(
             "truth_gate_proof": truth_gate_proof,
         }
         _check_dlp_clean(record)
+        if _validate_stored_scar(record, canary_path=canary_path) is None:
+            raise ValueError("INVALID_LEARNED_SCAR_RECORD")
 
         scars = others + [record]
         scars.sort(key=lambda x: str(x.get("id", "")))
@@ -758,7 +744,7 @@ def evolve_status(
         sid = valid["id"]
         if sid in seen_ids:
             duplicate_count += 1
-            invalid_count += 1
+            invalid_count += 1  # rejected_invalid_count includes duplicates per contract
             continue
         seen_ids.add(sid)
         if sid in frozen or valid.get("frozen"):
@@ -767,44 +753,41 @@ def evolve_status(
             active_ids.append(sid)
 
     return {
-        "ok": True,
-        "schema": EVOLUTION_SCHEMA,
-        "store": str(spath),
+        "ok": True, "schema": EVOLUTION_SCHEMA, "store": str(spath),
         "total_learned": len(active_ids) + len(frozen_learned),
-        "active_learned_count": len(active_ids),
-        "frozen_learned_count": len(frozen_learned),
-        "rejected_invalid_count": invalid_count,
-        "duplicate_id_count": duplicate_count,
-        "active_learned_ids": active_ids,
-        "frozen_learned_ids": frozen_learned,
-        "telemetry_frozen_ids": sorted(frozen),
+        "active_learned_count": len(active_ids), "frozen_learned_count": len(frozen_learned),
+        "rejected_invalid_count": invalid_count, "duplicate_id_count": duplicate_count,
+        "active_learned_ids": active_ids, "frozen_learned_ids": frozen_learned, "telemetry_frozen_ids": sorted(frozen),
     }
 
 
-def _reject_state_file_alias(
-    out_path: Path,
-    store_path: Path,
-    telemetry_store: Optional[Path],
-) -> None:
+def _path_identity(p: Path) -> Tuple[Any, ...]:
+    try:
+        st = os.lstat(str(p))
+        return ("INODE", st.st_dev, st.st_ino)
+    except FileNotFoundError:
+        try:
+            pst = os.lstat(os.path.realpath(str(p.parent)))
+            return ("PAR", pst.st_dev, pst.st_ino, p.name.casefold())
+        except OSError:
+            return ("PATH", os.path.realpath(str(p)).casefold())
+
+
+def _reject_state_file_alias(out_path: Path, store_path: Path, telemetry_store: Optional[Path], canary_path: Path = DEFAULT_CANARY_CORPUS) -> None:
     opath = Path(out_path)
     reject_symlink(opath)
     reject_symlink_ancestors(opath.parent)
-    if opath.name.endswith(".lock"):
+    if opath.name.casefold().endswith(".lock"):
         raise ValueError(f"OUTPUT_ALIASES_STATE_FILE: refusing .lock output path {opath}")
-
-    def _norm(p: Path) -> str:
-        return os.path.realpath(str(p))
-
-    forbidden = {
-        _norm(store_path),
-        _norm(Path(f"{store_path}.lock")),
-        _norm(store_path.parent / "quarantine_scars.json"),
-        _norm(Path(f"{store_path.parent / 'quarantine_scars.json'}.lock")),
-    }
+    b_cf = os.path.realpath(str(BUNDLE_ROOT)).casefold()
+    o_cf = os.path.realpath(str(opath)).casefold()
+    b_id = _path_identity(BUNDLE_ROOT)
+    if o_cf == b_cf or o_cf.startswith(b_cf + os.sep) or _path_identity(opath) == b_id or any(_path_identity(p) == b_id for p in opath.parents):
+        raise ValueError(f"OUTPUT_ALIASES_STATE_FILE: {opath} targets verified bundle tree")
+    targets = [store_path, Path(f"{store_path}.lock"), store_path.parent / "quarantine_scars.json", Path(f"{store_path.parent / 'quarantine_scars.json'}.lock"), DEFAULT_CANARY_CORPUS, canary_path]
     if telemetry_store is not None:
-        forbidden.add(_norm(telemetry_store))
-        forbidden.add(_norm(Path(f"{telemetry_store}.lock")))
-    if _norm(opath) in forbidden:
+        targets.extend([telemetry_store, Path(f"{telemetry_store}.lock")])
+    if _path_identity(opath) in {_path_identity(t) for t in targets}:
         raise ValueError(f"OUTPUT_ALIASES_STATE_FILE: {opath} aliases internal state file")
 
 
@@ -816,10 +799,9 @@ def evolve_export_patch(
     canary_path: Path = DEFAULT_CANARY_CORPUS,
 ) -> Dict[str, Any]:
     """Export active, validated, Truth-Gate-attested, DLP-clean learned scars as a SHA-256 integrity-hashed JSON delta."""
-    spath = Path(store_path)
-    tpath = Path(telemetry_store) if telemetry_store is not None else None
+    spath, tpath = Path(store_path), (Path(telemetry_store) if telemetry_store is not None else None)
     if out_path is not None:
-        _reject_state_file_alias(Path(out_path), spath, tpath)
+        _reject_state_file_alias(Path(out_path), spath, tpath, canary_path=canary_path)
 
     active = load_active_learned_scars(spath, tpath, canary_path=canary_path)
     frozen_ids = sorted(_load_frozen_ids_safe(tpath))
@@ -854,7 +836,7 @@ def _load_quarantine_store(q_path: Path) -> Dict[str, Any]:
     reject_symlink(q_path)
     reject_symlink_ancestors(q_path.parent)
     if not q_path.exists():
-        return {"schema": QUARANTINE_SCHEMA, "version": "3.2.0", "scars": []}
+        return {"schema": QUARANTINE_SCHEMA, "version": "4.2.0", "scars": []}
     raw = read_regular_bytes_secure(q_path, max_bytes=MAX_STORE_BYTES)
     if len(raw) == 0:
         raise ValueError("CORRUPT_EMPTY_QUARANTINE_STORE")
@@ -900,6 +882,8 @@ def evolve_import_patch(
     doc = strict_json_loads(raw.decode("utf-8"))
     if not isinstance(doc, dict) or doc.get("schema") != PATCH_SCHEMA or not isinstance(doc.get("scars"), list):
         raise ValueError(f"INVALID_EVOLUTION_PATCH: expected schema {PATCH_SCHEMA}")
+    if len(doc["scars"]) > MAX_ACTIVE_LEARNED_SCARS:
+        raise ValueError(f"PATCH_EXCEEDS_MAX_SCARS: {len(doc['scars'])} > {MAX_ACTIVE_LEARNED_SCARS}")
 
     claimed_sha = doc.get("patch_sha256")
     if not isinstance(claimed_sha, str) or not HEX64_RE.fullmatch(claimed_sha):
@@ -953,82 +937,93 @@ def evolve_import_patch(
             by_id: Dict[str, Dict[str, Any]] = {}
             for existing in q_doc["scars"]:
                 ev = _validate_stored_scar(existing, canary_path=canary_path)
-                if ev is not None and ev["id"] not in by_id:
-                    by_id[ev["id"]] = ev
+                if ev is None:
+                    raise ValueError("CORRUPT_EXISTING_QUARANTINE_STORE: existing scar failed validation")
+                if ev["id"] in by_id:
+                    raise ValueError(f"CORRUPT_EXISTING_QUARANTINE_STORE: duplicate scar id {ev['id']}")
+                by_id[ev["id"]] = ev
             for cand in accepted:
                 cid = cand["id"]
                 cur = by_id.get(cid)
                 if cur is not None:
+                    if cur.get("frozen"):
+                        skipped_frozen += 1
+                        continue
                     if cur.get("revision_sha256") == cand["revision_sha256"]:
                         already_present += 1
                         continue
-                    if cand["revision_sha256"] in _known_ancestor_revisions(cur):
-                        already_superseded += 1
+                    is_direct_child = cand.get("parent_revision_sha256") == cur.get("revision_sha256") and int(cand.get("revision", 1)) > int(cur.get("revision", 1))
+                    if not is_direct_child:
+                        if cand["revision_sha256"] in _known_ancestor_revisions(cur):
+                            already_superseded += 1
+                        else:
+                            rejected_invalid += 1
                         continue
-                if cur is None and len(by_id) >= MAX_ACTIVE_LEARNED_SCARS:
-                    rejected_invalid += 1
-                    continue
-                by_id[cid] = cand
+                    cur_sha = cur.get("revision_sha256", "")
+                    prev_hist = [h for h in (*cur.get("previous_revisions", []), cur.get("parent_revision_sha256", ""), cur_sha) if isinstance(h, str) and HEX64_RE.fullmatch(h) and h != cand["revision_sha256"]]
+                    merged = dict(cand)
+                    new_rev = max(int(cur.get("revision", 1)) + 1, int(cand.get("revision", 1)))
+                    merged.update({"revision": new_rev, "revision_id": f"{cid}@r{new_rev}", "parent_revision_sha256": cur_sha if isinstance(cur_sha, str) and HEX64_RE.fullmatch(cur_sha) else "", "previous_revisions": prev_hist[-MAX_PREVIOUS_REVISIONS:]})
+                    by_id[cid] = merged
+                else:
+                    if len(by_id) >= MAX_ACTIVE_LEARNED_SCARS:
+                        rejected_invalid += 1
+                        continue
+                    rec_new = dict(cand)
+                    if not expected_patch_sha256:
+                        rec_new["parent_revision_sha256"], rec_new["previous_revisions"] = "", []
+                    by_id[cid] = rec_new
                 imported += 1
             scars_out = sorted(by_id.values(), key=lambda x: x["id"])
-            q_doc["scars"] = scars_out
-            q_doc["updated_utc"] = now_utc
+            q_doc["scars"], q_doc["updated_utc"] = scars_out, now_utc
             atomic_write_json_secure(q_path, q_doc, mode=0o600, max_bytes=MAX_STORE_BYTES)
-        return {
-            "ok": True,
-            "status": "QUARANTINED_EVOLUTION_PATCH",
-            "quarantine_store": str(q_path),
-            "patch_sha256": computed_sha,
-            "imported": imported,
-            "already_present": already_present,
-            "already_superseded": already_superseded,
-            "skipped_frozen": skipped_frozen,
-            "rejected_invalid": rejected_invalid,
-            "total_quarantined": len(scars_out),
-        }
+        return {"ok": True, "status": "QUARANTINED_EVOLUTION_PATCH", "quarantine_store": str(q_path), "patch_sha256": computed_sha, "imported": imported, "already_present": already_present, "already_superseded": already_superseded, "skipped_frozen": skipped_frozen, "rejected_invalid": rejected_invalid, "total_quarantined": len(scars_out)}
 
     with file_lock(spath):
+        all_frozen = all_frozen | _load_frozen_ids_safe(tpath)
         store = load_evolution_store(spath)
         by_id = {}
         for existing in store["scars"]:
             ev = _validate_stored_scar(existing, canary_path=canary_path)
-            if ev is not None and ev["id"] not in by_id:
-                by_id[ev["id"]] = ev
-
+            if ev is None:
+                raise ValueError("CORRUPT_EXISTING_EVOLUTION_STORE: existing scar failed validation")
+            if ev["id"] in by_id:
+                raise ValueError(f"CORRUPT_EXISTING_EVOLUTION_STORE: duplicate scar id {ev['id']}")
+            by_id[ev["id"]] = ev
         for cand in accepted:
             cid = cand["id"]
+            if cid in all_frozen:
+                skipped_frozen += 1
+                continue
             cur = by_id.get(cid)
             if cur is not None:
+                if cur.get("frozen"):
+                    skipped_frozen += 1
+                    continue
                 if cur.get("revision_sha256") == cand["revision_sha256"]:
                     already_present += 1
                     continue
-                if cand["revision_sha256"] in _known_ancestor_revisions(cur):
-                    already_superseded += 1
-                    continue
-                # Preserve revision history when updating to a newer valid revision.
-                prev_hist: List[str] = []
-                for h in (
-                    *cur.get("previous_revisions", []),
-                    cur.get("parent_revision_sha256", ""),
-                    cur.get("revision_sha256", ""),
-                ):
-                    if isinstance(h, str) and HEX64_RE.fullmatch(h) and h not in prev_hist:
-                        prev_hist.append(h)
+                is_direct_child = cand.get("parent_revision_sha256") == cur.get("revision_sha256") and int(cand.get("revision", 1)) > int(cur.get("revision", 1))
+                if not is_direct_child:
+                    if cand["revision_sha256"] in _known_ancestor_revisions(cur):
+                        already_superseded += 1
+                        continue
+                    raise ValueError(f"UNPROVEN_ANCESTRY_OVERWRITE: {cid} parent_revision_sha256 does not match live revision")
+                prev_hist = [h for h in (*cur.get("previous_revisions", []), cur.get("parent_revision_sha256", ""), cur.get("revision_sha256", "")) if isinstance(h, str) and HEX64_RE.fullmatch(h) and h != cand["revision_sha256"]]
                 cur_sha = cur.get("revision_sha256", "")
                 merged = dict(cand)
                 new_rev = max(int(cur.get("revision", 1)) + 1, int(cand.get("revision", 1)))
-                merged["revision"] = new_rev
-                merged["revision_id"] = f"{cid}@r{new_rev}"
-                merged["parent_revision_sha256"] = cur_sha if (isinstance(cur_sha, str) and HEX64_RE.fullmatch(cur_sha)) else ""
-                merged["previous_revisions"] = prev_hist[-MAX_PREVIOUS_REVISIONS:]
+                merged.update({"revision": new_rev, "revision_id": f"{cid}@r{new_rev}", "parent_revision_sha256": cur_sha if isinstance(cur_sha, str) and HEX64_RE.fullmatch(cur_sha) else "", "previous_revisions": prev_hist[-MAX_PREVIOUS_REVISIONS:]})
                 by_id[cid] = merged
-                imported += 1
             else:
                 if len(by_id) >= MAX_ACTIVE_LEARNED_SCARS:
                     rejected_invalid += 1
                     continue
-                by_id[cid] = cand
-                imported += 1
+                rec_new = dict(cand)
+                if not expected_patch_sha256:
+                    rec_new["parent_revision_sha256"], rec_new["previous_revisions"] = "", []
+                by_id[cid] = rec_new
+            imported += 1
 
         scars_out = sorted(by_id.values(), key=lambda x: x["id"])
         if imported > 0 or not spath.exists():

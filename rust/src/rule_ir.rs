@@ -70,6 +70,8 @@ pub enum CompiledPredicate {
     AstPattern(BTreeMap<String, JsonValue>),
     BoundedRegex(BoundedRegex),
     PathPolicy { workspace_root: String },
+    ImportBoundary(crate::rule_ir_arch::CompiledImportBoundary),
+    BannedApi(crate::rule_ir_arch::CompiledBannedApi),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -99,7 +101,7 @@ pub fn normalize_rule_lang(raw: &str) -> &'static str {
         "sh" | "bash" | "zsh" | "shell" => "shell",
         "rs" | "rust" => "rust", "go" | "golang" => "go",
         "md" | "mark" | "markdown" => "markdown",
-        "java" => "java", "php" => "php", "sol" | "solidity" => "solidity",
+        "java" => "java", "php" => "php", "sol" | "solidity" => "solidity", "rb" | "ruby" => "ruby", "yml" | "yaml" => "yaml",
         "*" | "all" | "any" => "*", _ => "other",
     }
 }
@@ -634,6 +636,8 @@ fn validate_rule_ir_subschemas(obj: &BTreeMap<String, JsonValue>, predicate_kind
                     if !matches!(n, "Assign" | "Call") { return Err(format!("Unsupported RuleIR ast_pattern node '{n}'")); }
                 }
             }
+            "import_boundary" => { let _ = crate::rule_ir_arch::compile_import_boundary(m)?; }
+            "banned_api" => { let _ = crate::rule_ir_arch::compile_banned_api(m)?; }
             _ => {}
         }
     }
@@ -701,49 +705,7 @@ fn compile_rule_conditions(obj: &BTreeMap<String, JsonValue>) -> Result<Compiled
     Ok(out)
 }
 
-fn normalize_lexical_segments(raw: &str) -> Option<Vec<String>> {
-    if raw.contains('\0') {
-        return None;
-    }
-    let mut stack: Vec<String> = Vec::new();
-    for seg in raw.replace('\\', "/").split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            stack.pop()?;
-        } else {
-            stack.push(seg.to_string());
-        }
-    }
-    Some(stack)
-}
-
-pub fn path_matches_exclude_patterns(file_path: &str, patterns: &[String]) -> bool {
-    if file_path.is_empty() || patterns.is_empty() {
-        return false;
-    }
-    let Some(f_segs) = normalize_lexical_segments(file_path) else {
-        return false;
-    };
-    if f_segs.is_empty() {
-        return false;
-    }
-    let norm = f_segs.join("/");
-    patterns.iter().any(|pat| {
-        let Some(p_segs) = normalize_lexical_segments(pat) else {
-            return false;
-        };
-        if p_segs.is_empty() {
-            return false;
-        }
-        let p = p_segs.join("/");
-        norm == p
-            || norm.starts_with(&format!("{p}/"))
-            || norm.ends_with(&format!("/{p}"))
-            || norm.contains(&format!("/{p}/"))
-    })
-}
+pub use crate::rule_ir_arch::path_matches_exclude_patterns;
 
 fn clean_code_segment_for_not_regex(line_src: &str, match_hint: &str) -> String {
     let bytes = line_src.as_bytes();
@@ -858,7 +820,7 @@ fn parse_validated_rule_ir_object(
         return Err(format!("Invalid RuleIR rule_id: {rule_id}"));
     }
     let predicate_kind = obj.get("predicate_kind").or_else(|| obj.get("predicate")).and_then(|v| v.as_str()).unwrap_or_default();
-    if !matches!(predicate_kind, "ast_pattern" | "path_policy" | "bounded_regex") {
+    if !matches!(predicate_kind, "ast_pattern" | "path_policy" | "bounded_regex" | "import_boundary" | "banned_api") {
         return Err(format!("Unsupported RuleIR predicate_kind: {predicate_kind}"));
     }
     validate_rule_ir_subschemas(&obj, predicate_kind)?;
@@ -922,6 +884,14 @@ pub fn compile_rule_ir_strict(raw_json: &str) -> Result<CompiledRuleIr, String> 
             CompiledPredicate::PathPolicy { workspace_root: match_obj.get("workspace_root").and_then(|v| v.as_str()).unwrap_or(".").to_string() },
             Vec::new(),
         ),
+        "import_boundary" => (CompiledPredicate::ImportBoundary(crate::rule_ir_arch::compile_import_boundary(match_obj)?), Vec::new()),
+        "banned_api" => {
+            let compiled = crate::rule_ir_arch::compile_banned_api(match_obj)?;
+            let lits = if compiled.apis.len() == 1 {
+                compiled.apis[0].rsplit(['.', ':']).next().filter(|l| l.len() >= 2).map(|l| vec![l.as_bytes().to_vec()]).unwrap_or_default()
+            } else { Vec::new() };
+            (CompiledPredicate::BannedApi(compiled), lits)
+        }
         other => return Err(format!("Unsupported RuleIR predicate_kind: {other}")),
     };
     Ok(CompiledRuleIr { rule_id, severity, languages, reason_code, predicate, conditions, anchor_literals })
@@ -949,7 +919,7 @@ pub fn compile_rule_ir_canonical_json(raw_json: &str) -> Result<String, String> 
         return Err(format!("Invalid RuleIR rule_id: {rule_id}"));
     }
     let predicate_kind = obj.get("predicate_kind").or_else(|| obj.get("predicate")).and_then(|v| v.as_str()).unwrap_or_default().to_string();
-    if !matches!(predicate_kind.as_str(), "ast_pattern" | "path_policy" | "bounded_regex") {
+    if !matches!(predicate_kind.as_str(), "ast_pattern" | "path_policy" | "bounded_regex" | "import_boundary" | "banned_api") {
         return Err(format!("Unsupported RuleIR predicate_kind: {predicate_kind}"));
     }
     validate_rule_ir_subschemas(&obj, &predicate_kind)?;
@@ -977,9 +947,10 @@ pub fn compile_rule_ir_canonical_json(raw_json: &str) -> Result<String, String> 
 impl CompiledRuleIr {
     pub fn compile_rule_ir_strict(raw_json: &str) -> Result<Self, String> { compile_rule_ir_strict(raw_json) }
 
-    pub fn eval_with_policy(
+    pub fn eval_with_policy_and_path(
         &self,
         code_text: &str,
+        file_path: &str,
         lang: &str,
         step_budget: &mut usize,
         path_eval: &dyn PathPolicyEvaluator,
@@ -1016,12 +987,24 @@ impl CompiledRuleIr {
                 let cmd = code_text.trim();
                 if path_eval.is_dangerous_path(cmd) { vec![(1, cmd.chars().take(120).collect())] } else { Vec::new() }
             }
+            CompiledPredicate::ImportBoundary(rule) => crate::rule_ir_arch::eval_import_boundary(rule, code_text, file_path, lang, step_budget)?,
+            CompiledPredicate::BannedApi(rule) => crate::rule_ir_arch::eval_banned_api(rule, code_text, lang, step_budget)?,
         };
         filter_hits_with_conditions(&self.conditions, code_text, raw_hits)
     }
 
+    pub fn eval_with_policy(
+        &self, code_text: &str, lang: &str, step_budget: &mut usize, path_eval: &dyn PathPolicyEvaluator,
+    ) -> Result<Vec<(usize, String)>, String> {
+        self.eval_with_policy_and_path(code_text, "", lang, step_budget, path_eval)
+    }
+
+    pub fn eval_compiled_with_path(&self, code_text: &str, file_path: &str, lang: &str, step_budget: &mut usize) -> Result<Vec<(usize, String)>, String> {
+        self.eval_with_policy_and_path(code_text, file_path, lang, step_budget, &NoFsPathPolicy { workspace_root: None })
+    }
+
     pub fn eval_compiled_no_fs(&self, code_text: &str, lang: &str, step_budget: &mut usize) -> Result<Vec<(usize, String)>, String> {
-        self.eval_with_policy(code_text, lang, step_budget, &NoFsPathPolicy { workspace_root: None })
+        self.eval_with_policy_and_path(code_text, "", lang, step_budget, &NoFsPathPolicy { workspace_root: None })
     }
 }
 
@@ -1041,14 +1024,18 @@ fn validate_rule_ir_json_with_mode(raw_json: &str, strict_hash: bool) -> Result<
 }
 
 pub fn evaluate_rule_ir_json(rule_json: &str, code_text: &str, lang: &str) -> Result<String, String> {
-    evaluate_rule_ir_json_with_fs(rule_json, code_text, lang, true)
+    evaluate_rule_ir_json_with_fs_and_path(rule_json, code_text, lang, true, "")
 }
 
 pub fn evaluate_rule_ir_json_no_fs(rule_json: &str, code_text: &str, lang: &str) -> Result<String, String> {
-    evaluate_rule_ir_json_with_fs(rule_json, code_text, lang, false)
+    evaluate_rule_ir_json_with_fs_and_path(rule_json, code_text, lang, false, "")
 }
 
-fn evaluate_rule_ir_json_with_fs(rule_json: &str, code_text: &str, lang: &str, allow_fs: bool) -> Result<String, String> {
+pub fn evaluate_rule_ir_json_with_path(rule_json: &str, code_text: &str, lang: &str, file_path: &str) -> Result<String, String> {
+    evaluate_rule_ir_json_with_fs_and_path(rule_json, code_text, lang, true, file_path)
+}
+
+fn evaluate_rule_ir_json_with_fs_and_path(rule_json: &str, code_text: &str, lang: &str, allow_fs: bool, file_path: &str) -> Result<String, String> {
     if (code_text.len() as u64) > MAX_SOURCE_FILE_BYTES {
         return Err(format!("RuleIR evaluation code_text exceeds MAX_SOURCE_FILE_BYTES ({MAX_SOURCE_FILE_BYTES})"));
     }
@@ -1063,25 +1050,37 @@ fn evaluate_rule_ir_json_with_fs(rule_json: &str, code_text: &str, lang: &str, a
     let match_obj = obj.get("match").and_then(|v| v.as_object()).ok_or_else(|| "Missing match object".to_string())?;
 
     let conditions = compile_rule_conditions(&obj)?;
-    let raw_hits: Vec<BTreeMap<String, JsonValue>> = match predicate_kind {
-        "ast_pattern" if lang.eq_ignore_ascii_case("python") => tokenize_python_subset(code_text)
-            .map(|toks| eval_python_ast_pattern_tokens(match_obj, &toks).into_iter().map(|(_, m)| m).collect())
-            .unwrap_or_default(),
-        "ast_pattern" => Vec::new(),
-        "bounded_regex" => {
-            let rx = BoundedRegex::compile(match_obj.get("regex").and_then(|v| v.as_str()).unwrap_or_default())?;
-            let filtered = filter_hits_with_conditions(&conditions, code_text, rx.try_find_all(code_text)?)?;
-            filtered.into_iter().map(|(ln, snip)| make_hit(ln, &[("snippet", &snip)]).1).collect()
+    let raw_hits: Vec<BTreeMap<String, JsonValue>> = if !file_path.is_empty() && path_matches_exclude_patterns(file_path, &conditions.exclude_paths) {
+        Vec::new()
+    } else {
+        match predicate_kind {
+            "ast_pattern" if lang.eq_ignore_ascii_case("python") => tokenize_python_subset(code_text)
+                .map(|toks| eval_python_ast_pattern_tokens(match_obj, &toks).into_iter().map(|(_, m)| m).collect())
+                .unwrap_or_default(),
+            "ast_pattern" => Vec::new(),
+            "bounded_regex" => {
+                let rx = BoundedRegex::compile(match_obj.get("regex").and_then(|v| v.as_str()).unwrap_or_default())?;
+                filter_hits_with_conditions(&conditions, code_text, rx.try_find_all(code_text)?)?.into_iter().map(|(ln, snip)| make_hit(ln, &[("snippet", &snip)]).1).collect()
+            }
+            "path_policy" => {
+                let cmd = code_text.trim();
+                let ws_pol = WorkspacePathPolicy { workspace_root: Path::new(match_obj.get("workspace_root").and_then(|v| v.as_str()).unwrap_or(".")) };
+                let no_fs_pol = NoFsPathPolicy { workspace_root: None };
+                let eval: &dyn PathPolicyEvaluator = if allow_fs { &ws_pol } else { &no_fs_pol };
+                if eval.is_dangerous_path(cmd) { vec![make_hit(1, &[("target", cmd)]).1] } else { Vec::new() }
+            }
+            "import_boundary" => {
+                let c = crate::rule_ir_arch::compile_import_boundary(match_obj)?;
+                let mut budget = crate::dynamic_rules::MAX_DYNAMIC_STEPS_PER_SCAN;
+                crate::rule_ir_arch::eval_import_boundary(&c, code_text, file_path, lang, &mut budget)?.into_iter().map(|(ln, snip)| make_hit(ln, &[("snippet", &snip)]).1).collect()
+            }
+            "banned_api" => {
+                let c = crate::rule_ir_arch::compile_banned_api(match_obj)?;
+                let mut budget = crate::dynamic_rules::MAX_DYNAMIC_STEPS_PER_SCAN;
+                crate::rule_ir_arch::eval_banned_api(&c, code_text, lang, &mut budget)?.into_iter().map(|(ln, snip)| make_hit(ln, &[("snippet", &snip)]).1).collect()
+            }
+            other => return Err(format!("Unsupported predicate_kind: {other}")),
         }
-        "path_policy" => {
-            let cmd = code_text.trim();
-            let ws_path = Path::new(match_obj.get("workspace_root").and_then(|v| v.as_str()).unwrap_or("."));
-            let no_fs_pol = NoFsPathPolicy { workspace_root: None };
-            let ws_pol = WorkspacePathPolicy { workspace_root: ws_path };
-            let eval: &dyn PathPolicyEvaluator = if allow_fs { &ws_pol } else { &no_fs_pol };
-            if eval.is_dangerous_path(cmd) { vec![make_hit(1, &[("target", cmd)]).1] } else { Vec::new() }
-        }
-        other => return Err(format!("Unsupported predicate_kind: {other}")),
     };
     let hits: Vec<BTreeMap<String, JsonValue>> = if predicate_kind == "bounded_regex" {
         raw_hits

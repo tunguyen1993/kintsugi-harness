@@ -277,6 +277,52 @@ class SkillCompiler:
             "```\n"
         )
 
+    def render_compact_skill_index(self, skill_name: str, description: str, scars: Sequence[GoldenScar]) -> str:
+        """Render compact `<= 6 KB` Agent Skills SKILL.md pointing to CLI gates & `.kintsugi/scars.kml`."""
+        all_tags = sorted({t for s in scars for t in s.tags})[:10]
+        tags_yaml = ", ".join(f'"{t}"' for t in all_tags)
+        kmi_wire = render_kmi_index(scars)
+        lines = [
+            "---",
+            f"name: {skill_name}",
+            f'description: "{description}"',
+            f"tags: [{tags_yaml}]",
+            "---",
+            "",
+            f"# {skill_name} (Compact Gate & `@KMI/1` Index · `{len(scars)}` Scars)",
+            "",
+            "Canonical corpus: `.kintsugi/scars.kml` · Signed policy: `.kintsugi/policy_generation.json`",
+            "",
+            "```bash",
+            "kintsugi scan --staged --fail-on HIGH",
+            "kintsugi verify --workspace . --trust-dir ~/.config/kintsugi/trust -- pytest -q",
+            "kintsugi garden-check --workspace .",
+            "```",
+            "",
+            "## `@KMI/1` Wire Index",
+            "",
+            "```text",
+            kmi_wire.rstrip(),
+            "```",
+            "",
+        ]
+        rendered = "\n".join(lines)
+        if len(rendered.encode("utf-8")) > 5800:
+            header = "\n".join(lines[:15]) + "\n"
+            tail_budget = max(200, 5600 - len(header.encode("utf-8")))
+            wire_lines: List[str] = ["## `@KMI/1` Wire Index", "", "```text"]
+            used = 0
+            for ln in kmi_wire.splitlines():
+                b = len(ln.encode("utf-8")) + 1
+                if used + b > tail_budget:
+                    wire_lines.append(f"... ({len(scars)} total rules; run `kintsugi explain <ID>` or read `.kintsugi/scars.kml`)")
+                    break
+                wire_lines.append(ln)
+                used += b
+            wire_lines.extend(["```", ""])
+            rendered = header + "\n".join(wire_lines)
+        return rendered
+
     def render_skill_markdown(self, skill_name: str, description: str, scars: Sequence[GoldenScar]) -> str:
         """Render an Agent Skills compliant SKILL.md in KML/1 Universal Agent Machine Language."""
         all_tags = sorted({t for s in scars for t in s.tags})[:10]
@@ -352,12 +398,14 @@ class SkillCompiler:
         workspace_root: str | Path,
         *,
         targets: Iterable[str] = ("skills", "claude", "agents", "cursor"),
+        compact_skills: bool = False,
     ) -> List[Path]:
         root = Path(workspace_root)
         target_set = {t.strip().lower() for t in targets}
         if "all" in target_set:
             target_set = {"skills", "claude", "agents", "cursor", "copilot", "windsurf"}
         written: List[Path] = []
+        skill_renderer = self.render_compact_skill_index if (compact_skills or self.compact_kmi) else self.render_skill_markdown
 
         if "skills" in target_set:
             kml_file = root / ".kintsugi" / "scars.kml"
@@ -376,7 +424,7 @@ class SkillCompiler:
             master_skill = root / ".claude" / "skills" / "kintsugi-guardrails" / "SKILL.md"
             master_skill.parent.mkdir(parents=True, exist_ok=True)
             master_skill.write_text(
-                self.render_skill_markdown(
+                skill_renderer(
                     "kintsugi-guardrails",
                     "Self-evolved security, reliability, and correctness guardrails enforced by Kintsugi AST/Regex scanner. Activate before editing code or running shell commands.",
                     self.scars,
@@ -418,7 +466,7 @@ class SkillCompiler:
                 cat_skill = root / ".claude" / "skills" / f"kintsugi-{cat}" / "SKILL.md"
                 cat_skill.parent.mkdir(parents=True, exist_ok=True)
                 cat_skill.write_text(
-                    self.render_skill_markdown(
+                    skill_renderer(
                         f"kintsugi-{cat}",
                         f"Focused {cat} anti-patterns and verified code templates compiled by Kintsugi Harness.",
                         cat_scars,

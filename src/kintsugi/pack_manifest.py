@@ -8,6 +8,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 GATE_ARCHITECTURE_VERSION = "4.0"
 EVOLUTION_ENGINE_VERSION = "4.1"
+VERIFICATION_ENGINE_VERSION = "4.2"
 
 CORE_MODULES: Tuple[str, ...] = (
     "models",
@@ -28,7 +29,9 @@ CORE_MODULES: Tuple[str, ...] = (
     "gate_mcp",
     "scar_verifier",
     "pack_manifest",
+    "software_garden",
     "runtime.action_receipts",
+    "runtime.verification_bundle",
     "runtime.workspace_broker",
     "runtime.safety_block_guard",
 )

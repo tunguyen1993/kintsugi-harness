@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit & security tests for `cloud-sandbox/bootstrap.py`, `cloud-sandbox/evolution_loop.py`, and `cloud-sandbox/kintsugi_sandbox.py` (v3.2.0)."""
+"""Unit & security tests for `cloud-sandbox/bootstrap.py`, `cloud-sandbox/evolution_loop.py`, and `cloud-sandbox/kintsugi_sandbox.py` (v4.2.0)."""
 
 from __future__ import annotations
 
@@ -56,8 +56,8 @@ def _collect_repo_bundle_files(
     files_map = {k: hashlib.sha256(v).hexdigest() for k, v in sorted(entries.items())}
     manifest_doc: Dict[str, Any] = {
         "schema": "KintsugiCloudSandboxManifest/1",
-        "version": "3.2.0",
-        "cloud_sandbox_edition_version": "3.2.0",
+        "version": "4.2.0",
+        "cloud_sandbox_edition_version": "4.2.0",
         "repo": "https://github.com/tunguyen1993/kintsugi-harness",
         "generated_utc": "2026-01-01T00:00:00Z",
         "capsules_count": len(caps_doc["capsules"]),
@@ -121,7 +121,7 @@ def _build_repo_zip(out_path: Path) -> str:
 def _build_flat_standalone_zip(
     out_path: Path,
     *,
-    prefix: str = "kintsugi-cloud-sandbox-v3.2.0",
+    prefix: str = "kintsugi-cloud-sandbox-v4.2.0",
     corrupt_file: str = "",
     extra_members: Sequence[Tuple[str, bytes]] = (),
 ) -> str:
@@ -160,7 +160,7 @@ class TestCloudSandboxSelfUpdateSecurity(unittest.TestCase):
         )
         j_boot = json.loads(p_boot.stdout)
         self.assertEqual(j_boot["layout"], "github_repo")
-        self.assertEqual(j_boot["kintsugi_version"], "3.2.0")
+        self.assertEqual(j_boot["kintsugi_version"], "4.2.0")
         self.assertEqual(j_boot["capsules_loaded"], 9)
         self.assertEqual(j_boot["pitfalls_loaded"], 80)
 
@@ -688,7 +688,7 @@ class TestCloudSandboxSelfUpdateSecurity(unittest.TestCase):
         self.assertIn("MANIFEST_HASH_MISMATCH", str(ctx_ft.exception))
 
         flat_extra = self.tmp / "flat_extra.zip"
-        _build_flat_standalone_zip(flat_extra, extra_members=[("kintsugi-cloud-sandbox-v3.2.0/rogue_extra.py", b"x = 1\n")])
+        _build_flat_standalone_zip(flat_extra, extra_members=[("kintsugi-cloud-sandbox-v4.2.0/rogue_extra.py", b"x = 1\n")])
         with self.assertRaises(ValueError) as ctx_fe:
             self.boot.install_or_update(ref="main", dest=self.tmp / "flat_e", source_archive=flat_extra)
         self.assertIn("MANIFEST_UNEXPECTED_EXTRA_FILES", str(ctx_fe.exception))

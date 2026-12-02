@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Universal Truth Gate for Kintsugi Harness — Cloud Sandbox Edition (v3.2.0).
+"""Universal Truth Gate for Kintsugi Harness — Cloud Sandbox Edition (v4.2.0).
 
 Fail-closed runtime verification gates using Python 3.9+ stdlib ONLY:
   1. `run_builtin_truth_gate(contract_name="all")` — verifies 4 built-in falsifiable contracts
@@ -52,14 +52,13 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     resource = None  # type: ignore[assignment]
 
 BUNDLE_ROOT = Path(__file__).resolve().parent
-_SRC_DIR = (
-    BUNDLE_ROOT / "src"
-    if (BUNDLE_ROOT / "src" / "kintsugi").is_dir()
-    else (BUNDLE_ROOT.parent / "src" if (BUNDLE_ROOT.parent / "src" / "kintsugi").is_dir() else BUNDLE_ROOT / "src")
-)
-for _p in (BUNDLE_ROOT, _SRC_DIR):
-    if _p.is_dir() and str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+_l_src, _p_src = BUNDLE_ROOT / "src", BUNDLE_ROOT.parent / "src"
+if _l_src.is_symlink() or (_l_src / "kintsugi").is_symlink(): raise PermissionError("SYMLINK_LOCAL_SRC_REFUSED")
+if (_p_src / "kintsugi").is_dir() and not (_l_src / "kintsugi").is_dir() and (_p_src.is_symlink() or (_p_src / "kintsugi").is_symlink()): raise PermissionError("SYMLINK_PARENT_SRC_REFUSED")
+_SRC_DIR = _l_src if (_l_src / "kintsugi").is_dir() else (_p_src if (_p_src / "kintsugi").is_dir() else _l_src)
+if str(BUNDLE_ROOT) in sys.path: sys.path.remove(str(BUNDLE_ROOT))
+sys.path.insert(0, str(BUNDLE_ROOT))
+if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path: sys.path.insert(1, str(_SRC_DIR))
 os.environ.setdefault("KINTSUGI_DISABLE_NATIVE", "1")
 
 from security_io import (  # noqa: E402

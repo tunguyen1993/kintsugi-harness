@@ -295,6 +295,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument("--workspace", default=".", help="Target repository root")
     p_comp.add_argument("--ledger", default=".kintsugi/scars.json", help="Path to scars.json")
     p_comp.add_argument("--compact", action="store_true", help="Emit ultra-low-token KMI/1 wire index (>93%% token savings)")
+    p_comp.add_argument("--compact-skills", action="store_true", help="Render compact <=6KB SKILL.md indexes instead of verbose bad/good examples")
     p_comp.add_argument(
         "--starter-only",
         action="store_true",
@@ -473,16 +474,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_log.add_argument("--forage-github-harnesses", action="store_true", help="Study high-star GitHub agent harnesses (Claude Code, DeepSeek R1, OpenHands, Aider, Cline)")
     p_log.add_argument("--wire", action="store_true", help="Output compact @LOGIC/2 symbolic wire summary")
 
-    p_ver = sub.add_parser(
-        "verify",
-        help="Proof-Carrying Change & Signed Compliance Verifier (@PROOF_DAG/1 + @ZK_AST_DIFF/1 + SOC2/ISO27001/EU-AI-Act .kintsugi/audit.proof)",
-    )
-    p_ver.add_argument("--target", default=None, help="Optional Python file path to verify and bind into the compliance proof bundle")
-    p_ver.add_argument("--export-audit", default=None, help="Optional path to export signed .kintsugi/audit.proof JSON bundle")
-    p_ver.add_argument("--verify-proof", default=None, help="Path to an existing .kintsugi/audit.proof bundle to verify cryptographically")
-    p_ver.add_argument("--zk-diff", action="store_true", help="Emit only the Zero-Knowledge AST Structural Proof (@ZK_AST_DIFF/1)")
-    p_ver.add_argument("--wire", action="store_true", help="Output compact @PROOF_DAG/1 symbolic wire header")
-
     p_evl = sub.add_parser(
         "eval",
         help="Open Reproducible Autonomous Engineering Benchmark & Deterministic Replay Suite (@EVAL_SUITE/1)",
@@ -606,78 +597,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dlp.add_argument("--remote-name", default=None, help="Git remote name forwarded from pre-push hook ($1)")
     p_dlp.add_argument("--json", action="store_true", help="Output JSON report")
 
-    # gate (Kintsugi v4.0 Unified Gate: hook, mcp proxy, workspace write broker, boundary check)
-    p_gate = sub.add_parser("gate", help="Kintsugi v4.0 runtime gate (hook | mcp | write | boundary-check)")
-    gate_sub = p_gate.add_subparsers(dest="gate_action", required=True)
-    p_gh = gate_sub.add_parser("hook", help="Evaluate PreToolUse JSON on stdin (host-prompt-safe)")
-    p_gh.add_argument("--ledger", default=".kintsugi/scars.json", help="Path to scars.json")
-    p_gh.add_argument("--block-on", choices=["CRITICAL", "HIGH", "MEDIUM", "LOW"], default="HIGH")
-    p_gh.add_argument("--workspace", default=None, help="Trusted workspace root")
+    # Kintsugi v4.0/v4.1/v4.2 parsers (extracted to cli_v4.py)
+    from kintsugi.cli_v4 import register_v4_parsers
 
-    p_gm = gate_sub.add_parser("mcp", help="Run JSON-RPC stdio gate proxy wrapping an MCP server command")
-    p_gm.add_argument("--ledger", default=".kintsugi/scars.json", help="Path to scars.json")
-    p_gm.add_argument("--workspace", default=".", help="Trusted workspace root")
-    p_gm.add_argument("--allow-tool", action="append", default=None, help="Allowed MCP tool name (repeatable)")
-    p_gm.add_argument("--deny-tool", action="append", default=None, help="Denied MCP tool name (repeatable)")
-    p_gm.add_argument("--journal", default=None, help="Optional Ed25519 SignedActionReceipt .jsonl output path")
-    p_gm.add_argument("server_cmd", nargs=argparse.REMAINDER, help="Upstream MCP server command (after --)")
-
-    p_gw = gate_sub.add_parser("write", help="Execute a transactional brokered workspace.write")
-    p_gw.add_argument("--op-id", required=True, help="Idempotent operation ID")
-    p_gw.add_argument("--path", required=True, help="Workspace-relative target file path")
-    p_gw.add_argument("--content", default=None, help="UTF-8 content to stage and commit")
-    p_gw.add_argument("--input-file", default=None, help="Path to file containing candidate bytes")
-    p_gw.add_argument("--workspace", default=".", help="Workspace root directory")
-    p_gw.add_argument("--allow-prefix", action="append", default=None, help="Allowed relative write prefix")
-    p_gw.add_argument("--journal", default=".kintsugi/action_receipts.jsonl", help="Receipt journal path")
-    p_gw.add_argument("--ledger", default=".kintsugi/scars.json", help="Path to scars.json")
-    p_gw.add_argument("--advisory", action="store_true", help="Mark enforcement_mode='advisory' if direct shell write is not revoked")
-
-    gate_sub.add_parser("boundary-check", help="Verify Kintsugi v4.0 Core vs Ecosystem pack import boundary & LOC budget")
-
-    # verify-receipts
-    p_vr = sub.add_parser("verify-receipts", help="Offline verify Ed25519 SignedActionReceipt chain and optionally export in-toto Statement v1")
-    p_vr.add_argument("journal", help="Path to action_receipts.jsonl")
-    p_vr.add_argument("--public-key-hex", default=None, help="Trusted 64-hex Ed25519 public key")
-    p_vr.add_argument("--export-intoto", default=None, help="Output file path for in-toto Statement v1 JSON")
-    p_vr.add_argument("--subject-name", default="workspace", help="in-toto subject name")
-    p_vr.add_argument("--subject-sha256", default=None, help="in-toto subject sha256 digest")
-
-    # replay
-    p_rp = sub.add_parser("replay", help="Deterministically replay captured gate decisions offline with zero side effects")
-    p_rp.add_argument("journal", help="Path to action_receipts.jsonl")
-    p_rp.add_argument("--ledger", default=".kintsugi/scars.json", help="Candidate scars.json policy path")
-    p_rp.add_argument("--block-on", choices=["CRITICAL", "HIGH", "MEDIUM", "LOW"], default="HIGH")
-    p_rp.add_argument("--public-key-hex", default=None, help="Trusted 64-hex Ed25519 public key")
-
-    # verify-scars
-    p_vs = sub.add_parser("verify-scars", help="Verify executable fail-before/pass-after scar fixtures & benign holdout FP rate")
-    p_vs.add_argument("--ledger", default=".kintsugi/scars.json", help="Path to scars.json")
-    p_vs.add_argument("--starter-only", action="store_true", help="Verify starter pack scars only")
-
-    # evo (v4.1 closed-loop self-evolution)
-    p_evo = sub.add_parser("evo", help="Kintsugi v4.1 closed-loop self-evolution (run | rollback | status)")
-    evo_sub = p_evo.add_subparsers(dest="evo_action", required=True)
-    p_er = evo_sub.add_parser("run", help="Run 0-LLM closed-loop evolution cycle -> Ed25519 PolicyGeneration/1")
-    p_er.add_argument("--workspace", default=".", help="Workspace root")
-    p_er.add_argument("--trust-dir", default=None, help="Out-of-workspace Ed25519 trust directory")
-    p_er.add_argument("--seed", type=int, default=42, help="Deterministic seed")
-    p_er.add_argument("--journal", default=None, help="Optional SignedActionReceipt journal path")
-    p_er.add_argument("--json", action="store_true", help="Emit raw JSON report")
-
-    p_erb = evo_sub.add_parser("rollback", help="Monotonic rollback (issues gen+1 carrying target generation)")
-    p_erb.add_argument("--to", type=int, required=True, help="Target generation number")
-    p_erb.add_argument("--workspace", default=".", help="Workspace root")
-    p_erb.add_argument("--trust-dir", default=None, help="Out-of-workspace Ed25519 trust directory")
-
-    p_es = evo_sub.add_parser("status", help="Inspect current PolicyGeneration/1 high-water mark and trust root")
-    p_es.add_argument("--workspace", default=".", help="Workspace root")
-    p_es.add_argument("--trust-dir", default=None, help="Out-of-workspace Ed25519 trust directory")
-
-    # bench (Kintsugi-Bench v1.0)
-    p_bn = sub.add_parser("bench", help="Run reproducible 240-scenario Kintsugi-Bench v1.0 (Gen 0 vs Gen 1)")
-    p_bn.add_argument("--seed", type=int, default=42, help="Deterministic benchmark seed")
-    p_bn.add_argument("--json", action="store_true", help="Emit JSON output")
+    register_v4_parsers(sub)
 
     return parser
 
@@ -740,188 +663,10 @@ def _fast_hook_pre_tool_entry(eff_argv: List[str]) -> Optional[int]:
 
 
 def _handle_v4_cli_commands(args: Any) -> Optional[int]:
-    """Handle Kintsugi v4.0 subcommands (`gate`, `verify-receipts`, `replay`, `verify-scars`) cleanly outside `main()`."""
-    cmd = getattr(args, "command", None)
-    if cmd == "gate":
-        act = args.gate_action
-        if act == "boundary-check":
-            from kintsugi.pack_manifest import verify_core_import_boundary
+    """Delegate Kintsugi v4.0/v4.1/v4.2 subcommands to `kintsugi.cli_v4`."""
+    from kintsugi.cli_v4 import handle_v4_cli_commands
 
-            rep = verify_core_import_boundary()
-            print(json.dumps(rep, indent=2, ensure_ascii=False))
-            return 0 if rep["ok"] else 1
-        if act == "hook":
-            from kintsugi.hooks import evaluate_claude_pre_tool_payload
-            from kintsugi.models import Severity as _V4Severity
-
-            ledger = _load_or_seed_ledger(args.ledger)
-            raw_stdin = sys.stdin.read().strip()
-            try:
-                payload = json.loads(raw_stdin) if raw_stdin else {}
-            except Exception:
-                print(
-                    json.dumps(
-                        {
-                            "decision": "deny",
-                            "reason": "FAIL-CLOSED HOOK GUARD: Invalid stdin JSON payload.",
-                            "hookSpecificOutput": {
-                                "hookEventName": "PreToolUse",
-                                "permissionDecision": "deny",
-                                "permissionDecisionReason": "FAIL-CLOSED HOOK GUARD: Invalid stdin JSON payload.",
-                            },
-                        }
-                    )
-                )
-                return 0
-            dec = evaluate_claude_pre_tool_payload(
-                payload,
-                ledger.all(),
-                block_threshold=_V4Severity(args.block_on),
-                trusted_workspace_root=args.workspace,
-            )
-            print(json.dumps(dec))
-            return 0
-        if act == "mcp":
-            from kintsugi.gate_mcp import McpStdioGateProxy
-            from kintsugi.runtime.action_receipts import ActionReceiptJournal
-
-            mcp_cmd = list(args.server_cmd or [])
-            if mcp_cmd and mcp_cmd[0] == "--":
-                mcp_cmd = mcp_cmd[1:]
-            if not mcp_cmd:
-                print("[kintsugi gate mcp] Error: server command required after '--'.", file=sys.stderr)
-                return 2
-            ledger = _load_or_seed_ledger(args.ledger, args.workspace)
-            journal = ActionReceiptJournal(args.journal) if args.journal else None
-            proxy = McpStdioGateProxy(
-                ledger.all(),
-                workspace_root=args.workspace,
-                allowed_tools=args.allow_tool,
-                denied_tools=args.deny_tool,
-                journal=journal,
-            )
-            return proxy.run_stdio_proxy(mcp_cmd, cwd=args.workspace)
-        if act == "write":
-            from kintsugi.runtime.action_receipts import ActionReceiptJournal
-            from kintsugi.runtime.workspace_broker import WorkspaceWriteBroker
-
-            if args.input_file:
-                raw_bytes = Path(args.input_file).read_bytes()
-            elif args.content is not None:
-                raw_bytes = args.content.encode("utf-8")
-            else:
-                print("[kintsugi gate write] Error: --content or --input-file is required.", file=sys.stderr)
-                return 2
-            ws = Path(args.workspace).resolve()
-            ledger = _load_or_seed_ledger(args.ledger, ws)
-            j_path = Path(args.journal) if Path(args.journal).is_absolute() else (ws / args.journal)
-            journal = ActionReceiptJournal(j_path)
-            broker = WorkspaceWriteBroker(
-                ws,
-                allowed_rel_prefixes=tuple(args.allow_prefix or ()),
-                journal=journal,
-                scars=ledger.all(),
-                direct_shell_write_revoked=not bool(args.advisory),
-            )
-            res = broker.stage_and_commit(operation_id=args.op_id, rel_path=args.path, content_bytes=raw_bytes)
-            print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
-            return 0 if res.ok else 1
-
-    if cmd == "verify-receipts":
-        import hashlib
-        from kintsugi.runtime.action_receipts import export_intoto_statement_v1, verify_receipt_chain
-
-        rep = verify_receipt_chain(args.journal, trusted_public_key_hex=args.public_key_hex)
-        if rep.get("ok") and args.export_intoto:
-            subj_sha = args.subject_sha256 or hashlib.sha256(Path(args.journal).read_bytes()).hexdigest()
-            stmt = export_intoto_statement_v1(
-                args.journal,
-                subject_name=args.subject_name,
-                subject_sha256=subj_sha,
-                trusted_public_key_hex=args.public_key_hex,
-            )
-            Path(args.export_intoto).write_text(json.dumps(stmt, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            rep["intoto_exported"] = str(args.export_intoto)
-        print(json.dumps(rep, indent=2, ensure_ascii=False))
-        return 0 if rep.get("ok") else 1
-
-    if cmd == "replay":
-        from kintsugi.models import Severity as _V4Severity
-        from kintsugi.runtime.action_receipts import replay_decision_trace
-
-        ledger = _load_or_seed_ledger(args.ledger)
-        rep = replay_decision_trace(
-            args.journal,
-            ledger.all(),
-            block_threshold=_V4Severity(args.block_on),
-            trusted_public_key_hex=args.public_key_hex,
-        )
-        print(json.dumps(rep, indent=2, ensure_ascii=False))
-        return 0 if rep.get("ok") else 1
-
-    if cmd == "verify-scars":
-        from kintsugi.scar_verifier import verify_scar_fixtures
-        from kintsugi.starter_pack import get_starter_scars
-
-        scars = get_starter_scars() if args.starter_only else _load_or_seed_ledger(args.ledger).all()
-        rep = verify_scar_fixtures(scars)
-        print(json.dumps(rep, indent=2, ensure_ascii=False))
-        return 0 if rep.get("ok") else 1
-
-    if cmd == "evo":
-        import os as _os
-        from kintsugi.evolution.evo_loop import run_evolution_cycle
-        from kintsugi.evolution.fast_crucible import _locate_kintsugi_rs
-        from kintsugi.evolution.policy_generation import PolicyGenerationManager
-
-        kbin = _locate_kintsugi_rs()
-        if kbin is None:
-            print(json.dumps({"ok": False, "error": "KINTSUGI_RS_NOT_FOUND"}))
-            return 2
-        ws = Path(args.workspace).resolve()
-        trust_dir = Path(
-            args.trust_dir
-            or _os.environ.get("KINTSUGI_TRUST_DIR")
-            or (Path.home() / ".config" / "kintsugi" / "trust")
-        )
-        act = args.evo_action
-        if act == "run":
-            rep = run_evolution_cycle(
-                ws,
-                trust_dir,
-                kintsugi_bin=kbin,
-                seed=args.seed,
-                journal_path=Path(args.journal) if args.journal else None,
-            )
-            print(json.dumps(rep, indent=2, ensure_ascii=False))
-            return 0 if rep.get("ok") else 1
-        pm = PolicyGenerationManager(ws, trust_dir, kbin)
-        if act == "rollback":
-            rep = pm.rollback_to(args.to)
-            print(json.dumps(rep, indent=2, ensure_ascii=False))
-            return 0 if rep.get("ok") else 1
-        if act == "status":
-            rep = pm.status()
-            print(json.dumps(rep, indent=2, ensure_ascii=False))
-            return 0 if rep.get("ok") else 1
-
-    if cmd == "bench":
-        import importlib.util as _ilu
-
-        bench_path = Path(__file__).resolve().parent.parent.parent / "benchmarks" / "kintsugi_bench.py"
-        if not bench_path.is_file():
-            print(json.dumps({"ok": False, "error": f"Missing benchmark module: {bench_path}"}))
-            return 2
-        spec = _ilu.spec_from_file_location("kintsugi_bench", bench_path)
-        assert spec is not None and spec.loader is not None
-        mod = _ilu.module_from_spec(spec)
-        sys.modules["kintsugi_bench"] = mod
-        spec.loader.exec_module(mod)
-        rep = mod.run_benchmark(seed=args.seed)
-        print(json.dumps(rep, indent=2, ensure_ascii=False))
-        return 0 if rep.get("ok") else 1
-
-    return None
+    return handle_v4_cli_commands(args, load_or_seed_ledger=_load_or_seed_ledger)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -1256,6 +1001,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         written = SkillCompiler(scars_to_compile, compact_kmi=bool(args.compact)).compile_all(
             args.workspace,
             targets=targets,
+            compact_skills=bool(getattr(args, "compact_skills", False)),
         )
         for p in written:
             print(f"[kintsugi] Compiled -> {p}")
@@ -1668,43 +1414,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             print(json.dumps(rep, indent=2, ensure_ascii=False))
         return 0 if rep.get("ok") else 1
-
-    if args.command == "verify":
-        from kintsugi.compliance import SignedComplianceProofExporter, ZeroKnowledgeASTDiffVerifier
-
-        exporter = SignedComplianceProofExporter()
-        target_code = None
-        if getattr(args, "target", None):
-            target_code = Path(args.target).read_text(encoding="utf-8")
-        if getattr(args, "verify_proof", None):
-            loaded = json.loads(Path(args.verify_proof).read_text(encoding="utf-8"))
-            v_res = exporter.verify_compliance_proof_bundle(loaded, expected_patch_code=target_code)
-            print(json.dumps(v_res, indent=2, ensure_ascii=False))
-            return 0 if v_res.get("ok") else 1
-        if getattr(args, "zk_diff", False):
-            zk_res = ZeroKnowledgeASTDiffVerifier().build_zk_ast_proof(
-                target_code
-                or (
-                    "def authenticate_request(account_id, active_sess, otp_elapsed):\n"
-                    "    verify_mfa(account_id)\n"
-                    "    revoke_session(active_sess)\n"
-                    "    check_otp_window(otp_elapsed)\n"
-                    "    return True\n"
-                )
-            )
-            print(json.dumps(zk_res, indent=2, ensure_ascii=False))
-            return 0 if zk_res.get("ok") else 1
-
-        out_path = Path(args.export_audit) if getattr(args, "export_audit", None) else None
-        bundle = exporter.generate_compliance_proof_bundle(
-            target_code=target_code,
-            output_path=out_path,
-        )
-        if getattr(args, "wire", False):
-            print(bundle["wire"])
-        else:
-            print(json.dumps(bundle, indent=2, ensure_ascii=False))
-        return 0 if bundle.get("ok") else 1
 
     if args.command == "eval":
         from kintsugi.compliance import ReproducibleEvalSuite

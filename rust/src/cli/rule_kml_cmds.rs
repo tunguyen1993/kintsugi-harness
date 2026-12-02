@@ -204,13 +204,14 @@ pub fn run_policy_verify_cmd(args: &[String]) {
 }
 
 pub fn run_rule_ir_eval_cmd(args: &[String]) {
-    let (mut rule_arg, mut code_arg, mut lang) = (None, "-", "python");
+    let (mut rule_arg, mut code_arg, mut lang, mut path_arg) = (None, "-", "python", "");
     let mut cur = ArgCursor::for_subcommand(args);
     while let Some(tok) = cur.next_item() {
         match tok {
             CliToken::Positional(p) => code_arg = p,
             CliToken::Flag("--rule") => rule_arg = Some(cur.require_value("--rule")),
             CliToken::Flag("--lang") => lang = cur.require_value("--lang"),
+            CliToken::Flag("--path") => path_arg = cur.require_value("--path"),
             CliToken::Flag(other) => reject_unknown_flag(other),
         }
     }
@@ -224,14 +225,14 @@ pub fn run_rule_ir_eval_cmd(args: &[String]) {
     #[cfg(feature = "rule-ir")]
     {
         let (rule_raw, code_raw) = (read_source_text(rule_src), read_source_text(code_arg));
-        match kintsugi_core::rule_ir::evaluate_rule_ir_json(&rule_raw, &code_raw, lang) {
+        match kintsugi_core::rule_ir::evaluate_rule_ir_json_with_path(&rule_raw, &code_raw, lang, path_arg) {
             Ok(out) => write_stdout_ln(&out),
             Err(err) => emit_cli_error_json("RULE_IR_INVALID", &err, 1),
         }
     }
     #[cfg(not(feature = "rule-ir"))]
     {
-        let _ = (rule_src, code_arg, lang);
+        let _ = (rule_src, code_arg, lang, path_arg);
         emit_cli_error_json("FEATURE_DISABLED", "Subcommand 'rule-ir-eval' requires Cargo feature 'rule-ir'", 2);
     }
 }

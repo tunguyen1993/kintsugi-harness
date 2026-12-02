@@ -2,6 +2,20 @@
 
 All notable changes to `kintsugi-harness` are documented in this file.
 
+## [4.2.0] - 2026-12-02
+
+### Added & Hardened — Software Garden, Ed25519 `VerificationBundle/1`, Rust `RuleIR` Architectural Engine & 10-Round Security Closures
+- **Software Garden & `cli_v4` (`src/kintsugi/software_garden.py`, `src/kintsugi/cli_v4.py`, `scripts/file_size_ratchet.json`):**
+  - Enforced fail-closed `<= 800`-line ratchets on new files and pinned growth caps with monotonic baseline escalation rejection.
+  - Enforced AST-verified SemVer parity across `pyproject.toml`, `Cargo.toml`, `src/kintsugi/__init__.py`, and `cloud-sandbox/manifest.json` while rejecting `globals()`, `sys.modules`, walrus, and import spoofing.
+  - Enforced Core/Runtime/Evolution import-boundary checks + isolated `python -I` runtime import verification against dynamic/`getattr`/`eval_str`/`ForwardRef`/stdlib private-attribute escapes.
+- **Ed25519 `VerificationBundle/1` (`src/kintsugi/runtime/verification_bundle.py`, `cloud-sandbox/verify_bundle_sandbox.py`):**
+  - Signed verification bundles with out-of-workspace Ed25519 keys, canonical Git index (`v2`/`v3`/`v4`, SHA-1 & SHA-256, `index.skipHash`) hashing, full `.git` control-tree hashing (excluding only `objects/pack` and 2-hex loose fanouts), pre/post `policy_generation_path` binding, build/manifest artifact denylists, root inode identity guards, and non-reaping POSIX wait (`waitid(..., WNOWAIT)` / `kqueue` `KQ_NOTE_EXIT`) before `killpg` to eliminate PID/PGID reuse races.
+- **Pure-`std` Rust `RuleIR` Architectural Engine (`rust/src/rule_ir_arch*.rs`, MSRV `1.75.0`):**
+  - Added budgeted multi-language lexical analyzer (`rule_ir_arch_lex.rs`), import boundary evaluator (`rule_ir_arch_imp.rs`), and alias-aware `banned_api` evaluator (`rule_ir_arch.rs`) across Python, JS/TS, Rust (`use {...}`, `extern crate ... as ...`, `<T>::fn`), Ruby, Shell, Go, and PHP (including HTML-embedded `<?php ... ?>` and paren-less `require`/`include`).
+- **Closed-Loop Evolution & Supply-Chain Integrity (`cloud-sandbox/evolution_loop.py`, `cloud-sandbox/bootstrap.py`):**
+  - Rejected non-boolean `frozen` flags, failed closed on corrupt/duplicate live & quarantine stores (`CORRUPT_EXISTING_EVOLUTION_STORE` / `CORRUPT_EXISTING_QUARANTINE_STORE`), re-checked telemetry freezes under `file_lock`, and enforced strict pinned SHA-256 self-update verification.
+
 ## [Unreleased] - 2026-11-29
 
 ### Added & Hardened — Paranoid Verification Kernel, Fast Deterministic Crucible & Outbound Pre-Push DLP

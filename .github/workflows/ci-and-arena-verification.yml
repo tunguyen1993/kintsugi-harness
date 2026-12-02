@@ -50,6 +50,17 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: pytest -q -s --assert=plain -p no:unraisableexception -p no:threadexception
 
+      - name: Run Software Garden, Anti-Pattern Scan, DLP, Crucible & Kintsugi-Bench v1.0
+        env:
+          PYTHONPATH: src
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 -m kintsugi scan src --fail-on LOW
+          python3 -m kintsugi pre-push-scan
+          python3 -m kintsugi garden-check --workspace .
+          python3 -O -m kintsugi crucible --require-z3
+          python3 -m kintsugi bench --seed 42
+
       - name: Run 10-Arena 5-Pillar Pareto-Optimal Verification Suite
         run: python3 benchmarks/run_verifiable_arena_cert_suite.py --verify
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static Analysis, Code Masking, Dual-Engine Scanner & Deliverable Auditor (Kintsugi Cloud Sandbox v3.2.0).
+"""Static Analysis, Code Masking, Dual-Engine Scanner & Deliverable Auditor (Kintsugi Cloud Sandbox v4.2.0).
 
 Pure Python 3.9+ stdlib + Kintsugi v3 CRS + unified `security_io` DLP/IO guards.
 Provides:
@@ -28,8 +28,8 @@ from kintsugi.compressor import estimate_tokens
 from kintsugi.scanner import KintsugiScanner
 from kintsugi.starter_pack import get_full_crs_scars
 
-EDITION_NAME = "Kintsugi-v3.2.0-Cloud-Sandbox-Edition"
-KINTSUGI_VERSION = "3.2.0"
+EDITION_NAME = "Kintsugi-v4.2.0-Cloud-Sandbox-Edition"
+KINTSUGI_VERSION = "4.2.0"
 
 MAX_SCAN_FILES = 500
 MAX_SCAN_FILE_BYTES = 2 * 1024 * 1024

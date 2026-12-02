@@ -1,10 +1,10 @@
-# Kintsugi Harness v3.2.0 — Cloud Sandbox Edition (Modular · GitHub Self-Update · Zero-Dependency)
+# Kintsugi Harness v4.2.0 — Cloud Sandbox Edition (Modular · GitHub Self-Update · Zero-Dependency)
 
 Apache-2.0 pure Python 3.9+ standard-library distribution (`0` external packages, no Rust toolchain required) engineered for ephemeral cloud sandboxes and AI coding-agent containers. Fail-closed DLP guarantees zero secrets, zero personal wallets, zero private LAN IPs, zero host paths, and zero PII in public bundles.
 
 ---
 
-## 1. Modular Architecture (`cloud-sandbox/` v3.2.0)
+## 1. Modular Architecture (`cloud-sandbox/` v4.2.0)
 
 | Component | Responsibility |
 | :--- | :--- |
@@ -59,7 +59,7 @@ python3 -B /tmp/k_boot.py --source-archive /mnt/data/kintsugi_v3_cloud_sandbox_e
 
 ---
 
-## 3. Core Agent Workflow (v3.2.0)
+## 3. Core Agent Workflow (v4.2.0)
 
 1. **Zero-Outbound Policy Check:** `tx-guard --payload '<json>'` -> require `PASS_READONLY_0_OUTBOUND`.
 2. **Pincer 1 (Pre-Read JIT Brief):** `brief [file] --task "<summary>" --state-dir /tmp/kintsugi_sandbox_state --mark-included` -> receive `envelope_id` and `< 500`-token compact guidance.

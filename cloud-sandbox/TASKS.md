@@ -1,6 +1,6 @@
-# TASKS.md — ENGINEERING PLAYBOOK & OPERATIONAL RUNBOOK (KINTSUGI CLOUD SANDBOX v3.2.0)
+# TASKS.md — ENGINEERING PLAYBOOK & OPERATIONAL RUNBOOK (KINTSUGI CLOUD SANDBOX v4.2.0)
 
-> **Scope:** General-purpose operational handbook for autonomous coding and auditing agents running `Kintsugi Harness v3.2.0 — Cloud Sandbox Edition` (`9` Capsules · `80` Pitfalls · `16` Canaries · `17/17` Self-Test) inside ephemeral Linux/macOS cloud sandboxes.
+> **Scope:** General-purpose operational handbook for autonomous coding and auditing agents running `Kintsugi Harness v4.2.0 — Cloud Sandbox Edition` (`9` Capsules · `80` Pitfalls · `16` Canaries · `17/17` Self-Test) inside ephemeral Linux/macOS cloud sandboxes.
 > **Fail-Closed DLP Standard:** 100% clean open-source bundle — zero secrets, zero private keys, zero cookies, zero API tokens, zero private RFC-1918 LAN IPs, zero host filesystem paths, and zero PII.
 
 ---
@@ -15,7 +15,7 @@
    - **Require Owner Decision (`NEEDS_OWNER_DECISION`):** unknown signing/transaction actions, KYC flows, or explicit `owner_approval_required=true`.
 3. **Fail-Closed Data Loss Prevention (DLP):** Never request, persist, or emit passwords, seed phrases, private keys, API tokens, cookies, internal transcripts, or user PII.
 
-### Supply-Chain Bootstrap & Self-Update (`bootstrap.py` v3.2.0)
+### Supply-Chain Bootstrap & Self-Update (`bootstrap.py` v4.2.0)
 ```bash
 # Option 1A — Pinned Supply-Chain Install (RECOMMENDED · Verify bootstrap.py SHA-256 BEFORE execution):
 # Obtain <40-hex-commit-sha>, <64-hex-bootstrap-sha256>, and <64-hex-manifest-sha256> out-of-band:
@@ -145,7 +145,7 @@ python3 -B /tmp/kintsugi_sandbox/kintsugi_sandbox.py tx-guard --payload '{
 ### Step 5 — Pincer 2 (`verify-delivery` + `audit-deliverable`) & Final Blind Audit
 Before handoff (and **after every single edit**):
 1. Re-run all relevant automated tests on the final artifact bytes.
-2. Run both v3.2.0 delivery gates (`scan` fails closed with `INCOMPLETE_SCAN` on uninspected binaries unless `--allow-binary` is passed explicitly):
+2. Run both v4.2.0 delivery gates (`scan` fails closed with `INCOMPLETE_SCAN` on uninspected binaries unless `--allow-binary` is passed explicitly):
    ```bash
    python3 -B /tmp/kintsugi_sandbox/kintsugi_sandbox.py verify-delivery <target_path> \
      --envelope-id <envelope_id_from_brief> --state-dir /tmp/kintsugi_sandbox_state [--confirm-included]
@@ -211,7 +211,7 @@ Before handoff (and **after every single edit**):
 | `LT-061` | Locks & cleanup | Use exclusive non-blocking `fcntl.flock` and close resources inside `try...finally`. |
 | `LT-062` | Release hygiene | Block `.env`, `.DS_Store`, `__pycache__`, `.coverage`, PEM/API keys, RFC-1918 LAN IPs, and host user paths. |
 
-### CLI Summary (`bootstrap.py` & `kintsugi_sandbox.py` v3.2.0)
+### CLI Summary (`bootstrap.py` & `kintsugi_sandbox.py` v4.2.0)
 | Operation | Command |
 | :--- | :--- |
 | Pinned install (`PINNED` + self-SHA check) | `python3 -B /tmp/k_boot.py --ref <40-hex> --require-pin --require-full-sha --expected-bootstrap-sha256 <64-hex> --expected-manifest-sha256 <64-hex> --dest /tmp/kintsugi_sandbox` |
