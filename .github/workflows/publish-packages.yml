@@ -39,7 +39,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust stable toolchain (pinned)
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@ffb70974aadf9bb2e2412b8fd795c1d88e21e57c # stable
 
       - name: Verify Rust crate packaging (cargo publish --dry-run)
         env:
@@ -94,7 +94,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust stable toolchain (pinned)
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@ffb70974aadf9bb2e2412b8fd795c1d88e21e57c # stable
 
       - name: Authenticate with crates.io via OIDC Trusted Publishing
         id: crates_auth
