@@ -42,7 +42,7 @@ from kintsugi.evolution.policy_generation import (
     compile_rule_ir_via_rust,
     thompson_prune_rules,
 )
-from kintsugi.evolution.shadow_replay import evaluate_rule_ir_strict
+from kintsugi.evolution.shadow_replay import evaluate_rule_ir_strict, shadow_verify_candidate_rule
 from kintsugi.evolution.signal_miner import (
     mine_from_code_pairs,
     sanitize_code_for_untrusted_proposer,
@@ -631,3 +631,104 @@ def test_p0_p1_audit_closure_regressions(tmp_path: Path) -> None:
     sql_f = tmp_path / "sql_r.json"
     sql_f.write_text(json.dumps(sql_canon), encoding="utf-8")
     assert evaluate_rule_ir_strict(kbin, sql_f, "cursor.execute('SELECT * FROM users WHERE id = %s', (uid,))\n", language="python")["matched"] is False
+
+
+def test_shadow_verify_replays_existing_receipt_journal(tmp_path: Path) -> None:
+    """Regression: shadow_verify_candidate_rule & KintsugiFastLearner must replay existing receipt journals."""
+    kbin = _find_kbin()
+    kp = Ed25519Keypair.from_seed(hashlib.sha256(b"shadow-replay-journal-seed").digest())
+    jp = tmp_path / "existing_receipts.jsonl"
+    journal = ActionReceiptJournal(jp, signer=kp)
+    journal.append(
+        operation_id="evo-gen-0001",
+        principal="kintsugi-evo-loop",
+        action_type="policy.generation.publish",
+        tool_name="PolicyGenerationManager",
+        normalized_args_sha256=hashlib.sha256(b"g1").hexdigest(),
+        policy_digest=hashlib.sha256(b"g1").hexdigest(),
+        enforcement_mode="enforced",
+        sandbox_backend="rust-policy-generation-v1",
+        decision="ALLOW",
+        generation_digest="sha256:" + hashlib.sha256(b"g1").hexdigest(),
+        decision_kind="GENERATION_ACTIVATED",
+    )
+    journal.append(
+        operation_id="op-allow-01",
+        principal="agent",
+        action_type="workspace.write",
+        tool_name="workspace.write",
+        normalized_args_sha256=hashlib.sha256(b"x=1").hexdigest(),
+        policy_digest=hashlib.sha256(b"pol").hexdigest(),
+        enforcement_mode="enforced",
+        sandbox_backend="broker-staging-atomic",
+        decision="ALLOW",
+        replay_input={"file_path": "src/clean.py", "content": "x = 1\n", "language": "python"},
+    )
+
+    draft_ir = {
+        "schema": "RuleIR/1",
+        "rule_id": "EVO-REPLAY-01",
+        "languages": ["python"],
+        "severity": "HIGH",
+        "predicate_kind": "bounded_regex",
+        "match": {"regex": r"\bpickle\.loads\s*\("},
+        "conditions": {"inside_string_literal": False},
+        "response": {"decision": "DENY", "reason_code": "UNSAFE_PICKLE", "message": "Avoid pickle.loads()"},
+    }
+    canon_ir, _ = compile_rule_ir_via_rust(kbin, draft_ir)
+    assert canon_ir is not None
+
+    sh_res = shadow_verify_candidate_rule(
+        kbin,
+        canon_ir,
+        broken_code="import pickle\npickle.loads(blob)\n",
+        fixed_code="import json\njson.loads(blob)\n",
+        language="python",
+        journal_path=jp,
+        trusted_receipt_pubkey_hex=kp.public_key_hex,
+    )
+    assert sh_res["ok"] is True
+    assert sh_res["receipt_replay"]["ok"] is True
+    assert sh_res["receipt_replay"].get("skipped") is not True
+    assert sh_res["receipt_replay"]["matched"] == 1
+    assert sh_res["receipt_replay"]["lifecycle_events"] == 1
+
+    # Also verify string journal_path & compiled CRITICAL RuleIR severity work cleanly
+    crit_draft = dict(draft_ir)
+    crit_draft["severity"] = "CRITICAL"
+    crit_ir, _ = compile_rule_ir_via_rust(kbin, crit_draft)
+    assert crit_ir is not None
+    sh_res_str = shadow_verify_candidate_rule(
+        kbin,
+        crit_ir,
+        broken_code="import pickle\npickle.loads(blob)\n",
+        fixed_code="import json\njson.loads(blob)\n",
+        language="python",
+        journal_path=str(jp),  # type: ignore[arg-type]
+        trusted_receipt_pubkey_hex=kp.public_key_hex,
+    )
+    assert sh_res_str["ok"] is True
+    assert sh_res_str["receipt_replay"]["ok"] is True
+
+    # End-to-end promotion via KintsugiFastLearner with an existing journal_path
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    learner = KintsugiFastLearner(
+        kintsugi_bin=kbin,
+        active_rules_dir=tmp_path / "active_rules",
+        quarantine_dir=tmp_path / "quarantine",
+        capsules_json_path=tmp_path / "capsules.json",
+        clean_corpus_paths=[],
+        workspace_root=ws,
+        trust_dir=tmp_path / "trust",
+    )
+    promo = learner.verify_and_promote_rule_ir(
+        "EVO-REPLAY-02",
+        draft_ir,
+        "import pickle\npickle.loads(raw)\n",
+        "import json\njson.loads(raw)\n",
+        lang="python",
+        journal_path=jp,
+        trusted_receipt_pubkey_hex=kp.public_key_hex,
+    )
+    assert promo["status"] == "PROMOTED_ACTIVE"
