@@ -74,6 +74,13 @@ pub fn is_fstring_quote_prefix(bytes: &[u8], q_pos: usize) -> bool {
     bytes[start..q_pos].iter().any(|&c| c == b'f' || c == b'F')
 }
 
+fn mask_char_at(raw: &str, masked_bytes: &mut [u8], pos: usize) -> (char, usize) {
+    let ch = raw[pos..].chars().next().unwrap_or(' ');
+    let len = ch.len_utf8().min(raw.len() - pos);
+    masked_bytes[pos..pos + len].fill(b' ');
+    (ch, len)
+}
+
 pub fn parse_python_file(content: &str) -> PyParsedFile {
     let raw_lines: Vec<&str> = content.lines().collect();
     let mut parsed_lines = Vec::with_capacity(raw_lines.len());
@@ -98,10 +105,10 @@ pub fn parse_python_file(content: &str) -> PyParsedFile {
             if let Some((q, is_f, s_line, ref mut buf)) = triple_state {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
                     masked_bytes[i] = b' ';
-                    masked_bytes[i + 1] = b' ';
-                    buf.push(bytes[i] as char);
-                    buf.push(bytes[i + 1] as char);
-                    i += 2;
+                    let (next_ch, ch_len) = mask_char_at(&raw, &mut masked_bytes, i + 1);
+                    buf.push('\\');
+                    buf.push(next_ch);
+                    i += 1 + ch_len;
                     continue;
                 }
                 if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
@@ -117,15 +124,8 @@ pub fn parse_python_file(content: &str) -> PyParsedFile {
                     i += 3;
                     continue;
                 }
-                masked_bytes[i] = b' ';
-                let next_ch = raw[i..].chars().next().unwrap_or(' ');
+                let (next_ch, ch_len) = mask_char_at(&raw, &mut masked_bytes, i);
                 buf.push(next_ch);
-                let ch_len = next_ch.len_utf8();
-                for k in 1..ch_len {
-                    if i + k < masked_bytes.len() {
-                        masked_bytes[i + k] = b' ';
-                    }
-                }
                 i += ch_len;
                 continue;
             }
@@ -151,15 +151,15 @@ pub fn parse_python_file(content: &str) -> PyParsedFile {
                 while i < bytes.len() {
                     if bytes[i] == b'\\' && i + 1 < bytes.len() {
                         masked_bytes[i] = b' ';
-                        masked_bytes[i + 1] = b' ';
-                        i += 2;
+                        let (_, ch_len) = mask_char_at(&raw, &mut masked_bytes, i + 1);
+                        i += 1 + ch_len;
                         continue;
                     }
                     if bytes[i] == q {
                         break;
                     }
-                    masked_bytes[i] = b' ';
-                    i += 1;
+                    let (_, ch_len) = mask_char_at(&raw, &mut masked_bytes, i);
+                    i += ch_len;
                 }
                 let inner_end = i.min(bytes.len());
                 if i < bytes.len() && bytes[i] == q {
@@ -174,7 +174,8 @@ pub fn parse_python_file(content: &str) -> PyParsedFile {
                 }
                 continue;
             }
-            i += 1;
+            let ch_len = raw[i..].chars().next().map_or(1, char::len_utf8);
+            i += ch_len.min(bytes.len() - i);
         }
 
         if let Some((_, _, _, ref mut buf)) = triple_state {
@@ -592,4 +593,23 @@ pub fn has_sensitive_file_token(expr: &str) -> bool {
                 || tok.ends_with("key")
                 || ["keyfile", "keystore", "manifest", "secret", "credential", "credfile", "token", "attestation", "policy", "registry"].iter().any(|p| tok.starts_with(p)))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_python_file_handles_utf8_backslash_escapes_across_quotes() {
+        let src = "x = \"\"\"\\é \\ế \\🔥\"\"\"\ny = \"\\đ\\🔥\"; z = '\\ế'\n";
+        let parsed = parse_python_file(src);
+        assert_eq!(parsed.lines.len(), 2);
+        assert_eq!(parsed.lines[0].masked.len(), parsed.lines[0].raw.len());
+        assert_eq!(parsed.lines[1].masked.len(), parsed.lines[1].raw.len());
+        assert!(parsed.lines[1].masked.contains("; z ="));
+        assert_eq!(parsed.string_spans.len(), 3);
+        assert_eq!(parsed.string_spans[0].inner, "\\é \\ế \\🔥");
+        assert_eq!(parsed.string_spans[1].inner, "\\đ\\🔥");
+        assert_eq!(parsed.string_spans[2].inner, "\\ế");
+    }
 }

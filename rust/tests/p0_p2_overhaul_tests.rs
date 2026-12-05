@@ -380,3 +380,67 @@ fn round8_rule_ir_arch_lex_eval_and_imp_regressions() {
     assert!(!eval_banned_api(&ban_rs, "extern crate std as s;\nfn f() { s::process::Command::new(\"sh\"); }\n", "rust", &mut b).unwrap().is_empty());
 }
 
+#[test]
+fn python_shadow_utf8_backslash_escape_no_panic_and_preserves_spans() {
+    use kintsugi_core::parsers::python_shadow::parse_python_file;
+
+    // 2-byte ('é'), 3-byte ('ế'), and 4-byte ('🔥') UTF-8 characters after '\' inside triple-quoted strings
+    let triple_src = "doc = \"\"\"\\é \\ế \\🔥\"\"\"\n\
+        s2 = '''\nC:\\đường\\tới\\🔥\n'''\n\
+        def q(cur, x):\n    cur.execute(f\"SELECT * FROM t WHERE k = '{x}'\")\n";
+    let parsed = parse_python_file(triple_src);
+    assert_eq!(parsed.lines[0].masked.len(), parsed.lines[0].raw.len());
+    assert_eq!(parsed.string_spans.len(), 3);
+    assert_eq!(parsed.string_spans[0].inner, "\\é \\ế \\🔥");
+    assert_eq!(parsed.string_spans[1].inner, "\nC:\\đường\\tới\\🔥\n");
+
+    let shadow_hits = scan_arm_c_shadow_text(triple_src, "utf8_doc.py", "python");
+    assert!(
+        shadow_hits.iter().any(|f| f.scar_id == "KC-C02"),
+        "Expected KC-C02 after UTF-8 triple-quoted string, got: {shadow_hits:?}"
+    );
+
+    // Single/double-quoted UTF-8 backslash escape followed by real Arm C sink on the same line
+    let single_line_src = "import subprocess\n\
+        def f(ref):\n    tag = \"\\é\\🔥\"; subprocess.run(['git', 'show', ref])\n";
+    let parsed_single = parse_python_file(single_line_src);
+    assert_eq!(parsed_single.lines[2].masked.len(), parsed_single.lines[2].raw.len());
+    assert!(
+        parsed_single.lines[2].masked.contains("subprocess.run"),
+        "Single-quoted UTF-8 escape must not corrupt masked code: {:?}",
+        parsed_single.lines[2].masked
+    );
+    assert!(
+        scan_arm_c_shadow_text(single_line_src, "single_utf8.py", "python")
+            .iter()
+            .any(|f| f.scar_id == "KC-C01"),
+        "Expected KC-C01 after double-quoted UTF-8 escape on same line"
+    );
+
+    // End-to-end CLI `kintsugi-rs gate` on clean Python file containing '\' + non-ASCII UTF-8 inside docstring
+    let bin = env!("CARGO_BIN_EXE_kintsugi-rs");
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let ws = std::env::temp_dir().join(format!("kintsugi_py_utf8_esc_{uniq}"));
+    fs::create_dir_all(&ws).unwrap();
+    let clean_py = ws.join("clean_utf8_doc.py");
+    fs::write(
+        &clean_py,
+        "def greet() -> str:\n    \"\"\"Path example: C:\\đường\\tới\\🔥\"\"\"\n    return 'ok'\n",
+    )
+    .unwrap();
+
+    let out = Command::new(bin).arg("gate").arg(&clean_py).output().unwrap();
+    let _ = fs::remove_dir_all(&ws);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "kintsugi-rs gate must exit 0 on clean UTF-8 docstring! stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty(), "Clean gate must emit 0 bytes");
+}
+
