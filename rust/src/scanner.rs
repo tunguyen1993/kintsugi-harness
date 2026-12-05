@@ -22,7 +22,7 @@ use crate::policy::load_trusted_policy_files_explicit_sha;
 use crate::rules::{
     builtin::{ALIAS_CALL_RULE_MASK, IDX_KS_013, IDX_KS_014, IDX_KS_019, IDX_KS_029, IDX_KS_S3_03},
     check_ks013_with_lines, check_line_against_rule_lang_with_ctx,
-    check_line_against_rule_with_aliases, contains_bidi_control_at_line,
+    check_line_against_rule_with_aliases_at_line, contains_bidi_control_at_line,
     contains_prompt_injection_text, detect_language, is_fixture_definition_line, line_ignores_rule,
     FileAliasMap, ARM_C_SHADOW_RULES, BUILTIN_RULES,
 };
@@ -273,7 +273,7 @@ pub fn scan_text_with_policy_impl(
             } else if is_py_docstring && !matches!(rule.id, "KS-001" | "KS-009" | "KS-019" | "KS-025" | "KS-S3-01") {
                 false
             } else if (ALIAS_CALL_RULE_MASK & (1u64 << r_idx)) != 0 {
-                check_line_against_rule_with_aliases(rule.id, stitched_call.as_deref().unwrap_or(line), lang, &alias_map)
+                check_line_against_rule_with_aliases_at_line(rule.id, stitched_call.as_deref().unwrap_or(line), lang, &alias_map, idx)
             } else {
                 check_line_against_rule_lang_with_ctx(rule.id, line, trimmed, lang, &mut ws_cache, no_fs)
             };
@@ -1009,5 +1009,66 @@ mod tests {
         let mixed_bad = "def items(bad=[], q: list[str] = Query(default=[])):\n    return bad\n";
         let mut_hits = scan_text(mixed_bad, "api.py", "python", Severity::Medium, None);
         assert!(mut_hits.iter().any(|f| f.scar_id == "KS-004"), "{mut_hits:?}");
+    }
+
+    #[test]
+    fn wf02_multiline_scoped_and_shadowed_alias_resolution() {
+        let py_scoped_multiline = "\
+def parse_cfg(raw):
+    import yaml as ym
+    return ym.load(
+        raw,
+        Loader=ym.Loader,
+    )
+";
+        let hits = scan_text(py_scoped_multiline, "cfg.py", "python", Severity::High, None);
+        assert!(
+            hits.iter().any(|f| f.scar_id == "KS-020" && f.line == 3),
+            "expected KS-020 on multi-line scoped alias call, got: {hits:?}"
+        );
+
+        let py_subprocess_multiline = "\
+def run_job(cmd):
+    import subprocess as sp
+    return sp.run(
+        cmd,
+        shell=True,
+    )
+";
+        let sub_hits = scan_text(py_subprocess_multiline, "runner.py", "python", Severity::High, None);
+        assert!(
+            sub_hits.iter().any(|f| f.scar_id == "KS-002" && f.line == 3),
+            "expected KS-002 on multi-line scoped subprocess alias call, got: {sub_hits:?}"
+        );
+
+        let js_scoped_multiline = "\
+function deploy(branch) {
+  const { execSync: runCmd } = require(\"child_process\");
+  runCmd(
+    `git checkout ${branch}`
+  );
+}
+";
+        let js_hits = scan_text(js_scoped_multiline, "deploy.js", "javascript", Severity::High, None);
+        assert!(
+            js_hits.iter().any(|f| f.scar_id == "KS-028" && f.line == 3),
+            "expected KS-028 on multi-line block-scoped JS alias call, got: {js_hits:?}"
+        );
+
+        let py_shadowed_multiline = "\
+import yaml as ym
+
+def safe_parse(raw):
+    ym = SafeWrapper()
+    return ym.load(
+        raw,
+        Loader=ym.Loader,
+    )
+";
+        let shadow_hits = scan_text(py_shadowed_multiline, "safe.py", "python", Severity::High, None);
+        assert!(
+            !shadow_hits.iter().any(|f| f.scar_id == "KS-020"),
+            "unexpected KS-020 false positive on shadowed multi-line call: {shadow_hits:?}"
+        );
     }
 }
