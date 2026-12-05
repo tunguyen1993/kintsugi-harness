@@ -58,6 +58,11 @@ required-features = ["audit", "rule-ir", "logforge", "sarif"]
 name = "minimal_build"
 path = "rust/tests/minimal_build.rs"
 
+[[test]]
+name = "wf03_regression"
+path = "rust/tests/wf03_regression.rs"
+required-features = ["audit", "rule-ir", "logforge", "sarif"]
+
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
 
