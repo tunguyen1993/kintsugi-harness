@@ -1,0 +1,133 @@
+{
+  "base": "efbf56fc18956806df55ec89d0ca97c43e8e10b4",
+  "suite": "tests/test_v42_software_garden_verify_bundle_and_arch_rules.py",
+  "collected": [
+    "test_software_garden_ratchet_blocks_growth_and_new_bloat",
+    "test_software_garden_version_parity_and_boundaries_detect_drift",
+    "test_software_garden_passes_on_repo"
+  ],
+  "baseline_sha256": "92b8d9e945439f0002bd63f3747f7a02a9c458c19bcd3c91888bda33f5c079c5",
+  "drift_sha256": "a98f5dc58ab868650f2f3a3e9f83b21146af20afaa422c5f485c0257b9621169",
+  "runs": [
+    {
+      "mode": "feedback",
+      "round": 1,
+      "drift": true,
+      "exit": 1,
+      "order": [
+        "test_software_garden_ratchet_blocks_growth_and_new_bloat",
+        "test_software_garden_version_parity_and_boundaries_detect_drift",
+        "test_software_garden_passes_on_repo"
+      ],
+      "failed_ranks": [
+        3
+      ]
+    },
+    {
+      "mode": "feedback",
+      "round": 2,
+      "drift": false,
+      "exit": 0,
+      "order": [
+        "test_software_garden_passes_on_repo",
+        "test_software_garden_ratchet_blocks_growth_and_new_bloat",
+        "test_software_garden_version_parity_and_boundaries_detect_drift"
+      ],
+      "failed_ranks": []
+    },
+    {
+      "mode": "feedback",
+      "round": 3,
+      "drift": true,
+      "exit": 1,
+      "order": [
+        "test_software_garden_passes_on_repo",
+        "test_software_garden_ratchet_blocks_growth_and_new_bloat",
+        "test_software_garden_version_parity_and_boundaries_detect_drift"
+      ],
+      "failed_ranks": [
+        1
+      ]
+    },
+    {
+      "mode": "failed-first",
+      "round": 1,
+      "drift": true,
+      "exit": 1,
+      "order": [
+        "test_software_garden_ratchet_blocks_growth_and_new_bloat",
+        "test_software_garden_version_parity_and_boundaries_detect_drift",
+        "test_software_garden_passes_on_repo"
+      ],
+      "failed_ranks": [
+        3
+      ]
+    },
+    {
+      "mode": "failed-first",
+      "round": 2,
+      "drift": false,
+      "exit": 0,
+      "order": [
+        "test_software_garden_passes_on_repo",
+        "test_software_garden_ratchet_blocks_growth_and_new_bloat",
+        "test_software_garden_version_parity_and_boundaries_detect_drift"
+      ],
+      "failed_ranks": []
+    },
+    {
+      "mode": "failed-first",
+      "round": 3,
+      "drift": true,
+      "exit": 1,
+      "order": [
+        "test_software_garden_ratchet_blocks_growth_and_new_bloat",
+        "test_software_garden_version_parity_and_boundaries_detect_drift",
+        "test_software_garden_passes_on_repo"
+      ],
+      "failed_ranks": [
+        3
+      ]
+    },
+    {
+      "mode": "default",
+      "round": 1,
+      "drift": true,
+      "exit": 1,
+      "order": [
+        "test_software_garden_ratchet_blocks_growth_and_new_bloat",
+        "test_software_garden_version_parity_and_boundaries_detect_drift",
+        "test_software_garden_passes_on_repo"
+      ],
+      "failed_ranks": [
+        3
+      ]
+    },
+    {
+      "mode": "default",
+      "round": 2,
+      "drift": false,
+      "exit": 0,
+      "order": [
+        "test_software_garden_ratchet_blocks_growth_and_new_bloat",
+        "test_software_garden_version_parity_and_boundaries_detect_drift",
+        "test_software_garden_passes_on_repo"
+      ],
+      "failed_ranks": []
+    },
+    {
+      "mode": "default",
+      "round": 3,
+      "drift": true,
+      "exit": 1,
+      "order": [
+        "test_software_garden_ratchet_blocks_growth_and_new_bloat",
+        "test_software_garden_version_parity_and_boundaries_detect_drift",
+        "test_software_garden_passes_on_repo"
+      ],
+      "failed_ranks": [
+        3
+      ]
+    }
+  ]
+}

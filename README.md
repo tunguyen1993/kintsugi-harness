@@ -76,6 +76,10 @@ pip install -e .
 cargo build --release --all-features
 ```
 
+### Learn from recurring test failures
+
+Run `PYTHONPATH=src python3 -m pytest -p kintsugi.pytest_feedback -q` to prioritize recurring failures on later runs. The plugin keeps every collected test and returns to the original order when its ranking gets worse. [See the reproducible comparison with pytest --ff](docs/pytest-feedback.md).
+
 ### Core CLI Commands
 
 ```bash

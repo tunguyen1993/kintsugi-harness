@@ -51,7 +51,7 @@
     "src/kintsugi/evolution/ast_delta_synth.py": "91b10e904358f90f933945dce273116f5ee8f70e2f65aacda552dbb5d8bbf544",
     "src/kintsugi/evolution/contract_ledger.py": "3048e259186a1fa1f4a037ded68408ec857d141b766fea5b66a46a3517f5997f",
     "src/kintsugi/evolution/delivery_telemetry.py": "214c02467857bb401b36913de53561b514fc7d996c960c2c138eeb5525066d87",
-    "src/kintsugi/evolution/evo_loop.py": "f422bec08b3ce8f1608dd7abdce6bf08ad7c8ce18a4fdc76e8ba68fb9833c6f9",
+    "src/kintsugi/evolution/evo_loop.py": "6bed2fb1fc2368baa371d6e5b8f11f5676fdce8e06239312110479c078f24bfd",
     "src/kintsugi/evolution/evolution_v3.py": "3b410d071e605fe0197c839b271956e77fb009c45bb905cbf393283044fe4c77",
     "src/kintsugi/evolution/evolution_v4.py": "c371d69c6fe6bf7e7f04726bebf7207959b2330a2770a019716514172d0d5729",
     "src/kintsugi/evolution/fast_crucible.py": "ad55173ee4466437d69e8909e63dc50912beb1e1401e9d1f1eb3442475d4fdd7",
@@ -85,6 +85,7 @@
     "src/kintsugi/packs.py": "15f473b4543e1ee2043ca4f73eefc2e8702517e7be61861a49e6b9ea6ea3ba16",
     "src/kintsugi/paranoid_core.py": "e5b631b9b2c6ee7e2f9bf50d92a539561c5d673fb4a73fe270023a05e59d9e99",
     "src/kintsugi/process_tree.py": "203747753f4b58e961a382da360589926bf22987a1a23fcccc1873c9b64e7873",
+    "src/kintsugi/pytest_feedback.py": "9fe9e81d1503318cb89c39a833bb5608c28e2a1a7422eb56acf09aa1025f1d3d",
     "src/kintsugi/runtime/__init__.py": "e4327312b89b73b5adb9e84a802277a50ac03acf4d1c9ad78a73cf963f0b9a48",
     "src/kintsugi/runtime/action_receipts.py": "31260e7759d457cb9868bb47032eb01b509d40193cb77688f0e8c31198a3a968",
     "src/kintsugi/runtime/experience_store.py": "59fafb424ee691e1b3a961e593ebcca8b86161f98d7a9852ffa10229eed9dab0",
@@ -131,6 +132,6 @@
   "pitfalls_count": 80,
   "repo": "https://github.com/tunguyen1993/kintsugi-harness",
   "schema": "KintsugiCloudSandboxManifest/1",
-  "total_files": 123,
+  "total_files": 124,
   "version": "4.2.0"
 }

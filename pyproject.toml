@@ -69,4 +69,5 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+# Preserve Python bytecode for callable fingerprint tests, as in CI.
+addopts = "-q --assert=plain"
