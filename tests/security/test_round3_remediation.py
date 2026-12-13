@@ -1,4 +1,4 @@
-"""Independent regression probes for Build #2 Round-3 trust, process, WAL gates."""
+"""PYTEST_DONT_REWRITE — preserve callable bytecode and globals. Independent regression probes for Build #2 Round-3 trust, process, WAL gates."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from kintsugi.capability.schemas import (
     ExecutionStatus, SecurityContext, SecurityProfile, ToolSpec,
@@ -152,6 +153,9 @@ class TestRound3Remediation(unittest.TestCase):
         sys.platform.startswith(("linux", "darwin")),
         "detached process probing requires /proc on Linux or ps -E on macOS",
     )
+    # The callback fingerprints sys. Use interpreter streams and hooks, free of pytest wrappers.
+    @mock.patch.multiple(sys, stdin=sys.__stdin__, stdout=sys.__stdout__, stderr=sys.__stderr__,
+                         excepthook=sys.__excepthook__, unraisablehook=sys.__unraisablehook__)
     def test_detached_callable_child_does_not_survive_timeout(self):
         marker = self.ws / "detached_callable_marker"
         # Only privileged, host-controlled test fixture may use the unsandboxed callable route.

@@ -1,4 +1,4 @@
-"""Comprehensive tests for Working Tool #3 `ToolWire` and `AdapterSynthesizer`."""
+"""PYTEST_DONT_REWRITE — preserve callable bytecode and globals. Comprehensive tests for Working Tool #3 `ToolWire` and `AdapterSynthesizer`."""
 
 from __future__ import annotations
 

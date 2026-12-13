@@ -6,6 +6,22 @@ branding:
   color: "yellow"
 
 inputs:
+  mode:
+    description: "scan (default) or review Python test changes"
+    required: false
+    default: "scan"
+  base:
+    description: "Review base revision, defaults to the pull request base SHA"
+    required: false
+    default: ""
+  head:
+    description: "Review head revision, defaults to the pull request head SHA"
+    required: false
+    default: ""
+  strict:
+    description: "Fail review on changed or weakened tests"
+    required: false
+    default: "false"
   target:
     description: "Directory or file path to scan"
     required: false
@@ -36,6 +52,7 @@ runs:
       run: python -m pip install --no-cache-dir "${{ github.action_path }}"
 
     - name: Run Kintsugi Deterministic Guard
+      if: inputs.mode == 'scan'
       shell: bash
       env:
         INPUT_TARGET: ${{ inputs.target }}
@@ -51,3 +68,24 @@ runs:
         else
           kintsugi scan "$INPUT_TARGET" --ledger "$INPUT_LEDGER" --fail-on "$INPUT_FAIL_ON"
         fi
+
+    - name: Review test changes
+      if: inputs.mode != 'scan'
+      shell: bash
+      env:
+        REVIEW_MODE: ${{ inputs.mode }}
+        REVIEW_BASE: ${{ inputs.base || github.event.pull_request.base.sha || github.event.before }}
+        REVIEW_HEAD: ${{ inputs.head || github.event.pull_request.head.sha || github.sha }}
+        REVIEW_STRICT: ${{ inputs.strict }}
+      run: |
+        if [[ "$REVIEW_MODE" != review || -z "$REVIEW_BASE" || -z "$REVIEW_HEAD" ]]; then
+          echo "::error::Set mode to scan or supply base and head revisions for review"
+          exit 2
+        fi
+        args=(--base "$REVIEW_BASE" --head "$REVIEW_HEAD" --format markdown)
+        case "$REVIEW_STRICT" in
+          true) args+=(--strict) ;;
+          false) ;;
+          *) echo "::error::strict must be true or false"; exit 2 ;;
+        esac
+        kintsugi review "${args[@]}" >> "$GITHUB_STEP_SUMMARY"

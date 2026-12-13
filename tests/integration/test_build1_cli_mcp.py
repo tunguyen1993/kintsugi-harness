@@ -1,4 +1,4 @@
-"""Integration tests for Build #1 CLI, profile-gated MCP, and Demo 1 (Existing Tool Reuse)."""
+"""PYTEST_DONT_REWRITE — preserve callable bytecode and globals. Integration tests for Build #1 CLI, profile-gated MCP, and Demo 1 (Existing Tool Reuse)."""
 
 from __future__ import annotations
 

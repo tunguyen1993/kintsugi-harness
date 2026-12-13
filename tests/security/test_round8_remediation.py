@@ -1,4 +1,4 @@
-"""Independent regression probes for Build #2 Round-8 preflight isolation, MRO/dunder hashing, and hardlinked MAP_SHARED revocation (R7 audit closure)."""
+"""PYTEST_DONT_REWRITE — preserve callable bytecode and globals. Independent regression probes for Build #2 Round-8 preflight isolation, MRO/dunder hashing, and hardlinked MAP_SHARED revocation (R7 audit closure)."""
 
 from __future__ import annotations
 
@@ -351,6 +351,16 @@ class TestRound8Remediation(unittest.TestCase):
                 self.assertEqual(outside_canary.read_bytes()[:17], b"R8_OUTSIDE_SECRET")
         finally:
             mm.close()
+
+    def test_regex_fingerprint_binds_binary_pattern_and_flags(self) -> None:
+        def fingerprint(pattern, flags=0):
+            compiled = re.compile(pattern, flags)
+            return compute_callable_sha256(lambda value: compiled.search(value))
+
+        self.assertEqual(fingerprint(b"\xff"), fingerprint(b"\xff"))
+        self.assertNotEqual(fingerprint(b"\xff"), fingerprint(b"\xfe"))
+        self.assertNotEqual(fingerprint(b"abc"), fingerprint("abc"))
+        self.assertNotEqual(fingerprint(b"abc"), fingerprint(b"abc", re.I))
 
     def test_clean_dataclasses_enums_and_logforge_positive_regression(self) -> None:
         registry = ToolRegistry()

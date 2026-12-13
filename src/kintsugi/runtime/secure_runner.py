@@ -1912,10 +1912,9 @@ def _canonicalize_callable_state(
         if _check_memoryview_backing_error(obj) == "CALLABLE_SHARED_MMAP_FORBIDDEN":
             return {"__t__": "mmap_forbidden"}
         try:
-            _mv_alive = obj.obj
+            _ = obj.obj
         except ValueError:
             return {"__t__": "memoryview_released"}
-        _ = _mv_alive
         raw = bytes(obj)
         return {"__t__": "memoryview", "sha256": hashlib.sha256(raw).hexdigest(), "len": len(raw)}
     if obj_t is Decimal:
@@ -1923,7 +1922,8 @@ def _canonicalize_callable_state(
     if _is_type_in(obj_t, (PurePath, PurePosixPath, PureWindowsPath, Path, PosixPath, WindowsPath)):
         return {"__t__": "path", "v": str(obj)}
     if obj_t is re.Pattern:
-        return {"__t__": "re.Pattern", "pattern": obj.pattern, "flags": int(obj.flags)}
+        pattern = {"bytes_sha256": hashlib.sha256(obj.pattern).hexdigest()} if _has_base_in_mro(type(obj.pattern), bytes) else obj.pattern
+        return {"__t__": "re.Pattern", "pattern": pattern, "flags": int(obj.flags)}
     if obj_t is mmap.mmap or _has_base_in_mro(obj_t, mmap.mmap):
         return {"__t__": "mmap_forbidden"}
     if _FFI_FORBIDDEN_TYPES and _has_base_in_mro(obj_t, _FFI_FORBIDDEN_TYPES):

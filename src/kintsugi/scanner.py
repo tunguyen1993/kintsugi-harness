@@ -1005,8 +1005,9 @@ class _PythonASTVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+# Keep literal prefixes visible so the regex engine can skip runs of ordinary code.
 _JS_GO_RUST_COMMENT_RE = re.compile(
-    r"""(?P<str>"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:\\[\s\S]|[^`\\])*`)|(?P<bcomm>/\*[\s\S]*?\*/)|(?P<lcomm>//[^\r\n]*)""",
+    r""" "(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:\\[\s\S]|[^`\\])*`|/\*[\s\S]*?\*/|//[^\r\n]*""",
     re.VERBOSE,
 )
 _PY_SH_COMMENT_RE = re.compile(
@@ -1023,10 +1024,12 @@ def _mask_comments_preserve_newlines(content: str, lang: str) -> str:
         return content
     if lang in {"javascript", "typescript", "go", "rust", "java"}:
         def repl_js(m: re.Match[str]) -> str:
-            if m.group("bcomm") or m.group("lcomm"):
-                chunk = m.group(0)
+            chunk = m[0]
+            if chunk.startswith("//"):
+                return " " * len(chunk)
+            if chunk.startswith("/*"):
                 return "".join(c if c in "\r\n" else " " for c in chunk)
-            return m.group(0)
+            return chunk
         return _JS_GO_RUST_COMMENT_RE.sub(repl_js, content)
     if lang in {"python", "shell"}:
         def repl_py(m: re.Match[str]) -> str:
@@ -1112,51 +1115,35 @@ class _StructuralCallExtractor:
         self._extract_scopes()
 
     def _get_loc(self, pos: int) -> Tuple[int, int]:
-        l_idx = bisect.bisect_right(self.newline_offsets, pos - 1) if pos > 0 else 0
-        lineno = l_idx + 1
-        col = pos - (self.newline_offsets[l_idx - 1] + 1) + 1 if l_idx > 0 else pos + 1
-        return lineno, col
+        idx = bisect.bisect_left(self.newline_offsets, pos)
+        return idx + 1, pos - (self.newline_offsets[idx - 1] if idx else -1)
 
     def _extract_scopes(self) -> None:
         paren_stack: List[Tuple[str, int]] = []
         brace_stack: List[Tuple[str, int]] = []
-        last_ident = ""
-        last_ident_pos = 0
+        last_ident = None
 
         for m in self._TOKEN_RE.finditer(self.masked_content):
-            if m.group("ident"):
-                last_ident = m.group("ident")
-                last_ident_pos = m.start()
-            elif m.group("punct"):
-                p = m.group("punct")
-                if p == "(":
-                    is_call = (not bool(self.masked_content[last_ident_pos + len(last_ident):m.start()].strip())) if last_ident else False
-                    name = last_ident if is_call else ""
-                    paren_stack.append((name, last_ident_pos if is_call else m.start()))
-                    last_ident = ""
-                elif p == ")":
-                    if paren_stack:
-                        name, start_pos = paren_stack.pop()
-                        s_line, s_col = self._get_loc(start_pos)
-                        e_line, _ = self._get_loc(m.end())
-                        self.scopes.append(
-                            _StructuralScope("call", name, start_pos, m.end(), s_line, e_line, s_col, self.masked_content[start_pos:m.end()])
-                        )
-                    last_ident = ""
-                elif p == "{":
-                    is_named = (not bool(self.masked_content[last_ident_pos + len(last_ident):m.start()].strip())) if last_ident else False
-                    name = last_ident if is_named else ""
-                    brace_stack.append((name, last_ident_pos if is_named else m.start()))
-                    last_ident = ""
-                elif p == "}":
-                    if brace_stack:
-                        name, start_pos = brace_stack.pop()
-                        s_line, s_col = self._get_loc(start_pos)
-                        e_line, _ = self._get_loc(m.end())
-                        self.scopes.append(
-                            _StructuralScope("object", name, start_pos, m.end(), s_line, e_line, s_col, self.masked_content[start_pos:m.end()])
-                        )
-                    last_ident = ""
+            if m.lastgroup == "ident":
+                last_ident = m
+            elif m.lastgroup == "punct":
+                p = m[0]
+                stack = paren_stack if p in "()" else brace_stack
+                if p in "({":
+                    if last_ident and not self.masked_content[last_ident.end():m.start()].strip():
+                        stack.append((last_ident[0], last_ident.start()))
+                    else:
+                        stack.append(("", m.start()))
+                elif stack:
+                    name, start = stack.pop()
+                    end = m.end()
+                    line, col = self._get_loc(start)
+                    end_line = bisect.bisect_left(self.newline_offsets, end) + 1
+                    kind = "call" if p == ")" else "object"
+                    self.scopes.append(_StructuralScope(
+                        kind, name, start, end, line, end_line, col, self.masked_content[start:end]
+                    ))
+                last_ident = None
 
     def find_findings(self) -> List[Tuple[GoldenScar, int, int, int, str, str]]:
         matches: List[Tuple[GoldenScar, int, int, int, str, str]] = []
@@ -1331,7 +1318,6 @@ class KintsugiScanner:
             return []
         findings: List[ScanFinding] = []
         seen_keys: Set[Tuple[str, int]] = set()
-        newline_offsets: Optional[List[int]] = None
 
         def _is_ignored(line_no: int, scar_id: str, end_line_no: Optional[int] = None) -> bool:
             span_end = max(line_no, end_line_no or line_no)
@@ -1379,8 +1365,7 @@ class KintsugiScanner:
 
         # Prepare comment-masked content preserving exact newlines & column offsets
         masked_content = _mask_comments_preserve_newlines(content, lang)
-        if newline_offsets is None:
-            newline_offsets = [idx for idx, ch in enumerate(content) if ch == "\n"]
+        newline_offsets = [m.start() for m in re.finditer("\n", content)]
 
         # Run StructuralCallExtractor for JS/TS/Go/Rust (Structural AST-Lite)
         if lang in {"javascript", "typescript", "go", "rust", "java"}:

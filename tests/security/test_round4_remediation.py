@@ -1,4 +1,4 @@
-"""Independent regression probes for Build #2 Round-4 API & execution boundary gates."""
+"""PYTEST_DONT_REWRITE — preserve callable bytecode and globals. Independent regression probes for Build #2 Round-4 API & execution boundary gates."""
 
 from __future__ import annotations
 

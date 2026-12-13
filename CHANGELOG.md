@@ -2,6 +2,32 @@
 
 All notable changes to `kintsugi-harness` are documented in this file.
 
+## [4.3.0] - 2026-12-12
+
+### Test review and demo
+
+- Compare two Python files with `review --files BEFORE AFTER`, including projects without Git. Changes to a literal in a membership assertion now retain the collection as the subject.
+- Added `tools doctor` for passive project discovery and `tools setup` for a self-contained offline review archive.
+- Added `kintsugi review` for staged changes or two Git revisions. Compare Python unittest and pytest checks, expand literal loops and parametrizations, and flag changed expectations. Dynamic cases receive an advisory verdict. Snippets are opt-in.
+- Added `kintsugi demo` with four local shipping examples and GitHub Action `mode: review` with a Markdown job summary. The default action remains `scan`.
+
+### Correctness and reporting
+
+- Count unique patches and derive capsule efficacy and freeze status from aggregated outcomes in Rust and Python. Preserve the legacy envelope metrics.
+- Validate OSS benchmark commits, process status and output. Score internal Arena examples using measured lines and include output hashes in proofs.
+- Use a consistent estimated token baseline and signed costs. Positive deltas indicate growth.
+- FlowEngine records failed gates, resets consecutive failures after success, and excludes escalated tasks from cheap completions. Required runtime checks need an execution result. Quick tasks reuse results on the same tree.
+
+### Added — Deterministic `FlowEngine 4.3`, Native Rust `flow-guard` & Two-Track Speed-Race Fast Lane
+- **Pure-`std` Rust `flow-guard` Engine (`rust/src/flow_guard.rs`, `rust/src/cli/flow_cmds.rs`, MSRV `1.75.0`):**
+  - Added native CLI `kintsugi-rs flow-guard <weakening|leak-scan|tree-hash|risk-tier>` with zero external crates.
+  - Added 5-language **Test Weakening Guard** (Python, Rust, JS/TS/TSX/JSX/CJS, Solidity `.t.sol`, Go `_test.go`) with quote-aware comment stripping preserving Rust `#[...]` attributes, skip/ignore/tautology detection, and owner-signed `weakening-ledger.json` unlock support.
+  - Added streaming `512 KiB`-chunked outbound leak scanner (`2 KiB` overlap, `32 MiB` cap, symlink rejection) distinguishing public/external local-path leaks from internal workspace checks, plus deterministic canonical `tree_hash` verification.
+- **Pure-Stdlib Python `FlowEngine 4.3` (`src/kintsugi/flow/`, `src/kintsugi/cli_v4.py`, CLI `kintsugi flow ...`):**
+  - Implemented 4-stage deterministic workflow (`init -> gate -> verify -> deliver`) with fail-closed `M1..M8` closure gates, single-call `quick` fast path locked strictly to non-protected `T1` (`1..3` docs/config files + mandatory `--exec-argv`), and cryptographic `verify-handoff`.
+  - Added **Two-Track Scope Separation (`TwoTrackScope`)**: `Code/PR workflow` gates code, PR, and security engineering tasks while **Speed-Race / FCFS / Non-Code Fast Lane** (`speed_race=True` / `--speed-race`) bypasses 4-stage ceremony cleanly while retaining `<10 ms` native leak & path-confinement guards.
+  - Added monotonic Low-to-High escalation (`cheap_fast -> mid_standard -> high_frontier -> apex_council`), **Ed25519 + HMAC-SHA256 Cross-Family Audit Receipts**, and 0-LLM `flow metrics` telemetry with live cryptographic receipt verification.
+
 ## [4.2.0] - 2026-12-02
 
 ### Added & Hardened — Software Garden, Ed25519 `VerificationBundle/1`, Rust `RuleIR` Architectural Engine & 10-Round Security Closures

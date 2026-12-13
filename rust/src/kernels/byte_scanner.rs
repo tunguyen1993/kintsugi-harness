@@ -223,8 +223,11 @@ pub unsafe fn scan_delimiters_neon_into(data: &[u8], delim: u8, out: &mut Vec<us
     while offset + 64 <= len {
         // SAFETY: `offset + 64 <= len` guarantees 64 readable bytes from `ptr.add(offset)`.
         let v0 = unsafe { vld1q_u8(ptr.add(offset)) };
+        // SAFETY: Bytes 16..32 lie in the checked 64-byte block at `offset`.
         let v1 = unsafe { vld1q_u8(ptr.add(offset + 16)) };
+        // SAFETY: Bytes 32..48 lie in the checked 64-byte block at `offset`.
         let v2 = unsafe { vld1q_u8(ptr.add(offset + 32)) };
+        // SAFETY: Bytes 48..64 lie in the checked 64-byte block at `offset`.
         let v3 = unsafe { vld1q_u8(ptr.add(offset + 48)) };
 
         let eq0 = vceqq_u8(v0, needle);
@@ -325,8 +328,11 @@ pub unsafe fn count_delimiters_neon(data: &[u8], delim: u8) -> usize {
         while rounds < 252 && offset + 64 <= len {
             // SAFETY: `offset + 64 <= len`.
             let v0 = unsafe { vld1q_u8(ptr.add(offset)) };
+            // SAFETY: Bytes 16..32 lie in the checked 64-byte block at `offset`.
             let v1 = unsafe { vld1q_u8(ptr.add(offset + 16)) };
+            // SAFETY: Bytes 32..48 lie in the checked 64-byte block at `offset`.
             let v2 = unsafe { vld1q_u8(ptr.add(offset + 32)) };
+            // SAFETY: Bytes 48..64 lie in the checked 64-byte block at `offset`.
             let v3 = unsafe { vld1q_u8(ptr.add(offset + 48)) };
             // `vceqq_u8` yields 0xFF (-1 in u8 wrapping arithmetic); subtracting adds +1 per match.
             acc0 = vsubq_u8(acc0, vceqq_u8(v0, needle));
@@ -387,13 +393,20 @@ unsafe fn scan_multibyte_neon_into(data: &[u8], pattern: &[u8], out: &mut Vec<us
     while pos + 64 <= search_end {
         // SAFETY: `pos + 64 <= len - (m - 1)` implies both `pos + 64 <= len` and `pos + (m - 1) + 64 <= len`.
         let f0 = unsafe { vld1q_u8(ptr.add(pos)) };
+        // SAFETY: `pos + 16 + 16 <= search_end <= len`.
         let f1 = unsafe { vld1q_u8(ptr.add(pos + 16)) };
+        // SAFETY: `pos + 32 + 16 <= search_end <= len`.
         let f2 = unsafe { vld1q_u8(ptr.add(pos + 32)) };
+        // SAFETY: `pos + 48 + 16 <= search_end <= len`.
         let f3 = unsafe { vld1q_u8(ptr.add(pos + 48)) };
 
+        // SAFETY: `pos + (m - 1) + 16 <= len` by the 64-candidate loop bound.
         let l0 = unsafe { vld1q_u8(ptr.add(pos + m - 1)) };
+        // SAFETY: `pos + (m - 1) + 32 <= len` by the 64-candidate loop bound.
         let l1 = unsafe { vld1q_u8(ptr.add(pos + m - 1 + 16)) };
+        // SAFETY: `pos + (m - 1) + 48 <= len` by the 64-candidate loop bound.
         let l2 = unsafe { vld1q_u8(ptr.add(pos + m - 1 + 32)) };
+        // SAFETY: `pos + (m - 1) + 64 <= len` by the 64-candidate loop bound.
         let l3 = unsafe { vld1q_u8(ptr.add(pos + m - 1 + 48)) };
 
         let eq0 = vandq_u8(vceqq_u8(f0, first_vec), vceqq_u8(l0, last_vec));
@@ -432,6 +445,7 @@ unsafe fn scan_multibyte_neon_into(data: &[u8], pattern: &[u8], out: &mut Vec<us
     while pos + 16 <= search_end {
         // SAFETY: `pos + 16 <= len - (m - 1)` keeps both 16-byte loads strictly inside `data`.
         let f = unsafe { vld1q_u8(ptr.add(pos)) };
+        // SAFETY: `pos + 16 <= search_end` leaves 16 bytes at the last-byte offset.
         let l = unsafe { vld1q_u8(ptr.add(pos + m - 1)) };
         let eq = vandq_u8(vceqq_u8(f, first_vec), vceqq_u8(l, last_vec));
         let masked = vandq_u8(eq, weights);

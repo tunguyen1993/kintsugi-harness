@@ -1,4 +1,4 @@
-"""Round-12 remediation tests for Build #2 findings KH-B2-R11-COMPAT-001 and KH-B2-R11-SEC-002.
+"""PYTEST_DONT_REWRITE — preserve callable bytecode and globals. Round-12 remediation tests for Build #2 findings KH-B2-R11-COMPAT-001 and KH-B2-R11-SEC-002.
 
 Verifies cross-version Python 3.9–3.13+ bytecode scanning immune to runtime
 `dis` monkeypatching, and verifies zero-hook exact contract normalization across

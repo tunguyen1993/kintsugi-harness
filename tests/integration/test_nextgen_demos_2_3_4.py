@@ -1,4 +1,4 @@
-"""End-to-End Integration Suite for Demos 2, 3, 4 and Build #2 CLI + MCP."""
+"""PYTEST_DONT_REWRITE — preserve callable bytecode and globals. End-to-End Integration Suite for Demos 2, 3, 4 and Build #2 CLI + MCP."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Security, contract, TOCTOU, and cache-provenance tests for Build #2 (`Build2Contracts/1`)."""
+"""PYTEST_DONT_REWRITE — preserve callable bytecode and globals. Security, contract, TOCTOU, and cache-provenance tests for Build #2 (`Build2Contracts/1`)."""
 
 from __future__ import annotations
 

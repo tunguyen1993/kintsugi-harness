@@ -1,4 +1,4 @@
-"""Independent regression probes for Build #2 Round-10 zero-truthiness and pre-key-validation host-preflight hardening (R9 KH-B2-R9-SEC-001 closure)."""
+"""PYTEST_DONT_REWRITE — preserve callable bytecode and globals. Independent regression probes for Build #2 Round-10 zero-truthiness and pre-key-validation host-preflight hardening (R9 KH-B2-R9-SEC-001 closure)."""
 
 from __future__ import annotations
 

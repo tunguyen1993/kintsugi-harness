@@ -1,4 +1,4 @@
-"""Independent regression probes for Build #2 Round-9 zero-hook Enum preflight, Python 3.13 dataclass helper compatibility, and stdlib repr safety (R8 audit closure)."""
+"""PYTEST_DONT_REWRITE — preserve callable bytecode and globals. Independent regression probes for Build #2 Round-9 zero-hook Enum preflight, Python 3.13 dataclass helper compatibility, and stdlib repr safety (R8 audit closure)."""
 
 from __future__ import annotations
 

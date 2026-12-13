@@ -394,7 +394,7 @@ pub fn read_stdin_checked() -> Result<String, String> {
 /// QNX Neutrino (`nto`): `O_NOFOLLOW = 0o010000` and `O_NONBLOCK = 0o000200`, per QNX `<fcntl.h>`
 /// and the `libc` crate's `nto` module.
 #[cfg(unix)]
-fn open_regular_nofollow(path: &Path) -> io::Result<File> {
+pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<File> {
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -493,7 +493,7 @@ pub(crate) fn verify_unix_regular_identity(
 }
 
 #[cfg(windows)]
-mod win_nofollow {
+pub(crate) mod win_nofollow {
     use std::fs::File;
     use std::io;
     use std::os::windows::ffi::OsStrExt;

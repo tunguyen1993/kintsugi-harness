@@ -1,4 +1,4 @@
-"""Round-13 remediation tests for Build #2 finding KH-B2-R12-SEC-001.
+"""PYTEST_DONT_REWRITE — preserve callable bytecode and globals. Round-13 remediation tests for Build #2 finding KH-B2-R12-SEC-001.
 
 Verifies primitive-only trust boundary enforcement across `SecureRunner.run()`,
 `execute_trusted_host_adapter()`, and exact contract schema extractors so that

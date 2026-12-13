@@ -3,7 +3,7 @@
 KINTSUGI HARNESS — REPRODUCIBLE 10-ARENA 5-PILLAR PARETO-OPTIMAL BENCHMARK & CERTIFICATION SUITE
 (`benchmarks/run_verifiable_arena_cert_suite.py`)
 
-Executes 10 international AI & cybersecurity benchmark tracks using the 5-Pillar Autopoietic
+Executes 10 internal regression tracks using the 5-Pillar Autopoietic
 Evolution Creed (@CREED/1):
   - Pillar 1 (MUTATE): 2-strike dead-path pivot when naive/heuristic ways fail edge cases.
   - Pillar 2 (SYNTH):  Distills the winning algorithm into a deterministic 1-step solver.
@@ -27,11 +27,11 @@ from pathlib import Path
 import re
 import sys
 import time
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Dict, List
 
 
 # ==============================================================================
-# 10 INTERNATIONAL OPEN-SOURCE AI & SECURITY BENCHMARK TRACKS (3 WAYS EACH)
+# 10 INTERNAL REGRESSION TRACKS (3 WAYS EACH)
 # ==============================================================================
 
 # --- Arena 01: SWE-bench Verified AST Call-Span Extraction ---
@@ -514,16 +514,20 @@ ARENA_SUITE: List[Dict[str, Any]] = [
 ]
 
 
+def _json_sha256(value: Any) -> str:
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def run_suite(seed: int = 20261107) -> Dict[str, Any]:
     results = []
     for arena in ARENA_SUITE:
         vectors = arena["vectors"](seed)
         tested = []
         for way_id, fn, ref_loc in arena["ways"]:
-            try:
-                actual_src_loc = len([ln for ln in inspect.getsourcelines(fn)[0] if ln.strip() and not ln.strip().startswith("#")])
-            except Exception:
-                actual_src_loc = ref_loc
+            actual_src_loc = sum(
+                1 for line in inspect.getsourcelines(fn)[0] if line.strip() and not line.lstrip().startswith("#")
+            )
             t0 = time.perf_counter()
             passed = 0
             outputs = []
@@ -531,11 +535,11 @@ def run_suite(seed: int = 20261107) -> Dict[str, Any]:
                 actual = fn(inp)
                 if actual == expected:
                     passed += 1
-                outputs.append(repr(actual))
+                outputs.append(actual)
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 4)
             acc_pct = round((passed / max(1, len(vectors))) * 100.0, 2)
             speed_score = max(0.0, 100.0 - latency_ms * 15.0)
-            clean_score = max(0.0, 100.0 - ref_loc)
+            clean_score = max(0.0, 100.0 - actual_src_loc)
             penalty = 40.0 if acc_pct < 100.0 else 0.0
             pareto_score = round(max(0.0, 0.75 * acc_pct + 0.125 * speed_score + 0.125 * clean_score - penalty), 2)
             tested.append({
@@ -544,14 +548,21 @@ def run_suite(seed: int = 20261107) -> Dict[str, Any]:
                 "total": len(vectors),
                 "accuracy_pct": acc_pct,
                 "latency_ms": latency_ms,
-                "loc": ref_loc,
+                "loc": actual_src_loc,
+                "ref_loc": ref_loc,
                 "actual_src_loc": actual_src_loc,
+                "clean_score": clean_score,
+                "output_sha256": _json_sha256(outputs),
                 "pareto_score": pareto_score,
             })
         tested_sorted = sorted(tested, key=lambda x: (x["accuracy_pct"], x["pareto_score"], -x["latency_ms"]), reverse=True)
         winner = tested_sorted[0]
-        red_pct = round((1.0 - (winner["loc"] / max(1, arena["baseline_loc"]))) * 100.0, 1)
-        proof_hash = hashlib.sha256(f"{arena['arena_id']}|{seed}|{winner['way_id']}|{winner['accuracy_pct']}".encode("utf-8")).hexdigest()[:16]
+        red_pct = round((1.0 - winner["actual_src_loc"] / arena["baseline_loc"]) * 100.0, 1)
+        # Bind every candidate's observations, excluding timing and timing-dependent scores.
+        proof_hash = _json_sha256([
+            arena["arena_id"], seed, winner["way_id"], arena["baseline_loc"],
+            [[w["way_id"], w["accuracy_pct"], w["actual_src_loc"], w["output_sha256"]] for w in tested],
+        ])
         results.append({
             "arena_id": arena["arena_id"],
             "arena_name": arena["arena_name"],
@@ -559,7 +570,8 @@ def run_suite(seed: int = 20261107) -> Dict[str, Any]:
             "solved_ok": winner["accuracy_pct"] == 100.0,
             "tried_ways_count": len(tested),
             "selected_pareto_winner": winner,
-            "loc_reduction": f"{arena['baseline_loc']} LOC -> {winner['loc']} LOC (-{red_pct}%)",
+            "reduction_pct": red_pct,
+            "loc_reduction": f"{arena['baseline_loc']} LOC -> {winner['actual_src_loc']} LOC ({-red_pct:+.1f}%)",
             "proof_hash": proof_hash,
             "tested_ways": tested,
         })
@@ -568,6 +580,8 @@ def run_suite(seed: int = 20261107) -> Dict[str, Any]:
     avg_pareto = round(sum(r["selected_pareto_winner"]["pareto_score"] for r in results) / len(results), 2)
     cert_payload = {
         "schema_version": "KINTSUGI_10_ARENA_5PILLAR_PARETO_CERTIFICATE_V2",
+        "benchmark_kind": "internal_regression_suite",
+        "seed": seed,
         "evaluation_scope": "internal_regression_31_vectors_not_external_leaderboard",
         "repository": "https://github.com/tunguyen1993/kintsugi-harness",
         "maintainer": "@tunguyen1993",

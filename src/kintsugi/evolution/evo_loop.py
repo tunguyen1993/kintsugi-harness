@@ -193,11 +193,21 @@ def run_evolution_cycle(
     quarantined_rules: List[Dict[str, Any]] = []
     seen_hashes: set = {str(v.get("rule_hash") or "") for v in active_rules_map.values()}
     evidence_digests: List[str] = []
+    seen_signals: Dict[tuple, List[EvolutionSignal]] = {}
+    inspected = duplicates = 0
 
     for sig in collected_signals:
         if len(promoted_rules) >= max_new_rules:
             break
         sig.validate()
+        # An ID can cover distinct fixes or evidence. Compare the entire signal.
+        key = (sig.sig_id, sig.evidence_ref, sig.pre_code, sig.post_code, sig.language)
+        variants = seen_signals.setdefault(key, [])
+        if sig in variants:
+            duplicates += 1
+            continue
+        variants.append(sig)
+        inspected += 1
         candidates = synthesize_rule_candidates(
             sig.pre_code,
             sig.post_code,
@@ -331,12 +341,18 @@ def run_evolution_cycle(
             )
             break  # 1 strongest verified rule per signal
 
+    signal_counts = {
+        "signals_collected": len(collected_signals),
+        "signals_inspected": inspected,
+        "signals_skipped_duplicate": duplicates,
+        "signals_skipped_limit": len(collected_signals) - inspected - duplicates,
+    }
     if not promoted_rules and not demotions_applied:
         return {
             "ok": True,
             "status": "NO_NEW_VERIFIED_CANDIDATES",
             "generation": hwm.get("min_generation", 0),
-            "signals_inspected": len(collected_signals),
+            **signal_counts,
             "promoted_count": 0,
             "quarantined_count": len(quarantined_rules),
             "quarantined": quarantined_rules,
@@ -358,6 +374,7 @@ def run_evolution_cycle(
         return {
             "ok": False,
             "status": "PUBLISH_FAILED",
+            **signal_counts,
             "error": pub.get("error"),
             "quarantined_count": len(quarantined_rules),
         }
@@ -379,6 +396,7 @@ def run_evolution_cycle(
         return {
             "ok": False,
             "status": "G5_LATENCY_BUDGET_EXCEEDED_ROLLED_BACK",
+            **signal_counts,
             "latency": lat,
         }
 
@@ -410,7 +428,7 @@ def run_evolution_cycle(
         "generation": pub["generation"],
         "payload_digest": pub["payload_digest"],
         "rules_merkle_root": pub["rules_merkle_root"],
-        "signals_inspected": len(collected_signals),
+        **signal_counts,
         "promoted_count": len(promoted_rules),
         "promoted": promoted_rules,
         "quarantined_count": len(quarantined_rules),

@@ -15,6 +15,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::io_json::{read_regular_file_fd_verified, JsonArr, JsonObj, ENGINE_VERSION};
 use crate::json_dom::{parse_json_value, JsonValue};
 
+#[path = "delivery_telemetry_metrics.rs"]
+mod metrics;
+
 pub const DELIVERY_TELEMETRY_SCHEMA: &str = "DeliveryTelemetry/1";
 pub const SUPPORTED_CLIENTS: &[&str] = &["claude_code", "antigravity", "local_cli", "cloud_sandbox"];
 pub const SUPPORTED_STAGES: &[&str] = &["issued", "included_in_input", "patch_bound"];
@@ -120,13 +123,13 @@ struct TelemetryStore {
     updated_at_utc: u64,
     envelopes: BTreeMap<String, EnvelopeTelemetryRecord>,
     efficacy: BTreeMap<String, EfficacyRecord>,
+    efficacy_base: BTreeMap<String, EfficacyRecord>,
     applied_outcomes: BTreeSet<String>,
 }
 
 #[inline]
 pub fn is_supported_client(client: &str) -> bool { SUPPORTED_CLIENTS.contains(&client) }
 fn now_unix_secs() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
-fn fmt_f64_4(v: f64) -> String { format!("{:.4}", if !v.is_finite() || v == 0.0 { 0.0 } else { v }) }
 fn opt_u64_raw(v: Option<u64>) -> String { v.map_or_else(|| "null".to_string(), |n| n.to_string()) }
 fn opt_bool_raw(v: Option<bool>) -> &'static str { match v { Some(true) => "true", Some(false) => "false", None => "null" } }
 
@@ -390,14 +393,13 @@ fn load_store(store_path: &Path) -> Result<TelemetryStore, String> {
         _ => return Err("UNRECOGNIZED_TELEMETRY_STORE: missing or invalid 'efficacy' object".to_string()),
     };
     let mut applied_outcomes = BTreeSet::new();
-    let needs_backfill = match root.get("applied_outcomes") {
-        None => true,
+    match root.get("applied_outcomes") {
+        None => {},
         Some(JsonValue::Array(arr)) => {
             for item in arr {
                 let s = item.as_str().ok_or_else(|| "CORRUPT_STORE: 'applied_outcomes' items must be strings".to_string())?;
                 applied_outcomes.insert(s.to_string());
             }
-            false
         }
         Some(_) => return Err("CORRUPT_STORE: 'applied_outcomes' must be array".to_string()),
     };
@@ -424,27 +426,40 @@ fn load_store(store_path: &Path) -> Result<TelemetryStore, String> {
             patch_bound_at_utc: opt_u64_v(o, "patch_bound_at_utc")?,
         });
     }
+    store.efficacy = parse_efficacy(effs)?;
+    if let Some(base) = root.get("efficacy_base") {
+        store.efficacy_base = parse_efficacy(base.as_object().ok_or("CORRUPT_EFFICACY_BASE")?)?;
+    }
+    metrics::rebuild_efficacy(&mut store, !root.contains_key("efficacy_base"));
+    Ok(store)
+}
+
+fn parse_efficacy(effs: &JObj) -> Result<BTreeMap<String, EfficacyRecord>, String> {
+    let mut result = BTreeMap::new();
     for (k, fv) in effs {
         let o = fv.as_object().ok_or_else(|| format!("Efficacy '{k}' not object"))?;
         let _ = u64_counter_v(o, "last_updated_utc")?;
         let id = opt_str_v(o, "id")?.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| k.clone());
-        store.efficacy.insert(k.clone(), EfficacyRecord {
+        result.insert(k.clone(), EfficacyRecord {
             id,
             wins: u32_counter_v(o, "wins")?, losses: u32_counter_v(o, "losses")?,
             trials: u32_counter_v(o, "trials")?, consecutive_losses: u32_counter_v(o, "consecutive_losses")?,
             frozen: req_bool_v(o, "frozen")?, freeze_reason: opt_str_v(o, "freeze_reason")?,
         });
     }
-    if needs_backfill {
-        for env in store.envelopes.values() {
-            if env.patch_bound && env.included_before_first_patch && !env.patch_digest.is_empty() {
-                for id in env.capsule_ids.iter().chain(env.pitfall_ids.iter()) {
-                    store.applied_outcomes.insert(format!("{}|{}|{}|{}", env.client, env.session_id, env.patch_digest, id));
-                }
-            }
-        }
+    Ok(result)
+}
+
+fn encode_efficacy(efficacy: &BTreeMap<String, EfficacyRecord>) -> String {
+    let mut eff_j = JsonObj::with_capacity(efficacy.len() * 128 + 16);
+    for (k, f) in efficacy {
+        let s = JsonObj::with_capacity(128)
+            .str("id", &f.id).u64("wins", f.wins as u64).u64("losses", f.losses as u64)
+            .u64("trials", f.trials as u64).u64("consecutive_losses", f.consecutive_losses as u64)
+            .bool("frozen", f.is_auto_frozen()).opt_str("freeze_reason", f.effective_freeze_reason()).finish();
+        eff_j = eff_j.raw(k, &s);
     }
-    Ok(store)
+    eff_j.finish()
 }
 
 fn save_store(store_path: &Path, store: &TelemetryStore) -> Result<(), String> {
@@ -465,19 +480,12 @@ fn save_store(store_path: &Path, store: &TelemetryStore) -> Result<(), String> {
             .raw("patch_bound_at_utc", &opt_u64_raw(e.patch_bound_at_utc)).finish();
         envs_j = envs_j.raw(k, &s);
     }
-    let mut eff_j = JsonObj::with_capacity(store.efficacy.len() * 128 + 16);
-    for (k, f) in &store.efficacy {
-        let s = JsonObj::with_capacity(128)
-            .str("id", &f.id).u64("wins", f.wins as u64).u64("losses", f.losses as u64)
-            .u64("trials", f.trials as u64).u64("consecutive_losses", f.consecutive_losses as u64)
-            .bool("frozen", f.is_auto_frozen()).opt_str("freeze_reason", f.effective_freeze_reason()).finish();
-        eff_j = eff_j.raw(k, &s);
-    }
     let applied_arr = store.applied_outcomes.iter().fold(JsonArr::new(), |a, k| a.str(k));
     let mut bytes = JsonObj::with_capacity(512)
         .str("schema", DELIVERY_TELEMETRY_SCHEMA).str("schema_version", ENGINE_VERSION)
         .u64("updated_at_utc", store.updated_at_utc)
-        .raw("envelopes", &envs_j.finish()).raw("efficacy", &eff_j.finish())
+        .raw("envelopes", &envs_j.finish()).raw("efficacy", &encode_efficacy(&store.efficacy))
+        .raw("efficacy_base", &encode_efficacy(&store.efficacy_base))
         .arr("applied_outcomes", applied_arr).finish().into_bytes();
     bytes.push(b'\n');
     if (bytes.len() as u64) > MAX_TELEMETRY_FILE_BYTES {
@@ -550,24 +558,22 @@ pub fn record_telemetry_event(
         }
         "patch_bound" => {
             let pass_val = pass_pre.ok_or_else(|| "MISSING_PASSED_FLAG".to_string())?;
-            let (target_sess, tracked) = {
+            let target_sess = {
                 let env = validate_existing_envelope(&store, &env_id, client, &sess_in, &src_dig)?;
                 if env.patch_bound { return Err(format!("ENVELOPE_ALREADY_PATCH_BOUND: '{env_id}'")); }
-                (env.session_id.clone(), env.capsule_ids.iter().chain(env.pitfall_ids.iter()).cloned().collect::<BTreeSet<_>>())
+                env.session_id.clone()
             };
             let is_first = !store.envelopes.values().any(|e| e.client == client && e.session_id == target_sess && e.patch_bound);
             let env = store.envelopes.get_mut(&env_id).ok_or_else(|| format!("UNKNOWN_ENVELOPE_ID: '{env_id}'"))?;
             env.patch_bound = true; env.patch_digest = p_dig_pre.clone(); env.passed = Some(pass_val);
             env.first_patch = is_first; env.patch_bound_at_utc = Some(now); env.stage = "patch_bound".to_string();
             (res_sess, res_incl_before, res_first_patch, res_passed) = (env.session_id.clone(), env.included_before_first_patch, is_first, Some(pass_val));
-            if res_incl_before && !tracked.is_empty() {
-                for id in tracked {
-                    if !store.applied_outcomes.insert(format!("{client}|{res_sess}|{p_dig_pre}|{id}")) {
-                        continue;
-                    }
-                    efficacy_updated = true;
-                    let eff = store.efficacy.entry(id.clone()).or_insert_with(|| EfficacyRecord::new(id.clone()));
-                    if eff.apply_outcome(pass_val) { newly_frozen.push(id); }
+            let previous = std::mem::take(&mut store.efficacy);
+            metrics::rebuild_efficacy(&mut store, false);
+            efficacy_updated = store.efficacy != previous;
+            for (id, rec) in &store.efficacy {
+                if rec.is_auto_frozen() && !previous.get(id).is_some_and(EfficacyRecord::is_auto_frozen) {
+                    newly_frozen.push(id.clone());
                 }
             }
         }
@@ -592,26 +598,9 @@ pub fn render_telemetry_report_json(store_path: &Path) -> Result<String, String>
     clients.sort_unstable();
     let (mut total_sessions_all, mut clients_obj) = (0usize, JsonObj::with_capacity(1024));
     for &c in &clients {
-        let (mut all_s, mut incl_s) = (BTreeSet::new(), BTreeSet::new());
-        let (mut issued_cnt, mut bound_cnt, mut passed_cnt) = (0usize, 0usize, 0usize);
-        for env in store.envelopes.values().filter(|e| e.client == c) {
-            issued_cnt += 1;
-            all_s.insert(env.session_id.as_str());
-            if env.included_before_first_patch { incl_s.insert(env.session_id.as_str()); }
-            if env.patch_bound { bound_cnt += 1; if env.passed == Some(true) { passed_cnt += 1; } }
-        }
-        let (tot_s, inc_s) = (all_s.len(), incl_s.len());
-        total_sessions_all += tot_s;
-        let incl_rate = if tot_s == 0 { 0.0 } else { (inc_s as f64) / (tot_s as f64) };
-        let pass_rate = if bound_cnt == 0 { 0.0 } else { (passed_cnt as f64) / (bound_cnt as f64) };
-        let c_json = JsonObj::with_capacity(256)
-            .str("client", c).usize("total_sessions", tot_s).usize("issued_count", issued_cnt)
-            .usize("included_before_first_patch_count", inc_s)
-            .raw("included_before_first_patch_rate", &fmt_f64_4(incl_rate))
-            .usize("patch_bound_count", bound_cnt).usize("patch_passed_count", passed_cnt)
-            .raw("patch_pass_rate", &fmt_f64_4(pass_rate))
-            .bool("gate_3_min_10_sessions_met", tot_s >= GATE_3_MIN_SESSIONS).finish();
-        clients_obj = clients_obj.raw(c, &c_json);
+        let (count, report) = metrics::client_report(c, store.envelopes.values().filter(|e| e.client == c));
+        total_sessions_all += count;
+        clients_obj = clients_obj.raw(c, &report);
     }
     let frozen_set = collect_frozen_ids(&store);
     let frozen_arr = frozen_set.iter().fold(JsonArr::new(), |a, id| a.str(id));
