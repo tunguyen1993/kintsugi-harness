@@ -213,12 +213,13 @@ def shadow_verify_candidate_rule(
 
         # Replay historical verified receipt ALLOW records if a journal was provided
         receipt_replay_summary: Dict[str, Any] = {"ok": True, "skipped": True}
-        if journal_path is not None and journal_path.exists():
+        jp = Path(journal_path) if journal_path is not None else None
+        if jp is not None and jp.exists():
             temp_scar = GoldenScar(
                 id=rid,
                 title=f"Shadow:{rid}",
                 category="security",
-                severity=Severity.from_str(str(canonical_rule_ir.get("severity") or "HIGH")),
+                severity=Severity(str(canonical_rule_ir.get("severity") or "HIGH").strip().upper()),
                 languages=list(rule_langs),
                 root_cause="Shadow replay check",
                 bad_code=broken_code,
@@ -228,7 +229,7 @@ def shadow_verify_candidate_rule(
                 regex_pattern=str((canonical_rule_ir.get("match") or {}).get("regex") or ""),
             )
             rep = replay_decision_trace(
-                journal_path,
+                jp,
                 [temp_scar],
                 trusted_public_key_hex=trusted_receipt_pubkey_hex,
             )
