@@ -1,5 +1,7 @@
 # Kintsugi Harness
 
+**English** | [Tiếng Việt](README.vi.md)
+
 **The tests passed. Did the fix work, or did the test change?**
 
 Shipping should be free on orders of 50 or more. The checkout uses `total > 50`, so the test for exactly 50 fails. All four patches below turn the test suite green. Kintsugi tells you what happened to the checks.
@@ -89,6 +91,17 @@ Set `strict: 'true'` to fail the step on changed or weakened checks. Supply `bas
 ## Learn from recurring test failures
 
 Run `PYTHONPATH=src python3 -m pytest -p kintsugi.pytest_feedback -q` to prioritize recurring failures on later runs. The plugin keeps every collected test and returns to the original order when its ranking gets worse. [See the reproducible comparison with pytest --ff](docs/pytest-feedback.md).
+
+## Key Features
+
+- **Python AST Test-Change Review & Offline Demo (`kintsugi review`, `kintsugi demo`):** Static AST assertion diffing for `unittest` and `pytest` that flags `REMOVED_CHECK` and silent `EXPECTATION_CHANGED` (`0 → 5`), statically unrolls literal `for` loops and `@pytest.mark.parametrize`, emits advisory `NEEDS_REVIEW_INCONCLUSIVE` on dynamic refactors, supports non-Git `--files`, and hides code snippets by default.
+- **Native Zero-Dependency Rust Engine (`kintsugi-rs`, `std`-only, `MSRV 1.75.0`):** Fast `PreToolUse` security hook, 7-domain typed Obligation Prover (`PROVEN | VIOLATED | UNKNOWN | UNSUPPORTED`), multi-language Rust `RuleIR` architectural & import-boundary rules, staged git-diff hunk filtering, and signed Linux/macOS prebuilt binaries (keyless Sigstore Cosign + SLSA Build Provenance).
+- **FlowEngine 4.3 & Native `flow-guard` (`kintsugi flow`, `kintsugi-rs flow-guard`):** Deterministic 4-stage `init → gate → verify → deliver` (`M1..M8`) workflow, 5-language Test Weakening Guard (Python, Rust, JS/TS/TSX, Solidity, Go), monotonic Low-to-High model escalation, `speed_race` fast-lane bypass retaining leak & confinement checks, and Ed25519/HMAC cross-family audit receipts.
+- **Outbound Pre-Push DLP & Secret Firewall (`kintsugi pre-push-scan`):** Fail-closed scanner auditing tracked files, staged diffs, sensitive filenames, and unpushed commit history for PEM private keys, API/GitHub/JWT tokens, high-entropy secrets, RFC1918 private IPs, and local user paths, with `.git/hooks/pre-push` installation (`--install-hook`).
+- **Software Garden & Ed25519 `VerificationBundle/1` (`kintsugi garden-check`):** Enforces `<= 800`-line file-size ratchets on new files, SemVer parity across Rust/Python/manifests, Core/Runtime import boundaries, and out-of-workspace Ed25519-signed verification bundles.
+- **Zero-Dependency MCP Server & `KMI/1` Context Compression (`kintsugi mcp`, `kintsugi compile`):** Built-in JSON-RPC 2.0 `stdio` MCP server for Codex CLI, Claude Code, Cursor, Windsurf, Cline, and Zed (`default`, `v3`, `workflow`, `full` profiles), plus compact `KMI/1` JIT headers and signed token-delta reporting (`net_token_delta`, `compression_ratio`).
+- **Self-Evolution, Order-Independent Telemetry & `pytest_feedback`:** Deduplicated unique-patch telemetry `(client, session_id, patch_digest)` with Rust/Python parity, distinct signal deduplication (`evo_loop.py`), optional `pytest -p kintsugi.pytest_feedback` plugin prioritizing recurring failures, and fast deterministic `kintsugi crucible` adversarial verification (with optional Z3 SMT proofs).
+- **Portable Offline Reviewer, Cloud Sandbox & Workflow Base:** Single-file `.pyz` offline reviewer (`kintsugi tools doctor/setup`), standalone `cloud-sandbox/` edition with pinned SHA-256 self-update and 2-process IPC Truth Gate, and zero-CLI `workflow_base` (`--profile workflow`) for accounting, audit, HR, and operations with Ed25519 owner approval splits, exact `Decimal` reconciliation, and live Excel `=SUM(...)` verification.
 
 ## More ways to use Kintsugi
 
