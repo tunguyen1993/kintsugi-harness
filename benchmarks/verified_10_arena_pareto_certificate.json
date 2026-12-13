@@ -1,11 +1,14 @@
 {
   "schema_version": "KINTSUGI_10_ARENA_5PILLAR_PARETO_CERTIFICATE_V2",
+  "benchmark_kind": "internal_regression_suite",
+  "seed": 20261107,
+  "evaluation_scope": "internal_regression_31_vectors_not_external_leaderboard",
   "repository": "https://github.com/tunguyen1993/kintsugi-harness",
   "maintainer": "@tunguyen1993",
   "philosophy_creed": "@CREED/1[P1:MUTATE|P2:SYNTH|P3:SCAR|P4:PRUNE|P5:CONVERGE_TRY_ALL_PICK_BEST]",
   "verdict": "PASS_100_ALL_10_ARENAS_PARETO_CONVERGED",
   "arenas_passed": "10/10",
-  "average_pareto_score": 98.28,
+  "average_pareto_score": 98.04,
   "verifiable_certifications_equipped": [
     {
       "id": "CERT-OPENSSF-SCORECARD",
@@ -45,22 +48,29 @@
         "passed": 4,
         "total": 4,
         "accuracy_pct": 100.0,
-        "latency_ms": 0.0217,
-        "loc": 14,
+        "latency_ms": 0.0172,
+        "loc": 44,
+        "ref_loc": 14,
         "actual_src_loc": 44,
-        "pareto_score": 98.21
+        "clean_score": 56.0,
+        "output_sha256": "1963d373a87f88000d07221bf60c9b48eac783baa50385f078124c8ef315b437",
+        "pareto_score": 94.47
       },
-      "loc_reduction": "46 LOC -> 14 LOC (-69.6%)",
-      "proof_hash": "2ab78ad373335459",
+      "reduction_pct": 4.3,
+      "loc_reduction": "46 LOC -> 44 LOC (-4.3%)",
+      "proof_hash": "a36c6af500f74c7762bd01e41ccbcd93918a028561abb022b96d9a4100d9b619",
       "tested_ways": [
         {
           "way_id": "WAY_1_NAIVE_REGEX",
           "passed": 0,
           "total": 4,
           "accuracy_pct": 0.0,
-          "latency_ms": 0.0433,
-          "loc": 18,
+          "latency_ms": 0.0449,
+          "loc": 2,
+          "ref_loc": 18,
           "actual_src_loc": 2,
+          "clean_score": 98.0,
+          "output_sha256": "720917a0328e3b1682901f58a931812f15989f42a2b589b54a2c3ed439a72527",
           "pareto_score": 0.0
         },
         {
@@ -68,9 +78,12 @@
           "passed": 0,
           "total": 4,
           "accuracy_pct": 0.0,
-          "latency_ms": 0.0442,
-          "loc": 22,
+          "latency_ms": 0.0459,
+          "loc": 2,
+          "ref_loc": 22,
           "actual_src_loc": 2,
+          "clean_score": 98.0,
+          "output_sha256": "720917a0328e3b1682901f58a931812f15989f42a2b589b54a2c3ed439a72527",
           "pareto_score": 0.0
         },
         {
@@ -78,10 +91,13 @@
           "passed": 4,
           "total": 4,
           "accuracy_pct": 100.0,
-          "latency_ms": 0.0217,
-          "loc": 14,
+          "latency_ms": 0.0172,
+          "loc": 44,
+          "ref_loc": 14,
           "actual_src_loc": 44,
-          "pareto_score": 98.21
+          "clean_score": 56.0,
+          "output_sha256": "1963d373a87f88000d07221bf60c9b48eac783baa50385f078124c8ef315b437",
+          "pareto_score": 94.47
         }
       ]
     },
@@ -96,43 +112,56 @@
         "passed": 3,
         "total": 3,
         "accuracy_pct": 100.0,
-        "latency_ms": 0.0413,
-        "loc": 11,
+        "latency_ms": 0.0375,
+        "loc": 2,
+        "ref_loc": 11,
         "actual_src_loc": 2,
-        "pareto_score": 98.55
+        "clean_score": 98.0,
+        "output_sha256": "27e99b5717aaac5f90868ed1e2d52a384bf7ddd9a5099077bf527adf47d1651f",
+        "pareto_score": 99.68
       },
-      "loc_reduction": "44 LOC -> 11 LOC (-75.0%)",
-      "proof_hash": "24ab9d6fb42eca0e",
+      "reduction_pct": 95.5,
+      "loc_reduction": "44 LOC -> 2 LOC (-95.5%)",
+      "proof_hash": "ba4cb484281bc33a106c36eeafba7135354b05190ae98dc33e27654f89075222",
       "tested_ways": [
         {
           "way_id": "WAY_1_FLOAT_CHAIN",
           "passed": 2,
           "total": 3,
           "accuracy_pct": 66.67,
-          "latency_ms": 0.0096,
-          "loc": 24,
+          "latency_ms": 0.0053,
+          "loc": 2,
+          "ref_loc": 24,
           "actual_src_loc": 2,
-          "pareto_score": 31.98
+          "clean_score": 98.0,
+          "output_sha256": "cbdbc2258804966bfb2e99607f569f7f2eddc0a6364bbf348299c549a6b0802a",
+          "pareto_score": 34.74
         },
         {
           "way_id": "WAY_2_PREMATURE_FLOOR",
           "passed": 2,
           "total": 3,
           "accuracy_pct": 66.67,
-          "latency_ms": 0.0068,
-          "loc": 19,
+          "latency_ms": 0.0022,
+          "loc": 2,
+          "ref_loc": 19,
           "actual_src_loc": 2,
-          "pareto_score": 32.61
+          "clean_score": 98.0,
+          "output_sha256": "c715bf105ace19ea410a4de02856f38459ddd27eb35c5e965c55552b74d1a894",
+          "pareto_score": 34.75
         },
         {
           "way_id": "WAY_3_PARETO_EXACT_FRACTION",
           "passed": 3,
           "total": 3,
           "accuracy_pct": 100.0,
-          "latency_ms": 0.0413,
-          "loc": 11,
+          "latency_ms": 0.0375,
+          "loc": 2,
+          "ref_loc": 11,
           "actual_src_loc": 2,
-          "pareto_score": 98.55
+          "clean_score": 98.0,
+          "output_sha256": "27e99b5717aaac5f90868ed1e2d52a384bf7ddd9a5099077bf527adf47d1651f",
+          "pareto_score": 99.68
         }
       ]
     },
@@ -147,22 +176,29 @@
         "passed": 2,
         "total": 2,
         "accuracy_pct": 100.0,
-        "latency_ms": 0.0195,
-        "loc": 12,
+        "latency_ms": 0.0166,
+        "loc": 7,
+        "ref_loc": 12,
         "actual_src_loc": 7,
-        "pareto_score": 98.46
+        "clean_score": 93.0,
+        "output_sha256": "34c91e529f2232c1eb5a1c8f0e6707c9a9da58c929af091f962c987334aaaa28",
+        "pareto_score": 99.09
       },
-      "loc_reduction": "52 LOC -> 12 LOC (-76.9%)",
-      "proof_hash": "444ce9b4f7a57deb",
+      "reduction_pct": 86.5,
+      "loc_reduction": "52 LOC -> 7 LOC (-86.5%)",
+      "proof_hash": "846226f5efa1f91cb6841cd8f78b7e46bc9de1bd4a1649ca06d947faa61ad8f8",
       "tested_ways": [
         {
           "way_id": "WAY_1_IDENTITY_COPY",
           "passed": 0,
           "total": 2,
           "accuracy_pct": 0.0,
-          "latency_ms": 0.005,
-          "loc": 20,
+          "latency_ms": 0.0017,
+          "loc": 2,
+          "ref_loc": 20,
           "actual_src_loc": 2,
+          "clean_score": 98.0,
+          "output_sha256": "94fe52ec654ef77ad0e2ed3669a1a25a6a469460101e3427acf62442b346320d",
           "pareto_score": 0.0
         },
         {
@@ -170,9 +206,12 @@
           "passed": 0,
           "total": 2,
           "accuracy_pct": 0.0,
-          "latency_ms": 0.0088,
-          "loc": 22,
+          "latency_ms": 0.003,
+          "loc": 2,
+          "ref_loc": 22,
           "actual_src_loc": 2,
+          "clean_score": 98.0,
+          "output_sha256": "c183f0f64942eb903bdc1722a0ad60293fd172a6bb7bbb9ffb6776d1255cc982",
           "pareto_score": 0.0
         },
         {
@@ -180,10 +219,13 @@
           "passed": 2,
           "total": 2,
           "accuracy_pct": 100.0,
-          "latency_ms": 0.0195,
-          "loc": 12,
+          "latency_ms": 0.0166,
+          "loc": 7,
+          "ref_loc": 12,
           "actual_src_loc": 7,
-          "pareto_score": 98.46
+          "clean_score": 93.0,
+          "output_sha256": "34c91e529f2232c1eb5a1c8f0e6707c9a9da58c929af091f962c987334aaaa28",
+          "pareto_score": 99.09
         }
       ]
     },
@@ -198,43 +240,56 @@
         "passed": 3,
         "total": 3,
         "accuracy_pct": 100.0,
-        "latency_ms": 0.02,
-        "loc": 14,
+        "latency_ms": 0.0157,
+        "loc": 13,
+        "ref_loc": 14,
         "actual_src_loc": 13,
-        "pareto_score": 98.21
+        "clean_score": 87.0,
+        "output_sha256": "c554183d5d7da14f71ad06c24ee0ed8f8a4b0d5523a2392bd8da41fa056c4a80",
+        "pareto_score": 98.35
       },
-      "loc_reduction": "48 LOC -> 14 LOC (-70.8%)",
-      "proof_hash": "bd5a48e3f1a233f0",
+      "reduction_pct": 72.9,
+      "loc_reduction": "48 LOC -> 13 LOC (-72.9%)",
+      "proof_hash": "e82dfc3dab41b9e317362e27ae2371facf8d498fbe0ce86feae25ed1ce19ec72",
       "tested_ways": [
         {
           "way_id": "WAY_1_POSITIVE_SLIDING",
           "passed": 2,
           "total": 3,
           "accuracy_pct": 66.67,
-          "latency_ms": 0.0104,
-          "loc": 21,
+          "latency_ms": 0.0103,
+          "loc": 10,
+          "ref_loc": 21,
           "actual_src_loc": 10,
-          "pareto_score": 32.36
+          "clean_score": 90.0,
+          "output_sha256": "86016d75f25ec56370a513dcf5bc10baa6e0ab17b08e3da366248c7e962504b9",
+          "pareto_score": 33.73
         },
         {
           "way_id": "WAY_2_CAPPED_BRUTEFORCE",
           "passed": 2,
           "total": 3,
           "accuracy_pct": 66.67,
-          "latency_ms": 0.012,
-          "loc": 25,
+          "latency_ms": 0.0112,
+          "loc": 11,
+          "ref_loc": 25,
           "actual_src_loc": 11,
-          "pareto_score": 31.85
+          "clean_score": 89.0,
+          "output_sha256": "4b05ef8dd25945c2281531c8b4a2012c4d6362b89e7941c1b1a94d53116a87f4",
+          "pareto_score": 33.61
         },
         {
           "way_id": "WAY_3_PARETO_MONOTONIC_DEQUE",
           "passed": 3,
           "total": 3,
           "accuracy_pct": 100.0,
-          "latency_ms": 0.02,
-          "loc": 14,
+          "latency_ms": 0.0157,
+          "loc": 13,
+          "ref_loc": 14,
           "actual_src_loc": 13,
-          "pareto_score": 98.21
+          "clean_score": 87.0,
+          "output_sha256": "c554183d5d7da14f71ad06c24ee0ed8f8a4b0d5523a2392bd8da41fa056c4a80",
+          "pareto_score": 98.35
         }
       ]
     },
@@ -249,43 +304,56 @@
         "passed": 3,
         "total": 3,
         "accuracy_pct": 100.0,
-        "latency_ms": 0.0109,
-        "loc": 13,
+        "latency_ms": 0.0112,
+        "loc": 15,
+        "ref_loc": 13,
         "actual_src_loc": 15,
-        "pareto_score": 98.35
+        "clean_score": 85.0,
+        "output_sha256": "1ad8e74efc4478acac2c7414ab48f7376e5622a0edb02cfc70bcb9a5549fb04b",
+        "pareto_score": 98.1
       },
-      "loc_reduction": "50 LOC -> 13 LOC (-74.0%)",
-      "proof_hash": "510ad57ec49603c5",
+      "reduction_pct": 70.0,
+      "loc_reduction": "50 LOC -> 15 LOC (-70.0%)",
+      "proof_hash": "d4c154cfd66634a0ca70e361bbcf1d38036162bd62674c96635c2c3a70d511ca",
       "tested_ways": [
         {
           "way_id": "WAY_1_BOUNDED_SCAN",
           "passed": 2,
           "total": 3,
           "accuracy_pct": 66.67,
-          "latency_ms": 0.1991,
-          "loc": 19,
+          "latency_ms": 0.1858,
+          "loc": 5,
+          "ref_loc": 19,
           "actual_src_loc": 5,
-          "pareto_score": 32.25
+          "clean_score": 95.0,
+          "output_sha256": "436c35b1e3d656d4ea9d41136abaf69ae6be11ef3da1582f48486abc97a3e913",
+          "pareto_score": 34.03
         },
         {
           "way_id": "WAY_2_COPRIME_ONLY",
           "passed": 1,
           "total": 3,
           "accuracy_pct": 33.33,
-          "latency_ms": 0.0055,
-          "loc": 24,
+          "latency_ms": 0.0074,
+          "loc": 10,
+          "ref_loc": 24,
           "actual_src_loc": 10,
-          "pareto_score": 6.99
+          "clean_score": 90.0,
+          "output_sha256": "50cdb22fecc4d830aab8dfb5280dca39a4e18974f0adbe1f68cfcf2ce4ac497b",
+          "pareto_score": 8.73
         },
         {
           "way_id": "WAY_3_PARETO_GENERALIZED_CRT",
           "passed": 3,
           "total": 3,
           "accuracy_pct": 100.0,
-          "latency_ms": 0.0109,
-          "loc": 13,
+          "latency_ms": 0.0112,
+          "loc": 15,
+          "ref_loc": 13,
           "actual_src_loc": 15,
-          "pareto_score": 98.35
+          "clean_score": 85.0,
+          "output_sha256": "1ad8e74efc4478acac2c7414ab48f7376e5622a0edb02cfc70bcb9a5549fb04b",
+          "pareto_score": 98.1
         }
       ]
     },
@@ -300,22 +368,29 @@
         "passed": 3,
         "total": 3,
         "accuracy_pct": 100.0,
-        "latency_ms": 0.0038,
-        "loc": 12,
+        "latency_ms": 0.0022,
+        "loc": 11,
+        "ref_loc": 12,
         "actual_src_loc": 11,
-        "pareto_score": 98.49
+        "clean_score": 89.0,
+        "output_sha256": "611f1d937c0e06f0cfbc6527ccf1e9cbad7deada64039efa68281d0345678774",
+        "pareto_score": 98.62
       },
-      "loc_reduction": "45 LOC -> 12 LOC (-73.3%)",
-      "proof_hash": "097b395432268e62",
+      "reduction_pct": 75.6,
+      "loc_reduction": "45 LOC -> 11 LOC (-75.6%)",
+      "proof_hash": "6b73bf89abfd0d3a003e83e5fab0538a1b6319bb61df0f853f5346b8483ce6f4",
       "tested_ways": [
         {
           "way_id": "WAY_1_NO_ROLLBACK",
           "passed": 0,
           "total": 3,
           "accuracy_pct": 0.0,
-          "latency_ms": 0.0038,
-          "loc": 18,
+          "latency_ms": 0.0013,
+          "loc": 5,
+          "ref_loc": 18,
           "actual_src_loc": 5,
+          "clean_score": 95.0,
+          "output_sha256": "fdc9741f151a63bd60c4396251f3493c88e02b598c9d88370b1a41d192b5d0a8",
           "pareto_score": 0.0
         },
         {
@@ -323,20 +398,26 @@
           "passed": 1,
           "total": 3,
           "accuracy_pct": 33.33,
-          "latency_ms": 0.0035,
-          "loc": 20,
+          "latency_ms": 0.0016,
+          "loc": 8,
+          "ref_loc": 20,
           "actual_src_loc": 8,
-          "pareto_score": 7.49
+          "clean_score": 92.0,
+          "output_sha256": "414df860f89784c9e98fb5b9c61bbce43a3c81ffc72c318f02616007199eb52a",
+          "pareto_score": 8.99
         },
         {
           "way_id": "WAY_3_PARETO_ATOMIC_TX",
           "passed": 3,
           "total": 3,
           "accuracy_pct": 100.0,
-          "latency_ms": 0.0038,
-          "loc": 12,
+          "latency_ms": 0.0022,
+          "loc": 11,
+          "ref_loc": 12,
           "actual_src_loc": 11,
-          "pareto_score": 98.49
+          "clean_score": 89.0,
+          "output_sha256": "611f1d937c0e06f0cfbc6527ccf1e9cbad7deada64039efa68281d0345678774",
+          "pareto_score": 98.62
         }
       ]
     },
@@ -351,22 +432,29 @@
         "passed": 2,
         "total": 2,
         "accuracy_pct": 100.0,
-        "latency_ms": 0.0129,
-        "loc": 16,
+        "latency_ms": 0.0081,
+        "loc": 19,
+        "ref_loc": 16,
         "actual_src_loc": 19,
-        "pareto_score": 97.98
+        "clean_score": 81.0,
+        "output_sha256": "f81b6e90097352f633fa3e9c6af7421892d99530a27b84d519d479bdad15e335",
+        "pareto_score": 97.61
       },
-      "loc_reduction": "48 LOC -> 16 LOC (-66.7%)",
-      "proof_hash": "840501c54dcfabdb",
+      "reduction_pct": 60.4,
+      "loc_reduction": "48 LOC -> 19 LOC (-60.4%)",
+      "proof_hash": "aeb23981d159d949021ba3465c76e9d291ba7faa2e9c1575846492b76fa62bb3",
       "tested_ways": [
         {
           "way_id": "WAY_1_SUM_ALL",
           "passed": 0,
           "total": 2,
           "accuracy_pct": 0.0,
-          "latency_ms": 0.0018,
-          "loc": 16,
+          "latency_ms": 0.0046,
+          "loc": 3,
+          "ref_loc": 16,
           "actual_src_loc": 3,
+          "clean_score": 97.0,
+          "output_sha256": "975858c9dfbdb5bba38e0054a9399f4483b21f85b5a4ba6b6cd2c90f26eb27fe",
           "pareto_score": 0.0
         },
         {
@@ -374,20 +462,26 @@
           "passed": 1,
           "total": 2,
           "accuracy_pct": 50.0,
-          "latency_ms": 0.005,
-          "loc": 22,
+          "latency_ms": 0.0034,
+          "loc": 6,
+          "ref_loc": 22,
           "actual_src_loc": 6,
-          "pareto_score": 19.74
+          "clean_score": 94.0,
+          "output_sha256": "1e7f7ee7b3c7f0fb356d3898ec5fa481c8051812aa114ac5cba0697abbea2ee7",
+          "pareto_score": 21.74
         },
         {
           "way_id": "WAY_3_PARETO_KAHN_DAG",
           "passed": 2,
           "total": 2,
           "accuracy_pct": 100.0,
-          "latency_ms": 0.0129,
-          "loc": 16,
+          "latency_ms": 0.0081,
+          "loc": 19,
+          "ref_loc": 16,
           "actual_src_loc": 19,
-          "pareto_score": 97.98
+          "clean_score": 81.0,
+          "output_sha256": "f81b6e90097352f633fa3e9c6af7421892d99530a27b84d519d479bdad15e335",
+          "pareto_score": 97.61
         }
       ]
     },
@@ -402,43 +496,56 @@
         "passed": 6,
         "total": 6,
         "accuracy_pct": 100.0,
-        "latency_ms": 0.0715,
-        "loc": 15,
+        "latency_ms": 0.0671,
+        "loc": 19,
+        "ref_loc": 15,
         "actual_src_loc": 19,
-        "pareto_score": 97.99
+        "clean_score": 81.0,
+        "output_sha256": "ecc811f953ced75015a8e9c6d4556778e5a4a7d14bdb937701bc5cf142e0d153",
+        "pareto_score": 97.5
       },
-      "loc_reduction": "46 LOC -> 15 LOC (-67.4%)",
-      "proof_hash": "961769914aca4f2e",
+      "reduction_pct": 58.7,
+      "loc_reduction": "46 LOC -> 19 LOC (-58.7%)",
+      "proof_hash": "b2e4267598fb1db55e2ec884880166f59c7c0bc6ec87ee94a728228c5db2e7cb",
       "tested_ways": [
         {
           "way_id": "WAY_1_STRING_PREFIX",
           "passed": 2,
           "total": 6,
           "accuracy_pct": 33.33,
-          "latency_ms": 0.0065,
-          "loc": 18,
+          "latency_ms": 0.0039,
+          "loc": 2,
+          "ref_loc": 18,
           "actual_src_loc": 2,
-          "pareto_score": 7.74
+          "clean_score": 98.0,
+          "output_sha256": "c18126723e74d9b67f28c511ccfdb9f1572ac367ba4e7a70d60c4378ae87b870",
+          "pareto_score": 9.74
         },
         {
           "way_id": "WAY_2_BLOCK_HEX_ONLY",
           "passed": 3,
           "total": 6,
           "accuracy_pct": 50.0,
-          "latency_ms": 0.003,
-          "loc": 21,
+          "latency_ms": 0.0029,
+          "loc": 3,
+          "ref_loc": 21,
           "actual_src_loc": 3,
-          "pareto_score": 19.87
+          "clean_score": 97.0,
+          "output_sha256": "906b38f2c3eeacf3a3d25fe9b8f135bf4628419a3538718d22b1123e00dc9261",
+          "pareto_score": 22.12
         },
         {
           "way_id": "WAY_3_PARETO_CANONICAL_IP",
           "passed": 6,
           "total": 6,
           "accuracy_pct": 100.0,
-          "latency_ms": 0.0715,
-          "loc": 15,
+          "latency_ms": 0.0671,
+          "loc": 19,
+          "ref_loc": 15,
           "actual_src_loc": 19,
-          "pareto_score": 97.99
+          "clean_score": 81.0,
+          "output_sha256": "ecc811f953ced75015a8e9c6d4556778e5a4a7d14bdb937701bc5cf142e0d153",
+          "pareto_score": 97.5
         }
       ]
     },
@@ -453,43 +560,56 @@
         "passed": 3,
         "total": 3,
         "accuracy_pct": 100.0,
-        "latency_ms": 0.2701,
-        "loc": 11,
+        "latency_ms": 0.2957,
+        "loc": 7,
+        "ref_loc": 11,
         "actual_src_loc": 7,
-        "pareto_score": 98.12
+        "clean_score": 93.0,
+        "output_sha256": "97d4b58f86eb83fc34304768024a446f4ea2b327b95b0ecea743424057ba786b",
+        "pareto_score": 98.57
       },
-      "loc_reduction": "44 LOC -> 11 LOC (-75.0%)",
-      "proof_hash": "f74cd52a8ec7a791",
+      "reduction_pct": 84.1,
+      "loc_reduction": "44 LOC -> 7 LOC (-84.1%)",
+      "proof_hash": "ca057212dab27b2d5eb99b6cab373cf1df49d47803520ec2f8bc2e0a5fa9fda1",
       "tested_ways": [
         {
           "way_id": "WAY_1_CASE_SENSITIVE",
           "passed": 1,
           "total": 3,
           "accuracy_pct": 33.33,
-          "latency_ms": 0.0103,
-          "loc": 18,
+          "latency_ms": 0.0029,
+          "loc": 3,
+          "ref_loc": 18,
           "actual_src_loc": 3,
-          "pareto_score": 7.73
+          "clean_score": 97.0,
+          "output_sha256": "fe446bb59fffbf32297b4c748263d8358da4e70c989c8d3de5167816977f61e5",
+          "pareto_score": 9.62
         },
         {
           "way_id": "WAY_2_LOWERCASE_ONLY",
           "passed": 1,
           "total": 3,
           "accuracy_pct": 33.33,
-          "latency_ms": 0.004,
-          "loc": 20,
+          "latency_ms": 0.0077,
+          "loc": 4,
+          "ref_loc": 20,
           "actual_src_loc": 4,
-          "pareto_score": 7.49
+          "clean_score": 96.0,
+          "output_sha256": "fe446bb59fffbf32297b4c748263d8358da4e70c989c8d3de5167816977f61e5",
+          "pareto_score": 9.48
         },
         {
           "way_id": "WAY_3_PARETO_CAMEL_SANITIZER",
           "passed": 3,
           "total": 3,
           "accuracy_pct": 100.0,
-          "latency_ms": 0.2701,
-          "loc": 11,
+          "latency_ms": 0.2957,
+          "loc": 7,
+          "ref_loc": 11,
           "actual_src_loc": 7,
-          "pareto_score": 98.12
+          "clean_score": 93.0,
+          "output_sha256": "97d4b58f86eb83fc34304768024a446f4ea2b327b95b0ecea743424057ba786b",
+          "pareto_score": 98.57
         }
       ]
     },
@@ -504,43 +624,56 @@
         "passed": 2,
         "total": 2,
         "accuracy_pct": 100.0,
-        "latency_ms": 0.0052,
-        "loc": 12,
+        "latency_ms": 0.0027,
+        "loc": 13,
+        "ref_loc": 12,
         "actual_src_loc": 13,
-        "pareto_score": 98.49
+        "clean_score": 87.0,
+        "output_sha256": "7f3ff194cbdf7051803d21ed4ef0087fa771f2962df22fa3e1962b780d61d29a",
+        "pareto_score": 98.37
       },
-      "loc_reduction": "42 LOC -> 12 LOC (-71.4%)",
-      "proof_hash": "ae63d0e7b5aff806",
+      "reduction_pct": 69.0,
+      "loc_reduction": "42 LOC -> 13 LOC (-69.0%)",
+      "proof_hash": "7306fd2f540afacb0668d63554e3ea99d4cedd34fc70677acf38b48be7eba428",
       "tested_ways": [
         {
           "way_id": "WAY_1_FIXED_WINDOW_BURST_BUG",
           "passed": 1,
           "total": 2,
           "accuracy_pct": 50.0,
-          "latency_ms": 0.0061,
-          "loc": 20,
+          "latency_ms": 0.0038,
+          "loc": 9,
+          "ref_loc": 20,
           "actual_src_loc": 9,
-          "pareto_score": 19.99
+          "clean_score": 91.0,
+          "output_sha256": "d5c5a5d909a5eab78eb0065bd31ae514b7f0fff7f58c83cb173f7a842136788d",
+          "pareto_score": 21.37
         },
         {
           "way_id": "WAY_2_NAIVE_CAP",
           "passed": 1,
           "total": 2,
           "accuracy_pct": 50.0,
-          "latency_ms": 0.0027,
-          "loc": 18,
+          "latency_ms": 0.002,
+          "loc": 3,
+          "ref_loc": 18,
           "actual_src_loc": 3,
-          "pareto_score": 20.24
+          "clean_score": 97.0,
+          "output_sha256": "a94efb6c7553ce9c30fe4c3223ec12a6f0e8bf5673ab86342961bbda7638f113",
+          "pareto_score": 22.12
         },
         {
           "way_id": "WAY_3_PARETO_SLIDING_RING",
           "passed": 2,
           "total": 2,
           "accuracy_pct": 100.0,
-          "latency_ms": 0.0052,
-          "loc": 12,
+          "latency_ms": 0.0027,
+          "loc": 13,
+          "ref_loc": 12,
           "actual_src_loc": 13,
-          "pareto_score": 98.49
+          "clean_score": 87.0,
+          "output_sha256": "7f3ff194cbdf7051803d21ed4ef0087fa771f2962df22fa3e1962b780d61d29a",
+          "pareto_score": 98.37
         }
       ]
     }

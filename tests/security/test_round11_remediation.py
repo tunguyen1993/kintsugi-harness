@@ -1,4 +1,4 @@
-"""Independent regression probes for Build #2 Round-11 zero-metaclass-hook identity checks and zero-repr bytecode scanning (R10 KH-B2-R10-SEC-001 closure)."""
+"""PYTEST_DONT_REWRITE — preserve callable bytecode and globals. Independent regression probes for Build #2 Round-11 zero-metaclass-hook identity checks and zero-repr bytecode scanning (R10 KH-B2-R10-SEC-001 closure)."""
 
 from __future__ import annotations
 

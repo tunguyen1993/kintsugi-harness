@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from kintsugi.crypto_ed25519 import Ed25519Keypair, verify_ed25519
 from kintsugi.outbound_dlp import scrub_sensitive_text
+from kintsugi.runtime.replay_command import replay_argv, signed_argv
 from kintsugi.shield import assert_not_symlink, atomic_write_text, resolve_safe_child_path
 
 VERIFICATION_BUNDLE_SCHEMA = "VerificationBundle/1"
@@ -485,10 +486,6 @@ def _tail_redacted(raw_bytes: bytes) -> str:
     return scrubbed[-MAX_OUTPUT_TAIL_CHARS:]
 
 
-def _redact_cmd_argv(argv: Sequence[str]) -> Tuple[str, ...]:
-    return tuple(scrub_sensitive_text(str(x))[0] for x in argv)
-
-
 def _normalize_artifact_rels(ws: Path, artifacts: Sequence[str | Path]) -> Tuple[str, ...]:
     rels: List[str] = []
     for raw in artifacts:
@@ -536,6 +533,7 @@ def run_and_sign_verification_bundle(
         if out_res == ws or out_res.is_relative_to(ws) or out_res == td or out_res.is_relative_to(td):
             raise PermissionError(f"UNTRUSTED_OUT_PATH: {out_res} must reside outside workspace ({ws}) and trust_dir ({td})")
     argv = list(_validate_cmd_argv(cmd_argv))
+    recorded_argv = signed_argv(argv)
     timeout_val = max(1, int(timeout_sec))
     clean_bypass = sorted({str(f).strip() for f in bypass_flags if str(f).strip()})
     excl_clean = {str(x).strip().strip("/") for x in exclude_dirs if str(x).strip()}
@@ -582,7 +580,7 @@ def run_and_sign_verification_bundle(
         "verdict": verdict,
         "ok": ok,
         "created_utc": _utc_iso_now(),
-        "command": list(_redact_cmd_argv(argv)),
+        "command": recorded_argv,
         "exit_code": exit_code,
         "timed_out": timed_out,
         "incomplete_output": incomplete_output,
@@ -732,10 +730,12 @@ def verify_and_replay_bundle(
         return {"ok": True, "status": "SIGNATURE_AND_HASHES_VERIFIED", "re_executed": False, "payload_digest": actual_digest, "signer_public_key_hex": pub_hex}
 
     try:
-        argv = list(_validate_cmd_argv(payload.get("command") or ()))
+        argv = replay_argv(_validate_cmd_argv(payload.get("command") or ()))
+    except OSError:
+        return {"ok": False, "status": "REPLAY_EXEC_ERROR"}
     except ValueError as exc:
         return {"ok": False, "status": "INVALID_COMMAND_ARGV", "error": scrub_sensitive_text(str(exc))[0]}
-    if any("<REDACTED_" in a for a in argv):
+    if argv is None:
         return {"ok": False, "status": "REPLAY_COMMAND_REDACTED"}
     try:
         r_rc, r_to, r_inc, r_out_sha, _r_err_sha, _r_out_b, _r_err_b = _run_cmd_process_group(argv, ws, max(1, int(timeout_sec)))

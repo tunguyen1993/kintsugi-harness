@@ -1,9 +1,8 @@
 """
 `KMI/1` (Kintsugi Micro-Index v1) Ultra-Low-Token Compiler & JIT Stub Engine.
 
-Reduces per-turn `CLAUDE.md` / `AGENTS.md` / `.cursor/rules/` context consumption
-by >92% compared to verbose Markdown harnesses while preserving 100% enforcement
-accuracy via Just-In-Time (JIT) `PreToolUse` rule expansion.
+Estimates per-turn context changes relative to verbose Markdown when using
+a compact rule index with Just-In-Time (JIT) `PreToolUse` rule expansion.
 """
 
 from __future__ import annotations
@@ -151,15 +150,26 @@ def render_jit_stub(finding: ScanFinding) -> str:
 
 def compute_token_savings_report(
     scars: Sequence[GoldenScar],
-    verbose_markdown: str,
+    verbose_markdown: str = "",
     turns_per_session: int = 50,
     active_domain: str | None = None,
 ) -> Dict[str, Any]:
     """Compare verbose Markdown skill context vs Global KMI/1 and Domain-Partitioned KMI/1 Shards."""
     kmi_text = render_kmi_index(scars)
-    measured_tokens = estimate_tokens(verbose_markdown)
-    has_verbose_input = bool(verbose_markdown and verbose_markdown.strip())
-    verbose_tokens = measured_tokens if has_verbose_input else len(scars) * 185
+    if verbose_markdown and verbose_markdown.strip():
+        baseline_source = "provided_markdown"
+    elif scars:
+        # SkillCompiler imports this module to render KMI.
+        from kintsugi.compiler import SkillCompiler
+
+        baseline_source = "compiled_markdown"
+        verbose_markdown = SkillCompiler(scars).render_skill_markdown(
+            "kintsugi-guardrails", "Verbose baseline comparison", scars,
+        )
+    else:
+        baseline_source = "none"
+        verbose_markdown = ""
+    verbose_tokens = estimate_tokens(verbose_markdown)
     kmi_tokens = estimate_tokens(kmi_text)
     saved_per_turn = max(0, verbose_tokens - kmi_tokens)
     reduction_pct = round((saved_per_turn / verbose_tokens) * 100.0, 1) if verbose_tokens else 0.0
@@ -181,6 +191,8 @@ def compute_token_savings_report(
             "doc_path": dom_meta["doc_path"],
             "rules_count": len(dom_scars),
             "domain_kmi_tokens_per_turn": dom_tok,
+            "domain_net_token_delta": dom_tok - verbose_tokens,
+            "domain_compression_ratio": round(dom_tok / verbose_tokens, 4) if verbose_tokens else 0.0,
             "domain_tokens_saved_per_turn": dom_saved,
             "domain_reduction_percent": dom_red_pct,
             "domain_tokens_saved_per_session": dom_saved * turns_per_session,
@@ -196,10 +208,13 @@ def compute_token_savings_report(
     return {
         "protocol": "KMI/1 (Kintsugi Micro-Index v1 + Domain-Routed Shards + JIT PreToolUse)",
         "rules_compiled": len(scars),
-        "baseline_source": "measured_markdown" if has_verbose_input else "estimated_rule_prose_fallback",
+        "baseline_source": baseline_source,
+        "token_count_kind": "estimated",
         "tokenizer": "heuristic_bpe_approx_4char",
         "verbose_tokens_per_turn": verbose_tokens,
         "kmi_tokens_per_turn": kmi_tokens,
+        "net_token_delta": kmi_tokens - verbose_tokens,
+        "compression_ratio": round(kmi_tokens / verbose_tokens, 4) if verbose_tokens else 0.0,
         "tokens_saved_per_turn": saved_per_turn,
         "reduction_percent": reduction_pct,
         "turns_per_session": turns_per_session,

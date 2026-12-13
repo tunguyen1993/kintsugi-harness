@@ -144,6 +144,7 @@ pub unsafe fn sha256_bytes_aarch64_hw(data: &[u8]) -> [u8; 32] {
 
     #[inline(always)]
     unsafe fn load_be_words(ptr: *const u8) -> uint32x4_t {
+        // SAFETY: Each caller supplies a full 16-byte quarter of a live SHA-256 block.
         let raw = unsafe { vld1q_u8(ptr) };
         #[cfg(target_endian = "little")]
         {
@@ -159,9 +160,13 @@ pub unsafe fn sha256_bytes_aarch64_hw(data: &[u8]) -> [u8; 32] {
     unsafe fn sha256_block_hw(state0: &mut uint32x4_t, state1: &mut uint32x4_t, ptr: *const u8) {
         // SAFETY: caller guarantees `ptr` points to at least 64 readable bytes and `SHA256_K` has 64 entries.
         let k_ptr = SHA256_K.as_ptr();
+        // SAFETY: The caller supplies 64 readable bytes, including bytes 0..16.
         let mut w0 = unsafe { load_be_words(ptr) };
+        // SAFETY: The caller supplies 64 readable bytes, including bytes 16..32.
         let mut w1 = unsafe { load_be_words(ptr.add(16)) };
+        // SAFETY: The caller supplies 64 readable bytes, including bytes 32..48.
         let mut w2 = unsafe { load_be_words(ptr.add(32)) };
+        // SAFETY: The caller supplies 64 readable bytes, including bytes 48..64.
         let mut w3 = unsafe { load_be_words(ptr.add(48)) };
 
         let mut abcd = *state0;
@@ -169,6 +174,7 @@ pub unsafe fn sha256_bytes_aarch64_hw(data: &[u8]) -> [u8; 32] {
 
         macro_rules! round4 {
             ($w:expr, $k_off:expr) => {{
+                // SAFETY: Round offsets are 0, 4, ..., 60, so all four words lie in `SHA256_K`.
                 let k = unsafe { vld1q_u32(k_ptr.add($k_off)) };
                 let wk = vaddq_u32($w, k);
                 let prev = abcd;
@@ -226,6 +232,7 @@ pub unsafe fn sha256_bytes_aarch64_hw(data: &[u8]) -> [u8; 32] {
 
     // SAFETY: `SHA256_INIT` has 8 elements; two 4-word aligned vector loads stay within bounds.
     let mut state0 = unsafe { vld1q_u32(SHA256_INIT.as_ptr()) };
+    // SAFETY: Words 4..8 are the last four initialized words of `SHA256_INIT`.
     let mut state1 = unsafe { vld1q_u32(SHA256_INIT.as_ptr().add(4)) };
 
     let chunks = data.chunks_exact(64);

@@ -15,6 +15,7 @@ use crate::cli::audit_cmds::{
     run_lexicon_cmd, run_memories_verify_cmd, run_s3_audit_cmd, run_step_audit_cmd,
     run_swarm_plan_cmd, run_task_pack_cmd, run_telemetry_cmd,
 };
+use crate::cli::flow_cmds::run_flow_guard_cmd;
 use crate::cli::rule_kml_cmds::{
     run_kml_cmd, run_policy_verify_cmd, run_rule_ir_check_cmd, run_rule_ir_compile_cmd,
     run_rule_ir_eval_cmd, run_scan_bytes_cmd,
@@ -61,6 +62,7 @@ fn dispatch_cli() {
         "rule-ir-compile" => run_rule_ir_compile_cmd(&args),
         "rule-ir-eval" => run_rule_ir_eval_cmd(&args),
         "policy-verify" => run_policy_verify_cmd(&args),
+        "flow-guard" => run_flow_guard_cmd(&args),
         "scan-bytes" => run_scan_bytes_cmd(&args),
         "bench" => cli_bench::run_core_bench(),
         "logforge-bench" => cli_bench::run_logforge_bench_cmd(&args),

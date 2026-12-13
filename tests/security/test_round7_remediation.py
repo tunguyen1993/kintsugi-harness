@@ -1,4 +1,4 @@
-"""Independent regression probes for Build #2 Round-7 security & liveness fixes (R6 audit closure)."""
+"""PYTEST_DONT_REWRITE — preserve callable bytecode and globals. Independent regression probes for Build #2 Round-7 security & liveness fixes (R6 audit closure)."""
 
 from __future__ import annotations
 

@@ -63,11 +63,17 @@ impl RulePrefilter {
         let ptr = haystack.as_ptr();
         // SAFETY: `lo0..hi2` and `NEON_BIT_WEIGHTS` are fixed 16-byte arrays.
         let v_lo0 = unsafe { vld1q_u8(self.lo0.as_ptr()) };
+        // SAFETY: `self.hi0` holds exactly 16 initialized bytes.
         let v_hi0 = unsafe { vld1q_u8(self.hi0.as_ptr()) };
+        // SAFETY: `self.lo1` holds exactly 16 initialized bytes.
         let v_lo1 = unsafe { vld1q_u8(self.lo1.as_ptr()) };
+        // SAFETY: `self.hi1` holds exactly 16 initialized bytes.
         let v_hi1 = unsafe { vld1q_u8(self.hi1.as_ptr()) };
+        // SAFETY: `self.lo2` holds exactly 16 initialized bytes.
         let v_lo2 = unsafe { vld1q_u8(self.lo2.as_ptr()) };
+        // SAFETY: `self.hi2` holds exactly 16 initialized bytes.
         let v_hi2 = unsafe { vld1q_u8(self.hi2.as_ptr()) };
+        // SAFETY: `NEON_BIT_WEIGHTS` contains all 16 bytes read by this load.
         let weights = unsafe { vld1q_u8(NEON_BIT_WEIGHTS.as_ptr()) };
         let mask_0f = vdupq_n_u8(0x0F);
 
@@ -75,7 +81,9 @@ impl RulePrefilter {
         while pos + 48 <= len {
             // SAFETY: `pos + 48 <= len` guarantees 3 consecutive 16-byte vector loads stay in-bounds.
             let v0 = unsafe { vld1q_u8(ptr.add(pos)) };
+            // SAFETY: `pos + 16 + 16 <= pos + 48 <= len`.
             let v1 = unsafe { vld1q_u8(ptr.add(pos + 16)) };
+            // SAFETY: `pos + 32 + 16 <= len` by the loop bound.
             let v2 = unsafe { vld1q_u8(ptr.add(pos + 32)) };
 
             let p0_a = v0;
@@ -83,7 +91,9 @@ impl RulePrefilter {
             let p2_a = vextq_u8::<2>(v0, v1);
             // SAFETY: nibble_filter_16_neon is a local wrapper; all args are NEON registers.
             let m0_a = unsafe { nibble_filter_16_neon(p0_a, v_lo0, v_hi0, mask_0f) };
+            // SAFETY: NEON is enabled and `p1_a` and both lookup tables are initialized vectors.
             let m1_a = unsafe { nibble_filter_16_neon(p1_a, v_lo1, v_hi1, mask_0f) };
+            // SAFETY: NEON is enabled and `p2_a` and both lookup tables are initialized vectors.
             let m2_a = unsafe { nibble_filter_16_neon(p2_a, v_lo2, v_hi2, mask_0f) };
             let cand0 = vandq_u8(vandq_u8(m0_a, m1_a), m2_a);
 
@@ -92,7 +102,9 @@ impl RulePrefilter {
             let p2_b = vextq_u8::<2>(v1, v2);
             // SAFETY: nibble_filter_16_neon is a local wrapper; all args are NEON registers.
             let m0_b = unsafe { nibble_filter_16_neon(p0_b, v_lo0, v_hi0, mask_0f) };
+            // SAFETY: NEON is enabled and `p1_b` and both lookup tables are initialized vectors.
             let m1_b = unsafe { nibble_filter_16_neon(p1_b, v_lo1, v_hi1, mask_0f) };
+            // SAFETY: NEON is enabled and `p2_b` and both lookup tables are initialized vectors.
             let m2_b = unsafe { nibble_filter_16_neon(p2_b, v_lo2, v_hi2, mask_0f) };
             let cand1 = vandq_u8(vandq_u8(m0_b, m1_b), m2_b);
 
@@ -111,11 +123,15 @@ impl RulePrefilter {
         while pos + 18 <= len {
             // SAFETY: `pos + 18 <= len` guarantees 16-byte loads at `pos`, `pos+1`, `pos+2` are in-bounds.
             let c0 = unsafe { vld1q_u8(ptr.add(pos)) };
+            // SAFETY: `pos + 1 + 16 <= pos + 18 <= len`.
             let c1 = unsafe { vld1q_u8(ptr.add(pos + 1)) };
+            // SAFETY: `pos + 2 + 16 <= len` by the loop bound.
             let c2 = unsafe { vld1q_u8(ptr.add(pos + 2)) };
             // SAFETY: nibble_filter_16_neon is a local wrapper; all args are NEON registers.
             let ma = unsafe { nibble_filter_16_neon(c0, v_lo0, v_hi0, mask_0f) };
+            // SAFETY: NEON is enabled and `c1` and both lookup tables are initialized vectors.
             let mb = unsafe { nibble_filter_16_neon(c1, v_lo1, v_hi1, mask_0f) };
+            // SAFETY: NEON is enabled and `c2` and both lookup tables are initialized vectors.
             let mc = unsafe { nibble_filter_16_neon(c2, v_lo2, v_hi2, mask_0f) };
             let cand = vandq_u8(vandq_u8(ma, mb), mc);
             if vmaxvq_u8(cand) != 0 {

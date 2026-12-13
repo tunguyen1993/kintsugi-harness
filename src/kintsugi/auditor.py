@@ -105,7 +105,7 @@ def run_posture_audit(
     gov_score = min(25, int(round((present_count / len(governance_files)) * 25)))
 
     # 3. Token efficiency & ledger density (max 20)
-    token_stats = compute_token_savings_report(scars, "")
+    token_stats = compute_token_savings_report(scars)
     token_score = 20 if token_stats["reduction_percent"] >= 85.0 and len(scars) >= 12 else 12
 
     total_score = min(100, code_score + gov_score + token_score)
@@ -125,6 +125,10 @@ def run_posture_audit(
         "findings_by_severity": counts,
         "governance_coverage": governance_files,
         "token_efficiency": {
+            "token_count_kind": token_stats["token_count_kind"],
+            "baseline_source": token_stats["baseline_source"],
+            "net_token_delta": token_stats["net_token_delta"],
+            "compression_ratio": token_stats["compression_ratio"],
             "kmi_tokens_per_turn": token_stats["kmi_tokens_per_turn"],
             "verbose_tokens_per_turn": token_stats["verbose_tokens_per_turn"],
             "reduction_percent": token_stats["reduction_percent"],
@@ -152,7 +156,7 @@ def render_audit_markdown(audit: Dict[str, Any]) -> str:
         f"| **Active Verified Scars** | `{audit['active_scars']}` rules |",
         f"| **Violations (`CRIT` / `HIGH` / `MED` / `LOW`)** | `{counts['CRITICAL']}` / `{counts['HIGH']}` / `{counts['MEDIUM']}` / `{counts['LOW']}` |",
         f"| **Active IDE/Agent Targets** | `{cov_str}` |",
-        f"| **`KMI/1` Per-Turn Context Cost** | **`~{te['kmi_tokens_per_turn']} tokens`** (vs `~{te['verbose_tokens_per_turn']}` verbose — **`{te['reduction_percent']}%` saved**) |",
-        f"| **Tokens Saved per 50-Turn Session** | **`~{te['tokens_saved_50_turns']:,} tokens`** |",
+        f"| **Estimated `KMI/1` Per-Turn Context Cost** | **`~{te['kmi_tokens_per_turn']} tokens`** (vs `~{te['verbose_tokens_per_turn']}` verbose — **`{te['reduction_percent']}%` saved**) |",
+        f"| **Estimated Tokens Saved per 50-Turn Session** | **`~{te['tokens_saved_50_turns']:,} tokens`** |",
     ]
     return "\n".join(lines)

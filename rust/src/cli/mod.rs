@@ -1,6 +1,7 @@
 //! Shared typed `ArgCursor` CLI parser, structured JSON error emitter, and help text (`kintsugi-rs`).
 
 pub mod audit_cmds;
+pub mod flow_cmds;
 pub mod rule_kml_cmds;
 pub mod scan_gate;
 
@@ -201,6 +202,7 @@ pub fn print_help() {
          \x20 kintsugi-rs rule-ir-compile [PATH|-]\n\
          \x20 kintsugi-rs rule-ir-eval --rule PATH|- [--lang LANG] [CODE_PATH|-]\n\
          \x20 kintsugi-rs policy-verify --bundle PATH [--trust-dir DIR] [--workspace PATH] [--allow-frozen]\n\
+         \x20 kintsugi-rs flow-guard <weakening|leak-scan|tree-hash|risk-tier> [...]\n\
          \x20 kintsugi-rs scan-bytes [PATH|-] [--delim SPEC] [--pattern STR] [--pattern-hex HEX] [--disable-simd] [--normalize] [--format json|offsets]\n\
          \x20 kintsugi-rs e2e-bench [PATH] [--warmup N] [--iters N] [--format json|text]\n\
          \x20 kintsugi-rs bench | scan-bench [PATH] | logforge-bench [...] | sha256-bench [...]\n\n\

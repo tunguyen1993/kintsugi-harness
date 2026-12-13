@@ -1,4 +1,4 @@
-"""Independent regression probes for Build #2 Round-6 security boundary hardening."""
+"""PYTEST_DONT_REWRITE — preserve callable bytecode and globals. Independent regression probes for Build #2 Round-6 security boundary hardening."""
 
 from __future__ import annotations
 
@@ -169,6 +169,9 @@ class TestRound6Remediation(unittest.TestCase):
         # Direct unit check of _sanitize_child_fds relocating pipe write_fd <= 2 if needed.
         self.assertTrue(callable(_sanitize_child_fds))
 
+    # The callback fingerprints sys. Use interpreter streams and hooks, free of pytest wrappers.
+    @mock.patch.multiple(sys, stdin=sys.__stdin__, stdout=sys.__stdout__, stderr=sys.__stderr__,
+                         excepthook=sys.__excepthook__, unraisablehook=sys.__unraisablehook__)
     def test_kh_b2_r5_sec_002_dynamic_namespace_and_dependency_mutations_blocked(self) -> None:
         registry = ToolRegistry()
         runner = SecureRunner(allow_trusted_host_callables=True, attestation_authority=registry.authority)

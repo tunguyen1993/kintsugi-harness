@@ -1,4 +1,4 @@
-"""Comprehensive unit, security, and checkpoint/resume tests for Stage 2 ToolComposer."""
+"""PYTEST_DONT_REWRITE — preserve callable bytecode and globals. Comprehensive unit, security, and checkpoint/resume tests for Stage 2 ToolComposer."""
 
 from __future__ import annotations
 

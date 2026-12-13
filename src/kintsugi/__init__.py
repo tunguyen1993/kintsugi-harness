@@ -9,10 +9,11 @@ from __future__ import annotations
 import importlib
 from typing import Dict, Tuple
 
-__version__ = "4.2.0"
+__version__ = "4.3.0"
 GATE_ARCHITECTURE_VERSION = "4.0"
 EVOLUTION_ENGINE_VERSION = "4.1"
 VERIFICATION_ENGINE_VERSION = "4.2"
+FLOW_ENGINE_VERSION = "4.3"
 
 _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     # Core models & scanning
@@ -244,6 +245,14 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "MultiTULLVMIRCPG": ("kintsugi.crs_engine", "MultiTULLVMIRCPG"),
     "NativeSanitizerCoverageCRS": ("kintsugi.crs_engine", "NativeSanitizerCoverageCRS"),
     "StrippedBinaryConcolicLifter": ("kintsugi.crs_engine", "StrippedBinaryConcolicLifter"),
+    # FlowEngine 4.3 (Deterministic Two-Track Execution & Verification)
+    "FlowEngine": ("kintsugi.flow", "FlowEngine"),
+    "TwoTrackScope": ("kintsugi.flow", "TwoTrackScope"),
+    "analyze_test_source": ("kintsugi.flow", "analyze_test_source"),
+    "compute_content_tree_hash": ("kintsugi.flow", "compute_content_tree_hash"),
+    "scan_file_leaks_chunked": ("kintsugi.flow", "scan_file_leaks_chunked"),
+    "sign_cross_family_receipt": ("kintsugi.flow", "sign_cross_family_receipt"),
+    "verify_cross_family_receipt": ("kintsugi.flow", "verify_cross_family_receipt"),
 }
 
 __all__ = [
@@ -251,6 +260,14 @@ __all__ = [
     "GATE_ARCHITECTURE_VERSION",
     "EVOLUTION_ENGINE_VERSION",
     "VERIFICATION_ENGINE_VERSION",
+    "FLOW_ENGINE_VERSION",
+    "FlowEngine",
+    "TwoTrackScope",
+    "analyze_test_source",
+    "compute_content_tree_hash",
+    "scan_file_leaks_chunked",
+    "sign_cross_family_receipt",
+    "verify_cross_family_receipt",
     "run_and_sign_verification_bundle",
     "verify_and_replay_bundle",
     "export_verification_intoto_v1",

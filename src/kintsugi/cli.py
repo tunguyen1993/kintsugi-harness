@@ -22,7 +22,7 @@ def _bind_cli_symbols(command: Optional[str]) -> None:
         from kintsugi.models import FailureTrace, Severity
         from kintsugi.packs import install_skill_pack, list_installed_packs, load_installed_pack_scars
         g.update(ScarLedger=ScarLedger, FailureTrace=FailureTrace, Severity=Severity, install_skill_pack=install_skill_pack, list_installed_packs=list_installed_packs, load_installed_pack_scars=load_installed_pack_scars)
-    if cmd in ("init", "compile", "record", "packs", "install-pack", "learn", "token-report", "evolve"):
+    if cmd in ("init", "compile", "record", "packs", "install-pack", "learn", "evolve"):
         from kintsugi.compiler import SkillCompiler
         g["SkillCompiler"] = SkillCompiler
     if cmd in ("scan", "autofix", "audit"):
@@ -522,12 +522,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--format", choices=["json", "text"], default="json")
 
     # tools (Stage 1 Capability Fabric & vertical slice runner)
-    p_tls = sub.add_parser("tools", help="Stage 1 ToolRegistry, passive discovery, verification & vertical slice execution")
-    p_tls.add_argument(
-        "tools_action",
-        choices=["discover", "list", "inspect", "verify", "vertical-slice"],
-        help="Capability Fabric operation",
-    )
+    p_tls = sub.add_parser("tools", help="Check project tools, install portable review, or manage the ToolRegistry")
+    actions = ("doctor", "setup", "discover", "list", "inspect", "verify", "vertical-slice")
+    p_tls.add_argument("tools_action", choices=actions, help="doctor checks local tools, setup installs offline review")
     p_tls.add_argument("tool_id_pos", nargs="?", default=None, help="Optional tool_id for inspect/verify")
     p_tls.add_argument("--workspace", default=".", help="Trusted workspace root")
     p_tls.add_argument("--registry", default=".kintsugi/tool_registry.json", help="Tool registry JSON path")
@@ -759,14 +756,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             ledger = _load_or_seed_ledger(args.ledger)
             scars = ledger.all()
-        verbose_md = SkillCompiler(scars).render_skill_markdown(
-            "kintsugi-guardrails",
-            "Verbose baseline comparison",
-            scars,
-        )
         stats = compute_token_savings_report(
             scars,
-            verbose_md,
             turns_per_session=args.turns,
             active_domain=getattr(args, "domain", None),
         )
@@ -788,7 +779,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 else stats["kmi_preview"]
             )
             print(
-                f"=== Kintsugi KMI/1 & Domain-Partitioned Token-Compression Benchmark ({stats['rules_compiled']} active scars) ===\n"
+                f"=== Kintsugi KMI/1 & Domain-Partitioned Token-Compression Benchmark — estimated tokens ({stats['rules_compiled']} active scars) ===\n"
                 f"• 1. Full Verbose Markdown (All Domains) : ~{stats['verbose_tokens_per_turn']} tokens/turn\n"
                 f"• 2. Global KMI/1 Compressed Wire Index  : ~{stats['kmi_tokens_per_turn']} tokens/turn "
                 f"({stats['reduction_percent']}% reduction, {stats['tokens_saved_per_turn']} tokens saved/turn, ~{stats['tokens_saved_per_session']:,} tokens/{stats['turns_per_session']} turns)\n"
@@ -1592,6 +1583,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(cfg_dict, indent=2, ensure_ascii=False))
         return 0
 
+    if args.command == "tools" and args.tools_action in {"doctor", "setup"}:
+        from kintsugi.project_tools import run_project_tools
+        return run_project_tools(args)
     if args.command in {"tools", "capability"}:
         from kintsugi.capability import (
             AttestationAuthority,

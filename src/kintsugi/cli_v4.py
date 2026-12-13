@@ -124,6 +124,12 @@ def register_v4_parsers(sub: Any) -> None:
     p_vfr.add_argument("--strict-stdout", action="store_true", help="Require byte-identical stdout SHA-256 on replay")
     p_vfr.add_argument("--timeout", type=int, default=120, help="Replay command timeout seconds")
 
+    from kintsugi.flow.cli_flow import register_flow_parsers
+    from kintsugi.flow.cli_review import register_review_parsers
+
+    register_flow_parsers(sub)
+    register_review_parsers(sub)
+
 
 def _handle_gate_cmd(args: Any, load_or_seed_ledger: Callable[[str | Path, str | Path], Any]) -> int:
     act = args.gate_action
@@ -229,6 +235,10 @@ def handle_v4_cli_commands(
 ) -> Optional[int]:
     """Dispatch v4.0/v4.1/v4.2 CLI subcommands cleanly. Returns exit code or `None`."""
     cmd = getattr(args, "command", None)
+    if cmd in ("demo", "review"):
+        from kintsugi.flow.cli_review import handle_review_cli
+
+        return handle_review_cli(args)
     if cmd == "gate":
         return _handle_gate_cmd(args, load_or_seed_ledger)
 
@@ -437,5 +447,10 @@ def handle_v4_cli_commands(
             return 2
         print(json.dumps(rep, indent=2, ensure_ascii=False))
         return 0 if rep.get("ok") else 1
+
+    if cmd == "flow":
+        from kintsugi.flow.cli_flow import handle_flow_cli
+
+        return handle_flow_cli(args)
 
     return None

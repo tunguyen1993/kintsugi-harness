@@ -1,4 +1,4 @@
-"""Round-14 remediation tests for Build #2 finding KH-B2-R13-SEC-001 and Linux Landlock parity.
+"""PYTEST_DONT_REWRITE — preserve callable bytecode and globals. Round-14 remediation tests for Build #2 finding KH-B2-R13-SEC-001 and Linux Landlock parity.
 
 Verifies zero-constructor, zero-method, lifecycle-pinned contract handling across
 `SecureRunner.run()`, `execute_trusted_host_adapter()`, and `ExecutionReceipt`

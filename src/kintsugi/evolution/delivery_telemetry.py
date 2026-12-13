@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 from kintsugi import __version__
+from kintsugi.evolution.delivery_telemetry_metrics import client_metrics, legacy_baseline, patch_trials
 
 try:
     import fcntl
@@ -291,12 +292,26 @@ def _apply_efficacy_outcome(rec: Dict[str, Any], passed: bool) -> bool:
     return (not was_frozen) and _is_efficacy_frozen(rec)
 
 
+def _rebuild_efficacy(store: Dict[str, Any]) -> None:
+    trials = patch_trials(store["envelopes"].values())
+    if "efficacy_base" not in store:
+        store["efficacy_base"] = legacy_baseline(store["efficacy"], trials)
+    efficacy = {item: dict(rec) for item, rec in store["efficacy_base"].items()}
+    for key, patch in trials:
+        for item in patch.items:
+            store["applied_outcomes"].add("|".join((*key, item)))
+            rec = efficacy.setdefault(item, {"id": item, "wins": 0, "losses": 0, "trials": 0,
+                                             "consecutive_losses": 0, "frozen": False, "freeze_reason": None})
+            _apply_efficacy_outcome(rec, patch.passed is True)
+    store["efficacy"] = efficacy
+
+
 def _load_store(store_path: Path) -> Dict[str, Any]:
     raw = read_regular_text_secure(store_path, MAX_TELEMETRY_FILE_BYTES)
     if raw is None:
         return {
             "schema": DELIVERY_TELEMETRY_SCHEMA, "schema_version": SCHEMA_VERSION,
-            "updated_at_utc": 0, "envelopes": {}, "efficacy": {}, "applied_outcomes": set(),
+            "updated_at_utc": 0, "envelopes": {}, "efficacy": {}, "efficacy_base": {}, "applied_outcomes": set(),
         }
     if len(raw) == 0 or not raw.strip():
         raise ValueError("CORRUPT_EMPTY_TELEMETRY_STORE")
@@ -321,8 +336,7 @@ def _load_store(store_path: Path) -> Dict[str, Any]:
     if "efficacy" not in doc or not isinstance(doc["efficacy"], dict):
         raise ValueError("UNRECOGNIZED_TELEMETRY_STORE: missing or invalid 'efficacy' object")
     envelopes, efficacy = doc["envelopes"], doc["efficacy"]
-    needs_backfill = "applied_outcomes" not in doc
-    if needs_backfill:
+    if "applied_outcomes" not in doc:
         applied_outcomes: Set[str] = set()
     elif isinstance(doc["applied_outcomes"], list) and all(isinstance(x, str) for x in doc["applied_outcomes"]):
         applied_outcomes = set(doc["applied_outcomes"])
@@ -362,29 +376,31 @@ def _load_store(store_path: Path) -> Dict[str, Any]:
         for opt_b in ("passed", "patch_passed"):
             if env.get(opt_b) is not None and not isinstance(env[opt_b], bool):
                 raise ValueError(f"INVALID_TELEMETRY_STORE: CORRUPT_ENVELOPE_{opt_b.upper()}: {k}")
-    for k, rec in efficacy.items():
-        if not isinstance(rec, dict):
-            raise ValueError(f"INVALID_TELEMETRY_STORE: EFFICACY_NOT_OBJECT: {k}")
-        for opt_s in ("id", "freeze_reason"):
-            if rec.get(opt_s) is not None and not isinstance(rec[opt_s], str):
-                raise ValueError(f"INVALID_TELEMETRY_STORE: CORRUPT_EFFICACY_{opt_s.upper()}: {k}")
-        for cnt_fld in ("wins", "losses", "trials", "consecutive_losses"):
-            _chk_int(rec.get(cnt_fld, 0), _U32_MAX, f"CORRUPT_EFFICACY_{cnt_fld.upper()}", k)
-        if "frozen" in rec and not isinstance(rec["frozen"], bool):
-            raise ValueError(f"INVALID_TELEMETRY_STORE: CORRUPT_EFFICACY_FROZEN: {k}")
-        if "last_updated_utc" in rec:
-            _chk_int(rec["last_updated_utc"], _U64_MAX, "CORRUPT_EFFICACY_LAST_UPDATED_UTC", k)
-    if needs_backfill:
-        for env in envelopes.values():
-            p_dig = env.get("patch_digest") or ""
-            if env.get("patch_bound") is True and env.get("included_before_first_patch") is True and p_dig:
-                for item_id in (*env.get("capsule_ids", ()), *env.get("pitfall_ids", ())):
-                    applied_outcomes.add(f"{env['client']}|{env['session_id']}|{p_dig}|{item_id}")
-    return {
+    base = doc.get("efficacy_base", {})
+    if not isinstance(base, dict):
+        raise ValueError("INVALID_TELEMETRY_STORE: CORRUPT_EFFICACY_BASE")
+    for records in (efficacy, base):
+        for k, rec in records.items():
+            if not isinstance(rec, dict):
+                raise ValueError(f"INVALID_TELEMETRY_STORE: EFFICACY_NOT_OBJECT: {k}")
+            for opt_s in ("id", "freeze_reason"):
+                if rec.get(opt_s) is not None and not isinstance(rec[opt_s], str):
+                    raise ValueError(f"INVALID_TELEMETRY_STORE: CORRUPT_EFFICACY_{opt_s.upper()}: {k}")
+            for cnt_fld in ("wins", "losses", "trials", "consecutive_losses"):
+                _chk_int(rec.get(cnt_fld, 0), _U32_MAX, f"CORRUPT_EFFICACY_{cnt_fld.upper()}", k)
+            if "frozen" in rec and not isinstance(rec["frozen"], bool):
+                raise ValueError(f"INVALID_TELEMETRY_STORE: CORRUPT_EFFICACY_FROZEN: {k}")
+            if "last_updated_utc" in rec:
+                _chk_int(rec["last_updated_utc"], _U64_MAX, "CORRUPT_EFFICACY_LAST_UPDATED_UTC", k)
+    store = {
         "schema": DELIVERY_TELEMETRY_SCHEMA, "schema_version": SCHEMA_VERSION,
         "updated_at_utc": updated_at_utc, "envelopes": envelopes, "efficacy": efficacy,
         "applied_outcomes": applied_outcomes,
     }
+    if "efficacy_base" in doc:
+        store["efficacy_base"] = base
+    _rebuild_efficacy(store)
+    return store
 
 
 def _save_store(store_path: Path, store: Dict[str, Any]) -> None:
@@ -397,7 +413,7 @@ def _save_store(store_path: Path, store: Dict[str, Any]) -> None:
     payload = {
         "schema": DELIVERY_TELEMETRY_SCHEMA, "schema_version": SCHEMA_VERSION,
         "updated_at_utc": int(store.get("updated_at_utc", 0)),
-        "envelopes": ordered_envs, "efficacy": ordered_eff,
+        "envelopes": ordered_envs, "efficacy": ordered_eff, "efficacy_base": store["efficacy_base"],
         "applied_outcomes": sorted(store.get("applied_outcomes", ())),
     }
     atomic_write_text_secure(store_path, json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n", mode=0o600)
@@ -490,18 +506,12 @@ def record_telemetry_event(
                 is_first = first_patch
             env["patch_bound"], env["patch_digest"], env["passed"] = True, p_dig, passed
             env["first_patch"], env["patch_bound_at_utc"], env["stage"] = is_first, now, "patch_bound"
-            tracked_ids = sorted(set(env.get("capsule_ids", [])) | set(env.get("pitfall_ids", [])))
-            if bool(env["included_before_first_patch"]) and tracked_ids:
-                applied_outcomes: Set[str] = store["applied_outcomes"]
-                for item_id in tracked_ids:
-                    dedup_key = f"{client}|{env['session_id']}|{p_dig}|{item_id}"
-                    if dedup_key in applied_outcomes:
-                        continue
-                    applied_outcomes.add(dedup_key)
-                    efficacy_updated = True
-                    rec = efficacy.setdefault(item_id, {"id": item_id, "wins": 0, "losses": 0, "trials": 0, "consecutive_losses": 0, "frozen": False, "freeze_reason": None})
-                    if _apply_efficacy_outcome(rec, bool(passed)):
-                        newly_frozen.append(item_id)
+            previous = efficacy
+            _rebuild_efficacy(store)
+            efficacy = store["efficacy"]
+            efficacy_updated = efficacy != previous
+            newly_frozen = sorted(item for item, rec in efficacy.items()
+                                  if _is_efficacy_frozen(rec) and not _is_efficacy_frozen(previous.get(item, {})))
 
         store["updated_at_utc"] = now
         _save_store(store_path, store)
@@ -523,28 +533,11 @@ def build_telemetry_report(store_path: Path) -> Dict[str, Any]:
     clients_report: Dict[str, Dict[str, Any]] = {}
     total_sessions_all = 0
     for client in sorted(SUPPORTED_CLIENTS):
-        all_sessions, included_sessions = set(), set()
-        issued_count = patch_bound_count = patch_passed_count = 0
-        for env in envelopes.values():
-            if env["client"] != client:
-                continue
-            issued_count += 1
-            all_sessions.add(str(env["session_id"]))
-            if bool(env.get("included_before_first_patch")):
-                included_sessions.add(str(env["session_id"]))
-            if bool(env.get("patch_bound")):
-                patch_bound_count += 1
-                if env.get("passed") is True:
-                    patch_passed_count += 1
-        tot_s, inc_s = len(all_sessions), len(included_sessions)
-        total_sessions_all += tot_s
+        metrics = client_metrics(env for env in envelopes.values() if env["client"] == client)
+        total_sessions_all += metrics["total_sessions"]
         clients_report[client] = {
-            "client": client, "total_sessions": tot_s, "issued_count": issued_count,
-            "included_before_first_patch_count": inc_s,
-            "included_before_first_patch_rate": round(inc_s / tot_s, 4) if tot_s > 0 else 0.0,
-            "patch_bound_count": patch_bound_count, "patch_passed_count": patch_passed_count,
-            "patch_pass_rate": round(patch_passed_count / patch_bound_count, 4) if patch_bound_count > 0 else 0.0,
-            "gate_3_min_10_sessions_met": tot_s >= GATE_3_MIN_SESSIONS,
+            "client": client, **metrics,
+            "gate_3_min_10_sessions_met": metrics["total_sessions"] >= GATE_3_MIN_SESSIONS,
         }
     frozen_ids = sorted(k for k, v in efficacy.items() if _is_efficacy_frozen(v))
     efficacy_table = [

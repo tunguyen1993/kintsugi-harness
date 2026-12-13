@@ -1,4 +1,4 @@
-"""Comprehensive unit & integration tests for Stage 1 SecureRunner, ExperienceStore & Orchestrator."""
+"""PYTEST_DONT_REWRITE — preserve callable bytecode and globals. Comprehensive unit & integration tests for Stage 1 SecureRunner, ExperienceStore & Orchestrator."""
 
 from __future__ import annotations
 
