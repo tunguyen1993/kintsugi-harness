@@ -352,3 +352,12 @@ def test_v43_06_cli_and_version_parity_430():
 
         rc_m, out_m, _ = _run_py_cli("flow", "metrics", "--workspace", str(ws))
         assert rc_m == 0 and out_m["delivered_count"] == 1
+
+
+def test_v43_07_format_leak_tag_strict_static_allowlist():
+    from kintsugi.flow.guards import _format_leak_tag
+
+    assert _format_leak_tag("GITHUB_TOKEN") == "secret_leak:GITHUB_TOKEN"
+    assert _format_leak_tag("PRIVATE_RFC1918_IPV4") == "network_leak:PRIVATE_RFC1918_IPV4"
+    assert _format_leak_tag("LOCAL_USER_PATH") == "local_path_leak:LOCAL_USER_PATH"
+    assert _format_leak_tag("RAW_SENSITIVE_VALUE") == "secret_leak:UNKNOWN_CATEGORY"

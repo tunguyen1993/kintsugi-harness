@@ -68,7 +68,7 @@
     "src/kintsugi/flow/cli_flow.py": "0780496af4f4df46ab58e74b390bace7ef8167797e022be20dff20ce6b3487d6",
     "src/kintsugi/flow/cli_review.py": "2edf2f1a1a1627e824080a044cae2d0392408997881c71188163d6734dc22e32",
     "src/kintsugi/flow/engine.py": "5fcd67f03a51e062350e2a65a6f2d02745c7241384937a2cca1e5eadbfe291b7",
-    "src/kintsugi/flow/guards.py": "71f83f3a890b857a4d5ec5e9ece38b8e6704d03d63d7b324f28349dafbbc54c5",
+    "src/kintsugi/flow/guards.py": "415879b26cd481b44ef65cfafd5e92d9dcb9c6325b03d4742c7fd74b424edc07",
     "src/kintsugi/flow/review_io.py": "fb03990af1b5f5d5f5e7ed82ad85c5d16d168e8e40a3369ce453dcd6c59a81d6",
     "src/kintsugi/flow/test_diff_ast.py": "011ce3f70705f8ac99c7fd08e4129c889c7cd96201f6b9d7d33e7311283830d0",
     "src/kintsugi/flow/types.py": "7c8783a44817be1323d6eccf9f1b5c75cc43f7b067f93e788bd73fed8f0541fb",

@@ -332,7 +332,10 @@ LEAK_CATEGORY_MAP: Dict[str, str] = {
 
 
 def _format_leak_tag(cat: str) -> str:
-    return LEAK_CATEGORY_MAP.get(cat, f"secret_leak:{cat}")
+    for known_cat, label in LEAK_CATEGORY_MAP.items():
+        if cat == known_cat:
+            return label
+    return "secret_leak:UNKNOWN_CATEGORY"
 
 
 def _scan_text_window_leaks(text: str, public_external: bool, findings: set[str]) -> None:
