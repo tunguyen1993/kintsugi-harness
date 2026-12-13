@@ -719,17 +719,22 @@ fn clean_code_segment_for_not_regex(line_src: &str, match_hint: &str) -> String 
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = quote {
-            raw_cur.push(b as char);
-            if b == b'\\' && i + 1 < bytes.len() {
-                raw_cur.push(bytes[i + 1] as char);
-                i += 2;
+            if b == b'\\' {
+                raw_cur.push('\\');
+                i += 1;
+                if let Some(esc_ch) = line_src[i..].chars().next() {
+                    raw_cur.push(esc_ch);
+                    i += esc_ch.len_utf8();
+                }
                 continue;
             }
+            let ch = line_src[i..].chars().next().unwrap_or(' ');
+            raw_cur.push(ch);
             if b == q {
                 quote = None;
                 cleaned.push(q as char);
             }
-            i += 1;
+            i += ch.len_utf8();
             continue;
         }
         if b == b'#' || (b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/') {
