@@ -6,18 +6,18 @@ use std::path::{Path, PathBuf};
 
 use super::workspace::is_dangerous_rm_target_with_ws_opt;
 
-pub fn split_shell_stages_and_pipelines(cmd: &str) -> (Vec<Vec<String>>, Vec<String>) {
-    let mut segments: Vec<String> = Vec::new();
+fn split_unquoted_shell_parts(input: &str, split_chains: bool) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
     let mut cur = String::new();
-    let bytes = cmd.as_bytes();
+    let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
     let mut in_sq = false;
     let mut in_dq = false;
-    while i < bytes.len() {
-        let ch = bytes[i] as char;
-        if ch == '\\' && !in_sq && i + 1 < bytes.len() {
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && !in_sq && i + 1 < chars.len() {
             cur.push(ch);
-            cur.push(bytes[i + 1] as char);
+            cur.push(chars[i + 1]);
             i += 2;
             continue;
         }
@@ -34,17 +34,24 @@ pub fn split_shell_stages_and_pipelines(cmd: &str) -> (Vec<Vec<String>>, Vec<Str
             continue;
         }
         if !in_sq && !in_dq {
-            if i + 1 < bytes.len()
-                && ((bytes[i] == b'&' && bytes[i + 1] == b'&')
-                    || (bytes[i] == b'|' && bytes[i + 1] == b'|'))
-            {
-                segments.push(cur.clone());
-                cur.clear();
-                i += 2;
-                continue;
-            }
-            if ch == ';' || ch == '\n' {
-                segments.push(cur.clone());
+            if split_chains {
+                if i + 1 < chars.len()
+                    && ((chars[i] == '&' && chars[i + 1] == '&')
+                        || (chars[i] == '|' && chars[i + 1] == '|'))
+                {
+                    parts.push(std::mem::take(&mut cur));
+                    i += 2;
+                    continue;
+                }
+                if ch == ';' || ch == '\n' {
+                    parts.push(std::mem::take(&mut cur));
+                    i += 1;
+                    continue;
+                }
+            } else if ch == '|' {
+                if !cur.trim().is_empty() {
+                    parts.push(cur.trim().to_string());
+                }
                 cur.clear();
                 i += 1;
                 continue;
@@ -54,52 +61,17 @@ pub fn split_shell_stages_and_pipelines(cmd: &str) -> (Vec<Vec<String>>, Vec<Str
         i += 1;
     }
     if !cur.trim().is_empty() {
-        segments.push(cur);
+        parts.push(if split_chains { cur } else { cur.trim().to_string() });
     }
+    parts
+}
 
+pub fn split_shell_stages_and_pipelines(cmd: &str) -> (Vec<Vec<String>>, Vec<String>) {
+    let segments = split_unquoted_shell_parts(cmd, true);
     let mut pipelines = Vec::new();
     let mut single_stages = Vec::new();
     for seg in segments {
-        let mut stages = Vec::new();
-        let mut buf = String::new();
-        let sb = seg.as_bytes();
-        let mut j = 0;
-        let mut sq = false;
-        let mut dq = false;
-        while j < sb.len() {
-            let c = sb[j] as char;
-            if c == '\\' && !sq && j + 1 < sb.len() {
-                buf.push(c);
-                buf.push(sb[j + 1] as char);
-                j += 2;
-                continue;
-            }
-            if c == '\'' && !dq {
-                sq = !sq;
-                buf.push(c);
-                j += 1;
-                continue;
-            }
-            if c == '"' && !sq {
-                dq = !dq;
-                buf.push(c);
-                j += 1;
-                continue;
-            }
-            if c == '|' && !sq && !dq {
-                if !buf.trim().is_empty() {
-                    stages.push(buf.trim().to_string());
-                }
-                buf.clear();
-                j += 1;
-                continue;
-            }
-            buf.push(c);
-            j += 1;
-        }
-        if !buf.trim().is_empty() {
-            stages.push(buf.trim().to_string());
-        }
+        let stages = split_unquoted_shell_parts(&seg, false);
         if stages.len() >= 2 {
             pipelines.push(stages.clone());
         }
@@ -577,4 +549,49 @@ pub fn audit_shell_command_argv_inner(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn split_shell_stages_preserves_utf8() {
+        let (pipelines, stages) =
+            split_shell_stages_and_pipelines("echo 'café 🚀' | wc -c && rm -rf build/dự_án && echo \\é");
+        assert_eq!(stages, vec!["echo 'café 🚀'", "wc -c", "rm -rf build/dự_án", "echo \\é"]);
+        assert_eq!(pipelines, vec![vec!["echo 'café 🚀'", "wc -c"]]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_shell_command_blocks_utf8_symlink_rm() {
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let ws = std::env::temp_dir().join(format!(
+            "kintsugi_shell_utf8_{}_{uniq}",
+            std::process::id()
+        ));
+        let build_dir = ws.join("build");
+        let src_dir = ws.join("src");
+        fs::create_dir_all(&build_dir).unwrap();
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(build_dir.join("dự_án")).unwrap();
+        std::os::unix::fs::symlink(&src_dir, build_dir.join("café")).unwrap();
+
+        assert!(
+            audit_shell_command_argv_with_ws("rm -rf build/dự_án", &ws, false).is_none(),
+            "non-symlink UTF-8 subdir inside build/ should remain allowed"
+        );
+        assert!(
+            audit_shell_command_argv_with_ws("rm -rf build/café", &ws, false).is_some(),
+            "rm -rf targeting UTF-8 symlink to protected src/ must be blocked"
+        );
+
+        let _ = fs::remove_dir_all(&ws);
+    }
 }
