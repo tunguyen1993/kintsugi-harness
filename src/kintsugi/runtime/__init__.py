@@ -97,6 +97,22 @@ _LAZY_RUNTIME_EXPORTS: Dict[str, Tuple[str, str]] = {
     "BrokerCommitResult": ("kintsugi.runtime.workspace_broker", "BrokerCommitResult"),
     "BrokeredWorkflowFinalizer": ("kintsugi.runtime.workspace_broker", "BrokeredWorkflowFinalizer"),
     "ReconciliationConflictError": ("kintsugi.runtime.workspace_broker", "ReconciliationConflictError"),
+    # kintsugi.runtime.agent_loop_guard (PLE v2.8 backport)
+    "CompactionHysteresis": ("kintsugi.runtime.agent_loop_guard", "CompactionHysteresis"),
+    "RuntimeScar": ("kintsugi.runtime.agent_loop_guard", "RuntimeScar"),
+    "SessionRuntimeScarLedger": ("kintsugi.runtime.agent_loop_guard", "SessionRuntimeScarLedger"),
+    "VerifierStatus": ("kintsugi.runtime.agent_loop_guard", "VerifierStatus"),
+    "build_leaked_tool_recovery_prompt": ("kintsugi.runtime.agent_loop_guard", "build_leaked_tool_recovery_prompt"),
+    "build_packaging_countdown_prompt": ("kintsugi.runtime.agent_loop_guard", "build_packaging_countdown_prompt"),
+    "classify_verifier_verdict": ("kintsugi.runtime.agent_loop_guard", "classify_verifier_verdict"),
+    "compact_anthropic_history": ("kintsugi.runtime.agent_loop_guard", "compact_anthropic_history"),
+    "compact_openai_history": ("kintsugi.runtime.agent_loop_guard", "compact_openai_history"),
+    "compact_text_middle": ("kintsugi.runtime.agent_loop_guard", "compact_text_middle"),
+    "estimate_message_tokens": ("kintsugi.runtime.agent_loop_guard", "estimate_message_tokens"),
+    "has_leaked_tool_call": ("kintsugi.runtime.agent_loop_guard", "has_leaked_tool_call"),
+    "is_premature_exit": ("kintsugi.runtime.agent_loop_guard", "is_premature_exit"),
+    "partition_tool_execution_batches": ("kintsugi.runtime.agent_loop_guard", "partition_tool_execution_batches"),
+    "strict_utf8_replace": ("kintsugi.runtime.agent_loop_guard", "strict_utf8_replace"),
 }
 
 __all__ = list(_LAZY_RUNTIME_EXPORTS.keys())

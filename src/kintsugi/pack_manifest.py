@@ -38,6 +38,7 @@ CORE_MODULES: Tuple[str, ...] = (
     "runtime.verification_bundle",
     "runtime.workspace_broker",
     "runtime.safety_block_guard",
+    "runtime.agent_loop_guard",
 )
 
 PACK_MANIFEST: Dict[str, Tuple[str, ...]] = {

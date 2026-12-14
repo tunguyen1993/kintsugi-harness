@@ -253,6 +253,17 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "scan_file_leaks_chunked": ("kintsugi.flow", "scan_file_leaks_chunked"),
     "sign_cross_family_receipt": ("kintsugi.flow", "sign_cross_family_receipt"),
     "verify_cross_family_receipt": ("kintsugi.flow", "verify_cross_family_receipt"),
+    # Runtime Agent Loop Guard (PLE v2.8 battle-tested backport)
+    "CompactionHysteresis": ("kintsugi.runtime.agent_loop_guard", "CompactionHysteresis"),
+    "SessionRuntimeScarLedger": ("kintsugi.runtime.agent_loop_guard", "SessionRuntimeScarLedger"),
+    "VerifierStatus": ("kintsugi.runtime.agent_loop_guard", "VerifierStatus"),
+    "classify_verifier_verdict": ("kintsugi.runtime.agent_loop_guard", "classify_verifier_verdict"),
+    "compact_anthropic_history": ("kintsugi.runtime.agent_loop_guard", "compact_anthropic_history"),
+    "compact_openai_history": ("kintsugi.runtime.agent_loop_guard", "compact_openai_history"),
+    "compact_text_middle": ("kintsugi.runtime.agent_loop_guard", "compact_text_middle"),
+    "has_leaked_tool_call": ("kintsugi.runtime.agent_loop_guard", "has_leaked_tool_call"),
+    "partition_tool_execution_batches": ("kintsugi.runtime.agent_loop_guard", "partition_tool_execution_batches"),
+    "strict_utf8_replace": ("kintsugi.runtime.agent_loop_guard", "strict_utf8_replace"),
 }
 
 __all__ = [
@@ -421,6 +432,16 @@ __all__ = [
     "ToolWire",
     "TraceDoctor",
     "ProofPack",
+    "CompactionHysteresis",
+    "SessionRuntimeScarLedger",
+    "VerifierStatus",
+    "classify_verifier_verdict",
+    "compact_anthropic_history",
+    "compact_openai_history",
+    "compact_text_middle",
+    "has_leaked_tool_call",
+    "partition_tool_execution_batches",
+    "strict_utf8_replace",
 ]
 
 
