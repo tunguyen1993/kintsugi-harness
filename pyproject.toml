@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kintsugi-harness"
-version = "4.3.0"
-description = "Kintsugi Harness v4.3.0 (Gate 4.0 · Evolution 4.1 · VerificationBundle/1 & Software Garden 4.2 · FlowEngine 4.3) — Zero-dependency Rust & Python security guardrails, 7-Domain Typed Obligation Prover, Two-Track Code/PR Workflow & 5-Language Test Weakening Guard, 80-Entry Low-Tier Pitfall Lexicon (LT-001..LT-080), 9 Signature-Guarded Capsules, Cloud Sandbox CLI, DeliveryTelemetry/1, MCP Server, and KMI/1 Compression (Apache-2.0)."
+version = "4.4.0"
+description = "Kintsugi Harness v4.4.0 (Gate 4.0 · Evolution 4.1 · VerificationBundle/1 & Software Garden 4.2 · FlowEngine & Verifiable Execution 4.4) — Zero-dependency Rust & Python security guardrails, 3-channel AST/collection/execution review, CrossFamilyReceipt/2 audit cache, TaskContextPack/1, pointer-only action ledger, ManifestSummary/1, and KMI/1 Compression (Apache-2.0)."
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.9"

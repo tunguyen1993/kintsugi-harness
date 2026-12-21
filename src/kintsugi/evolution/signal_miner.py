@@ -361,3 +361,99 @@ def mine_from_code_pairs(
         sig.validate()
         out.append(sig)
     return out
+
+
+def mine_from_flow_runs(flow_runs_root: Path | str) -> List[EvolutionSignal]:
+    """Extract verified fail-before/pass-after signals from FlowEngine run directories.
+
+    Emits a signal only when a task has at least one failed attempt (`ManifestSummary/1`)
+    followed by a passing attempt with `code_memory_delta.json`, preserving `measurement_sha256`.
+    """
+    root = Path(flow_runs_root)
+    if not root.is_dir():
+        return []
+    import json
+    signals: List[EvolutionSignal] = []
+    for run_dir in sorted(root.iterdir()):
+        if not run_dir.is_dir() or run_dir.is_symlink():
+            continue
+        attempts_dir = run_dir / "attempts"
+        if not attempts_dir.is_dir():
+            continue
+        failed_summary: Optional[Dict[str, Any]] = None
+        passed_summary: Optional[Dict[str, Any]] = None
+        def _att_key(p: Path) -> Tuple[int, str]:
+            m = re.fullmatch(r"a(\d+)", p.name)
+            return (int(m.group(1)), p.name) if m else (10**9, p.name)
+        for att in sorted(attempts_dir.iterdir(), key=_att_key):
+            spath = att / "summary.json"
+            if not spath.is_file() or spath.is_symlink():
+                continue
+            try:
+                sdoc = json.loads(spath.read_text(encoding="utf-8"))
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+            if not isinstance(sdoc, dict):
+                continue
+            st = str(sdoc.get("status") or "").upper()
+            if st == "FAIL" and failed_summary is None:
+                failed_summary = sdoc
+            elif st == "PASS" and failed_summary is not None:
+                passed_summary = sdoc
+        if failed_summary is None or passed_summary is None:
+            continue
+        dpath = run_dir / "code_memory_delta.json"
+        if not dpath.is_file() or dpath.is_symlink():
+            continue
+        try:
+            ddoc = json.loads(dpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(ddoc, dict) or ddoc.get("schema") != "CodeMemoryDelta/1":
+            continue
+        pass_att = passed_summary.get("attempt")
+        delta_att = ddoc.get("attempt_id")
+        if not isinstance(pass_att, str) or not pass_att or not isinstance(delta_att, str) or delta_att != pass_att:
+            continue
+        d_files = ddoc.get("files")
+        d_facts = ddoc.get("facts")
+        if not isinstance(d_files, list) or not isinstance(d_facts, list):
+            continue
+        if not all(isinstance(x, dict) and isinstance(x.get("path"), str) and x["path"].strip() for x in d_files):
+            continue
+        if not all(isinstance(x, dict) and isinstance(x.get("fact"), str) and x["fact"].strip() for x in d_facts):
+            continue
+        if not (d_files or d_facts):
+            continue
+        raw_meas = passed_summary.get("measurement_sha256")
+        if not isinstance(raw_meas, str) or not re.fullmatch(r"[0-9a-f]{64}", raw_meas):
+            continue
+        meas_sha = raw_meas
+        pre_diag = str(failed_summary.get("diagnostic") or failed_summary.get("root_failure") or "").strip()
+        if not pre_diag:
+            continue
+        raw_th = passed_summary.get("tree_hash")
+        th_short = raw_th[:16] if isinstance(raw_th, str) else ""
+        fam = f"flow:{failed_summary.get('failed_phase') or 'verify'}"
+        tid = run_dir.name
+        sig = EvolutionSignal(
+            sig_id=f"SIG-FLOW-{tid[:24]}",
+            kind="flow_fail_to_pass",
+            evidence_ref=f"flow:{tid}:{failed_summary.get('attempt','')}->{passed_summary.get('attempt','')}",
+            family_id=fam,
+            pre_code=pre_diag[:400],
+            post_code=f"PASS:{th_short}",
+            language="python",
+            taint_label="FLOW_VERIFIED",
+            observed_at=_utc_iso_now(),
+            metadata={
+                "root_failure": str(failed_summary.get("root_failure") or ""),
+                "failed_phase": str(failed_summary.get("failed_phase") or ""),
+                "measurement_sha256": meas_sha,
+                "failed_attempt": str(failed_summary.get("attempt") or ""),
+                "passed_attempt": str(passed_summary.get("attempt") or ""),
+            },
+        )
+        sig.validate()
+        signals.append(sig)
+    return signals

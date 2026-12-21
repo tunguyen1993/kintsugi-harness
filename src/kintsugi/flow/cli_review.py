@@ -31,6 +31,9 @@ def register_review_parsers(sub: Any) -> None:
     parser.add_argument("--format", choices=("text", "json", "markdown"), default="text")
     parser.add_argument("--strict", action="store_true", help="Exit 1 on changed or weakened checks")
     parser.add_argument("--show-snippets", action="store_true", help="Include expressions in findings")
+    parser.add_argument("--collect", choices=("pytest",), default=None,
+                        help="Opt-in isolated collection diff (executes repo conftest/plugins)")
+    parser.add_argument("--ci-profile", default="", help="Trusted CI selection profile name for --collect")
     parser.set_defaults(review_parser=parser)
 
 
@@ -197,6 +200,41 @@ def _demo(*, portable: bool = False) -> int:
     return 0
 
 
+def _run_collection_diff(args: Any) -> dict:
+    from .criteria_binding import collect_pytest_nodeids_isolated, compare_collected_nodeids
+
+    if args.base is None or args.head is None:
+        return {"verdict": "ERROR", "reason": "COLLECT_REQUIRES_BASE_AND_HEAD"}
+    extra: list[str] = []
+    if args.ci_profile:
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", args.ci_profile):
+            return {"verdict": "ERROR", "reason": "INVALID_CI_PROFILE"}
+        extra = ["-m", args.ci_profile]
+    with tempfile.TemporaryDirectory(prefix="kintsugi-collect-") as tmp:
+        bdir, hdir = Path(tmp) / "base", Path(tmp) / "head"
+        created: list[Path] = []
+        try:
+            for rev, dest in ((args.base, bdir), (args.head, hdir)):
+                dest.mkdir(exist_ok=True)
+                try:
+                    _git("worktree", "add", "--detach", str(dest), rev)
+                    created.append(dest)
+                except (OSError, subprocess.SubprocessError):
+                    return {"verdict": "ERROR", "reason": f"WORKTREE_FAILED:{rev}"}
+            b_col = collect_pytest_nodeids_isolated(bdir, extra_args=extra)
+            h_col = collect_pytest_nodeids_isolated(hdir, extra_args=extra)
+        finally:
+            for dest in created:
+                try:
+                    _git("worktree", "remove", "--force", str(dest))
+                except (OSError, subprocess.SubprocessError) as exc:
+                    print(f"Warning: worktree cleanup failed: {type(exc).__name__}", file=sys.stderr)
+    if b_col.get("status") != "OK" or h_col.get("status") != "OK":
+        return {"verdict": b_col.get("status") if b_col.get("status") != "OK" else h_col.get("status", "ERROR"),
+                "reason": b_col.get("reason") or h_col.get("reason") or "COLLECT_FAILED"}
+    return compare_collected_nodeids(b_col["nodeids"], h_col["nodeids"], base_env=b_col["env"], head_env=h_col["env"])
+
+
 def handle_review_cli(args: Any) -> int:
     if args.command == "demo":
         try:
@@ -209,6 +247,19 @@ def handle_review_cli(args: Any) -> int:
     if (args.base is None) != (args.head is None):
         args.review_parser.error("--base and --head must be given together")
     report = _review(args)
+    coll_res = None
+    if getattr(args, "collect", None) == "pytest":
+        coll_res = _run_collection_diff(args)
+        report["channels"] = {
+            "ast_verdict": report["verdict"],
+            "collection": coll_res,
+            "execution": {"verdict": "NOT_RUN"},
+        }
     print(_render(report, args.format))
+    coll_fail = bool(
+        args.strict and coll_res is not None
+        and coll_res.get("verdict") in ("REDUCED", "CHANGED", "INCOMPARABLE", "ERROR")
+    )
     return int(report["verdict"] == "PARSE_OR_IO_ERROR"
+               or coll_fail
                or (args.strict and report["verdict"] == "CHANGED_OR_WEAKENED"))

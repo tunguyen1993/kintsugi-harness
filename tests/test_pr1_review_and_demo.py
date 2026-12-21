@@ -53,7 +53,9 @@ def test_required_runtime_verification_needs_a_command(doc_flow):
     assert doc_flow.run_gate("doc")["ok"]
     with pytest.raises(ValueError, match="RUNTIME_CMD_NOT_EXECUTED"):
         doc_flow.run_verify("doc")
-    assert doc_flow.get_status("doc")["state"]["attempts"] == []
+    st_fail = doc_flow.get_status("doc")["state"]
+    assert st_fail["attempts"] == ["a01"] and st_fail["stage"] == "VERIFY_FAIL"
+    assert doc_flow.get_summary("doc")["summary"]["root_failure"] == "RUNTIME_CMD_NOT_EXECUTED"
 
     criteria = doc_flow.run_dir("doc") / "criteria.json"
     doc = json.loads(criteria.read_text(encoding="utf-8"))
@@ -106,14 +108,14 @@ def test_quick_refuses_to_reuse_results_after_tree_change(tmp_path, monkeypatch)
     readme = tmp_path / "README.md"
     readme.write_text("# Before\n", encoding="utf-8")
     engine = FlowEngine(tmp_path)
-    original_gate = engine.run_gate
+    original_gate = engine._gate_locked
 
     def gate_then_edit(*args, **kwargs):
         result = original_gate(*args, **kwargs)
         readme.write_text("# Changed\n", encoding="utf-8")
         return result
 
-    monkeypatch.setattr(engine, "run_gate", gate_then_edit)
+    monkeypatch.setattr(engine, "_gate_locked", gate_then_edit)
     with pytest.raises(RuntimeError, match="GATE_TREE_HASH_DRIFT"):
         engine.run_quick("quick", "Check docs", tmp_path, ["README.md"], [[sys.executable, "-c", "print(1)"]])
     assert not (engine.run_dir("quick") / "handoff.json").exists()

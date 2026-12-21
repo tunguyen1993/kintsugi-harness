@@ -531,7 +531,7 @@ class TestKintsugiV3BreakthroughSuite(unittest.TestCase):
         self.assertEqual(len(lines), 2, f"Expected 2 JSON-RPC responses, got: {proc.stdout!r}")
         init_resp = json.loads(lines[0])
         tools_resp = json.loads(lines[1])
-        self.assertEqual(init_resp["result"]["serverInfo"]["version"], "4.3.0")
+        self.assertEqual(init_resp["result"]["serverInfo"]["version"], "4.4.0")
         tools = tools_resp["result"]["tools"]
         self.assertEqual(len(tools), 26)
         tool_by_name = {t["name"]: t for t in tools}

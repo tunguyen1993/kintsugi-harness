@@ -23,7 +23,7 @@ Kintsugi Harness hoạt động ngay với **Codex CLI, Claude Code, Cursor, Win
 | **Quét bảo mật & Bộ chứng minh 7 miền** | Quét mã nguồn và staged diff theo Golden Scars, chứng minh nghĩa vụ an toàn (`PROVEN / VIOLATED / UNKNOWN`) | `kintsugi scan . --staged` · `kintsugi-rs s3-audit src/` |
 | **Hook `PreToolUse` & MCP Server (`stdio`)** | Chặn lệnh gọi công cụ nguy hiểm theo thời gian thực và cung cấp cổng bảo vệ qua JSON-RPC 2.0 `stdio` MCP | `kintsugi-rs hook claude-pre-tool` · `kintsugi mcp --profile v3` |
 | **Tường lửa DLP chống lộ bí mật trước khi push** | Chặn khóa PEM, API/GitHub/JWT token, IP nội bộ RFC1918 và đường dẫn máy cá nhân trước `git push` | `kintsugi pre-push-scan --install-hook` |
-| **FlowEngine 4.3 & Rust `flow-guard`** | Thực thi luồng 4 chặng `init → gate → verify → deliver` (`M1..M8`), chống làm yếu test 5 ngôn ngữ và biên nhận Ed25519 | `kintsugi flow --help` · `kintsugi-rs flow-guard` |
+| **FlowEngine 4.4 & Rust `flow-guard`** | Thực thi luồng 4 chặng `init → gate → verify → deliver` (`M1..M8`), chống làm yếu test 5 ngôn ngữ và biên nhận Ed25519 | `kintsugi flow --help` · `kintsugi-rs flow-guard` |
 | **Software Garden & Xác minh Ed25519** | Khóa kích thước file mới `<= 800` dòng, đồng nhất phiên bản SemVer, ranh giới import và `VerificationBundle/1` | `kintsugi garden-check` · `kintsugi verify` |
 | **Nén ngữ cảnh `KMI/1` & JIT Lexicon** | Biên dịch bộ quy tắc dài thành header ngữ cảnh JIT gọn nhẹ và báo cáo chênh lệch token có dấu | `kintsugi compile --targets all --compact` · `kintsugi-rs context` |
 | **Tự tiến hóa, Telemetry & `pytest_feedback`** | Thống kê theo patch duy nhất đồng nhất Rust/Python, ưu tiên test hay lỗi lặp lại và chạy kiểm chứng đối kháng `crucible` | `kintsugi crucible` · `pytest -p kintsugi.pytest_feedback` |
@@ -32,7 +32,7 @@ Kintsugi Harness hoạt động ngay với **Codex CLI, Claude Code, Cursor, Win
 ```mermaid
 flowchart LR
     A["AI Agent / IDE / CI"] --> B["PreToolUse Hook & MCP (stdio)"]
-    B --> C["Lõi bảo vệ Rust & FlowEngine 4.3"]
+    B --> C["Lõi bảo vệ Rust & FlowEngine 4.4"]
     C --> D["AST Review Test & Bộ chứng minh S3"]
     D --> E["Tường lửa DLP trước khi Push"]
     E --> F["PR đã kiểm chứng / Bản phát hành có chữ ký"]
@@ -70,13 +70,13 @@ Lệnh demo chạy bốn ví dụ tích hợp sẵn trong một thư mục tạm
 
 > Phạm vi: Chỉ so sánh AST tĩnh (Python unittest/pytest) · Kintsugi không tự chạy code test của PR
 
-![Kết quả terminal Kintsugi Harness v4.3.0 cho bốn ví dụ phí vận chuyển](assets/demo-terminal.svg)
+![Kết quả terminal Kintsugi Harness v4.4.0 cho bốn ví dụ phí vận chuyển](assets/demo-terminal.svg)
 
 ## Chi tiết các nhóm tính năng
 
 - **Kiểm tra thay đổi test bằng Python AST & Demo offline (`kintsugi review`, `kintsugi demo`):** So sánh tĩnh assertion của `unittest` và `pytest`, bắt chính xác `REMOVED_CHECK` và lỗi đổi kỳ vọng âm thầm `EXPECTATION_CHANGED` (`0 → 5`), mở rộng tĩnh vòng lặp `for` hằng số và `@pytest.mark.parametrize`, trả tư vấn `NEEDS_REVIEW_INCONCLUSIVE` cho refactor động, hỗ trợ `--files` không cần Git và ẩn trích đoạn mã theo mặc định.
 - **Lõi Rust thuần `std` không phụ thuộc ngoài (`kintsugi-rs`, `MSRV 1.75.0`):** Hook bảo mật `PreToolUse` tốc độ cao, bộ chứng minh nghĩa vụ định kiểu 7 miền (`PROVEN | VIOLATED | UNKNOWN | UNSUPPORTED`), bộ quy tắc kiến trúc & ranh giới import đa ngôn ngữ `RuleIR`, lọc hunk git-diff đã stage, và phát hành binary dựng sẵn cho Linux/macOS có ký Sigstore Cosign + SLSA Build Provenance.
-- **FlowEngine 4.3 & `flow-guard` native (`kintsugi flow`, `kintsugi-rs flow-guard`):** Luồng làm việc 4 chặng tất định `init → gate → verify → deliver` (`M1..M8`), cổng chống làm yếu test cho 5 ngôn ngữ (Python, Rust, JS/TS/TSX, Solidity, Go), leo thang model đơn điệu từ thấp lên cao, làn nhanh `speed_race` giữ nguyên kiểm tra rò rỉ & giới hạn đường dẫn, cùng biên nhận kiểm toán chéo Ed25519/HMAC.
+- **FlowEngine 4.4 & `flow-guard` native (`kintsugi flow`, `kintsugi-rs flow-guard`):** Luồng làm việc 4 chặng tất định `init → gate → verify → deliver` (`M1..M8`), cổng chống làm yếu test cho 5 ngôn ngữ (Python, Rust, JS/TS/TSX, Solidity, Go), leo thang model đơn điệu từ thấp lên cao, làn nhanh `speed_race` giữ nguyên kiểm tra rò rỉ & giới hạn đường dẫn, cùng biên nhận kiểm toán chéo Ed25519/HMAC.
 - **Tường lửa DLP & chống lộ bí mật trước khi push (`kintsugi pre-push-scan`):** Quét fail-closed toàn bộ file theo dõi, diff đã stage, tên file nhạy cảm và lịch sử commit chưa push để chặn khóa PEM, API/GitHub/JWT token, chuỗi entropy cao, IP nội bộ RFC1918 và đường dẫn máy cá nhân; hỗ trợ cài thẳng `.git/hooks/pre-push` (`--install-hook`).
 - **Software Garden & `VerificationBundle/1` ký Ed25519 (`kintsugi garden-check`):** Khóa giới hạn kích thước file mới (`<= 800` dòng), kiểm tra đồng nhất phiên bản SemVer giữa Rust/Python/manifest, khóa ranh giới import Core/Runtime và đóng gói bằng chứng thực thi ký Ed25519 ngoài workspace.
 - **MCP Server không phụ thuộc ngoài & nén ngữ cảnh `KMI/1` (`kintsugi mcp`, `kintsugi compile`):** Máy chủ JSON-RPC 2.0 `stdio` tích hợp sẵn cho Codex CLI, Claude Code, Cursor, Windsurf, Cline và Zed (hỗ trợ các profile `default`, `v3`, `workflow`, `full`), kèm header ngữ cảnh JIT `KMI/1` gọn nhẹ và báo cáo chênh lệch token có dấu (`net_token_delta`, `compression_ratio`).
@@ -132,7 +132,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: tunguyen1993/kintsugi-harness@v4.3.0
+      - uses: tunguyen1993/kintsugi-harness@v4.4.0
         with:
           mode: review
           strict: 'false'

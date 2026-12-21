@@ -2,6 +2,28 @@
 
 All notable changes to `kintsugi-harness` are documented in this file.
 
+## [4.4.0] - 2026-12-22
+
+### Added — Verifiable, Failure-Aware Execution & Forum Invariants (`v4.4.0`)
+- **3-Channel Test Verification & `CriteriaBinding/1` (`src/kintsugi/flow/criteria_binding.py`, `cli_review.py`):**
+  - Separated `ast_verdict`, `collection` (`UNCHANGED`, `EXPANDED`, `REDUCED`, `CHANGED`, `INCOMPARABLE`, `ERROR`, `NOT_RUN`), and `execution` verdict channels so passing remaining tests can never hide tests dropped via config or CLI selection flags.
+  - Added opt-in isolated `kintsugi review --base <ref> --head <ref> --collect pytest --ci-profile <name> --strict` comparing normalized node-ID multisets and rejecting equal-count swaps (`CHANGED`) or environment drift (`INCOMPARABLE`).
+  - Bound required criteria to freshly executed passing test IDs (preserving `::` selectors, rejecting bare filenames, skipped tests, and stale `tree_hash`/`attempt_id`/`command_digest`).
+- **Source-Bound `CodeMemoryDelta/1` (`src/kintsugi/flow/code_memory_delta.py`):**
+  - Extracts compact paths, SHA-256 digests, Python AST symbol names, and advisory facts carrying `{path, sha256, attempt}` (no raw source code) and automatically invalidates stale facts when source digests change.
+- **Failure-First `ManifestSummary/1` (`src/kintsugi/flow/manifest_summary.py`, `flow/engine.py`):**
+  - Persists failed verification attempts, invalidates prior `SUBMIT_READY` (`VERIFY_FAIL`), preserves the earliest causal `root_failure`, marks downstream phases `SKIPPED_DEPENDENCY`, and truncates sanitized diagnostics strictly at `<= 2048` UTF-8 bytes.
+- **Content-Addressed `CrossFamilyReceipt/2` & Monotonic Audit Cache (`src/kintsugi/flow/audit_cache.py`):**
+  - Binds receipts to `task_id`, `tree_hash`, `criteria_sha256`, `measurement_sha256`, `evidence_sha256`, `policy_sha256`, and monotonic generation; persists `PENDING` before dispatch and **never searches backward** past a newer `FAIL`, `PENDING`, `ERROR`, or corrupt record.
+- **Tier-Budgeted `TaskContextPack/1`, Pointer-Only External Action Ledger & `--audit-read` (`src/kintsugi/flow/context_pack.py`):**
+  - Enforces `T1/T2 = 1200` and `T3/T4 = 2000` estimated token budgets, fails closed on active-guard lesson deduplication, enforces runtime-only authority, exports ONLY typed pointers/digests for durable external actions (`DUPLICATE_EXTERNAL_ACTION_BLOCKED` / `RECONCILE_REQUIRED`), and appends metadata-only `pack_read_audit.jsonl` entries on `--audit-read`.
+- **Control-Token Defanging & Measurement Provenance (`src/kintsugi/runtime/review_sanitizer.py`):**
+  - Idempotently defangs LLM delimiters, `<tool_call>` markup, bidi/zero-width obfuscation, and secrets while stripping verbatim outbound bodies and untrusted embedded permissions.
+- **Long-Horizon Agent-Loop Runtime Guards (`src/kintsugi/runtime/agent_loop_guard.py`):**
+  - Includes converging middle compaction with cache-preserving hysteresis, leaked tool-call recovery, read/write execution barriers, monotonic session failure scar ledger, and strict UTF-8 text replacement.
+- **Evolution Loop Closure (`src/kintsugi/evolution/signal_miner.py`, `delivery_telemetry.py`):**
+  - Added `mine_from_flow_runs()` extracting verified `FAIL -> PASS` signals carrying `measurement_sha256`, pure-stdlib `wilson_upper_bound()`, `SHADOW_PROBATION` classification, and `mandatory_rule` auto-freeze immunity.
+
 ## [4.3.0] - 2026-12-12
 
 ### Test review and demo

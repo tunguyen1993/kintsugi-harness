@@ -9,7 +9,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 GATE_ARCHITECTURE_VERSION = "4.0"
 EVOLUTION_ENGINE_VERSION = "4.1"
 VERIFICATION_ENGINE_VERSION = "4.2"
-FLOW_ENGINE_VERSION = "4.3"
+FLOW_ENGINE_VERSION = "4.4"
+VERIFICATION_INTEGRITY_VERSION = "4.4"
 
 CORE_MODULES: Tuple[str, ...] = (
     "models",
@@ -33,11 +34,18 @@ CORE_MODULES: Tuple[str, ...] = (
     "software_garden",
     "flow.types",
     "flow.guards",
+    "flow.criteria_binding",
+    "flow.code_memory_delta",
+    "flow.manifest_summary",
+    "flow.audit_cache",
+    "flow.context_pack",
     "flow.engine",
     "runtime.action_receipts",
     "runtime.verification_bundle",
     "runtime.workspace_broker",
     "runtime.safety_block_guard",
+    "runtime.agent_loop_guard",
+    "runtime.review_sanitizer",
 )
 
 PACK_MANIFEST: Dict[str, Tuple[str, ...]] = {
