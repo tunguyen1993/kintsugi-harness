@@ -328,10 +328,10 @@ def test_v43_05_monotonic_escalation_and_metrics_integrity():
 def test_v43_06_cli_and_version_parity_430():
     import kintsugi
 
-    assert kintsugi.__version__ == "4.3.0"
-    assert kintsugi.FLOW_ENGINE_VERSION == "4.3"
+    assert kintsugi.__version__ == "4.4.0"
+    assert kintsugi.FLOW_ENGINE_VERSION == "4.4"
     proc_rs = subprocess.run([str(_kintsugi_rs_bin()), "--version"], capture_output=True, text=True, check=True)
-    assert "4.3.0" in proc_rs.stdout
+    assert "4.4.0" in proc_rs.stdout
 
     with tempfile.TemporaryDirectory(prefix="kg-v43-cli-") as td:
         tdir = Path(td)

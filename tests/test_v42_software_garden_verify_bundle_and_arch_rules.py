@@ -105,7 +105,7 @@ def _rule_eval(kbin: Path, rule: dict, code: str, *, lang: str, file_path: str, 
 
 def test_software_garden_passes_on_repo() -> None:
     report = run_software_garden_check(REPO_ROOT)
-    assert PACK_VERSION == "4.3.0"
+    assert PACK_VERSION == "4.4.0"
     assert VERIFICATION_ENGINE_VERSION == "4.2"
     assert report["ok"] is True, json.dumps(report, indent=2)
     assert report["file_size_ratchet"]["pinned_violations"] == []
@@ -1618,7 +1618,7 @@ def test_round6_claude_audit_regressions(tmp_path: Path) -> None:
     # Round-8 Packet 1_garden B1..B3 & 1_bundle BD-1..BD-4 / NB-3 regressions
     from kintsugi.software_garden import _extract_ast_init_version
 
-    assert _extract_ast_init_version((REPO_ROOT / "src" / "kintsugi" / "__init__.py").read_text(encoding="utf-8")) == "4.3.0"
+    assert _extract_ast_init_version((REPO_ROOT / "src" / "kintsugi" / "__init__.py").read_text(encoding="utf-8")) == "4.4.0"
     for bad_ver in (
         '__version__, _ = "9.9.9", 0\n',
         '__version__ = x = "9.9.9"\n',

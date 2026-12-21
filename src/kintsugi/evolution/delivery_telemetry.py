@@ -254,12 +254,37 @@ def atomic_write_text_secure(path: Path, content: str, mode: int = 0o600) -> Non
         raise
 
 
+def wilson_upper_bound(wins: int, trials: int, z: float = 1.96) -> float:
+    """Pure-stdlib Wilson score confidence interval upper bound (`0.0..1.0`)."""
+    if trials <= 0:
+        return 1.0
+    p = max(0.0, min(1.0, float(wins) / float(trials)))
+    z2 = z * z
+    denom = 1.0 + z2 / trials
+    center = p + z2 / (2.0 * trials)
+    margin = z * ((p * (1.0 - p) + z2 / (4.0 * trials)) / trials) ** 0.5
+    return round(min(1.0, (center + margin) / denom), 6)
+
+
+def compute_probation_status(rec: Dict[str, Any], *, mandatory_rule: bool = False) -> str:
+    """Classify scar efficacy conservatively without auto-freezing mandatory security rules."""
+    if mandatory_rule or bool(rec.get("mandatory_rule", False)):
+        return "ACTIVE"
+    if _dead_scar_triggered(rec) or (int(rec.get("trials", 0)) >= DEAD_SCAR_MIN_TRIALS and wilson_upper_bound(int(rec.get("wins", 0)), int(rec.get("trials", 0))) < (DEAD_SCAR_MIN_WIN_PCT / 100.0)):
+        return "FROZEN"
+    if int(rec.get("consecutive_losses", 0)) >= TWO_STRIKE_LOSS_LIMIT:
+        return "SHADOW_PROBATION"
+    return "ACTIVE"
+
+
 def _dead_scar_triggered(rec: Dict[str, Any]) -> bool:
     wins, trials = int(rec.get("wins", 0)), int(rec.get("trials", 0))
     return trials >= DEAD_SCAR_MIN_TRIALS and (wins * 100) < (trials * DEAD_SCAR_MIN_WIN_PCT)
 
 
 def _is_efficacy_frozen(rec: Dict[str, Any]) -> bool:
+    if bool(rec.get("mandatory_rule", False)):
+        return False
     return bool(rec.get("frozen", False)) or int(rec.get("consecutive_losses", 0)) >= TWO_STRIKE_LOSS_LIMIT or _dead_scar_triggered(rec)
 
 
@@ -284,7 +309,7 @@ def _apply_efficacy_outcome(rec: Dict[str, Any], passed: bool) -> bool:
         rec["wins"], rec["consecutive_losses"] = min(_U32_MAX, int(rec.get("wins", 0)) + 1), 0
     else:
         rec["losses"], rec["consecutive_losses"] = min(_U32_MAX, int(rec.get("losses", 0)) + 1), min(_U32_MAX, int(rec.get("consecutive_losses", 0)) + 1)
-    if not bool(rec.get("frozen", False)):
+    if not bool(rec.get("frozen", False)) and not bool(rec.get("mandatory_rule", False)):
         if int(rec["consecutive_losses"]) >= TWO_STRIKE_LOSS_LIMIT:
             rec["frozen"], rec["freeze_reason"] = True, "two_strike_consecutive_losses"
         elif _dead_scar_triggered(rec):

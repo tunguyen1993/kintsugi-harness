@@ -1,11 +1,26 @@
-"""Typed schemas and Two-Track / Monotonic Escalation types for `kintsugi.flow` (`4.3`)."""
+"""Typed schemas and Two-Track / Monotonic Escalation types for `kintsugi.flow` (`4.4`)."""
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, List, Optional
+import json
+import os
+from pathlib import Path
+import tempfile
+from typing import Any, Dict, Iterator, List, Optional
 
-FLOW_ENGINE_VERSION = "4.3"
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    _fcntl = None
+
+try:
+    import msvcrt as _msvcrt
+except ImportError:  # pragma: no cover - POSIX fallback
+    _msvcrt = None
+
+FLOW_ENGINE_VERSION = "4.4"
 FLOW_STATE_SCHEMA = "KintsugiFlowState/1"
 FLOW_HANDOFF_SCHEMA = "KintsugiFlowHandoff/1"
 FLOW_RECEIPT_SCHEMA = "KintsugiCrossFamilyReceipt/1"
@@ -15,6 +30,60 @@ FLOW_RECEIPT_DOMAIN = "kintsugi-flow-cross-family-receipt-v1"
 SMALL_TASK_MAX_FILES = 3
 SMALL_TASK_MAX_LOC = 150
 MAX_CONSECUTIVE_FAILURES = 2
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise PermissionError(f"SYMLINK_WRITE_FORBIDDEN:{path}")
+    fd, tmp_name = tempfile.mkstemp(prefix=".flow-tmp-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
+def atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+    atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+
+
+def read_json_regular(path: Path) -> Dict[str, Any]:
+    if path.is_symlink() or not path.is_file():
+        raise FileNotFoundError(f"MISSING_OR_SYMLINK_JSON:{path}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+@contextmanager
+def flow_file_lock(lock_path: Path) -> Iterator[None]:
+    """Cross-platform exclusive file lock (POSIX `flock`, Windows `msvcrt.locking`, fail-closed)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_path), flags, 0o600)
+    acquired = False
+    try:
+        if _fcntl is not None:
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+            acquired = True
+        elif _msvcrt is not None:
+            os.lseek(fd, 0, os.SEEK_SET)
+            _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)
+            acquired = True
+        else:
+            raise RuntimeError("FILE_LOCK_UNAVAILABLE")
+        yield
+    finally:
+        try:
+            if acquired:
+                if _fcntl is not None:
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+                elif _msvcrt is not None:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
+        finally:
+            os.close(fd)
 
 
 class TwoTrackScope:
@@ -136,6 +205,8 @@ class FlowState:
     gate_passed: bool = False
     created_at_utc: str = ""
     updated_at_utc: str = ""
+    criteria_sha256: str = ""
+    measurement_sha256: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
@@ -171,6 +242,8 @@ class FlowState:
             gate_passed=bool(raw.get("gate_passed", False)),
             created_at_utc=str(raw.get("created_at_utc", "")),
             updated_at_utc=str(raw.get("updated_at_utc", "")),
+            criteria_sha256=str(raw.get("criteria_sha256", "")),
+            measurement_sha256=str(raw.get("measurement_sha256", "")),
         )
 
 
@@ -188,6 +261,8 @@ class HandoffManifest:
     cross_family_verified: bool
     summary: str
     delivered_at_utc: str
+    criteria_sha256: str = ""
+    measurement_sha256: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

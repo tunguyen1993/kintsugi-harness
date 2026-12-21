@@ -23,7 +23,7 @@ Kintsugi Harness works out of the box with **Codex CLI, Claude Code, Cursor, Win
 | **Security Scanner & 7-Domain Prover** | Scans code and staged diffs against verified Golden Scars and proves safety obligations (`PROVEN / VIOLATED / UNKNOWN`) | `kintsugi scan . --staged` · `kintsugi-rs s3-audit src/` |
 | **PreToolUse Hook & MCP Server** | Blocks unsafe tool calls in real time and exposes guardrails over JSON-RPC 2.0 `stdio` MCP | `kintsugi-rs hook claude-pre-tool` · `kintsugi mcp --profile v3` |
 | **Outbound Pre-Push DLP Firewall** | Stops PEM keys, API/GitHub/JWT tokens, RFC1918 IPs, and local paths before `git push` | `kintsugi pre-push-scan --install-hook` |
-| **FlowEngine 4.3 & Rust `flow-guard`** | Enforces 4-stage `init → gate → verify → deliver` (`M1..M8`), 5-language weakening checks, and Ed25519 receipts | `kintsugi flow --help` · `kintsugi-rs flow-guard` |
+| **FlowEngine 4.4 & Rust `flow-guard`** | Enforces 4-stage `init → gate → verify → deliver` (`M1..M8`), 5-language weakening checks, and Ed25519 receipts | `kintsugi flow --help` · `kintsugi-rs flow-guard` |
 | **Software Garden & Verification** | Enforces `<= 800`-line file ratchets, SemVer parity, import boundaries, and Ed25519 `VerificationBundle/1` | `kintsugi garden-check` · `kintsugi verify` |
 | **KMI/1 Context Compression & JIT** | Compiles verbose rulebooks into compact JIT context headers and reports signed token deltas | `kintsugi compile --targets all --compact` · `kintsugi-rs context` |
 | **Self-Evolution & `pytest_feedback`** | Deduplicates unique-patch telemetry (Rust/Python parity), prioritizes recurring test failures, and runs `crucible` checks | `kintsugi crucible` · `pytest -p kintsugi.pytest_feedback` |
@@ -32,7 +32,7 @@ Kintsugi Harness works out of the box with **Codex CLI, Claude Code, Cursor, Win
 ```mermaid
 flowchart LR
     A["AI Agent / IDE / CI"] --> B["PreToolUse Hook & MCP (stdio)"]
-    B --> C["Rust Guard Engine & FlowEngine 4.3"]
+    B --> C["Rust Guard Engine & FlowEngine 4.4"]
     C --> D["Python AST Test Review & S3 Prover"]
     D --> E["Pre-Push DLP Firewall"]
     E --> F["Verified PR / Signed Release"]
@@ -70,13 +70,13 @@ The demo runs four built-in examples in a temporary directory. Run the second co
 
 > Scope: Static AST diff only (Python unittest/pytest) · Tests not executed by Kintsugi
 
-![Kintsugi Harness v4.3.0 terminal output for the four shipping examples](assets/demo-terminal.svg)
+![Kintsugi Harness v4.4.0 terminal output for the four shipping examples](assets/demo-terminal.svg)
 
 ## Core Features
 
 - **Python AST Test-Change Review & Offline Demo (`kintsugi review`, `kintsugi demo`):** Static AST assertion diffing for `unittest` and `pytest` that flags `REMOVED_CHECK` and silent `EXPECTATION_CHANGED` (`0 → 5`), statically unrolls literal `for` loops and `@pytest.mark.parametrize`, emits advisory `NEEDS_REVIEW_INCONCLUSIVE` on dynamic refactors, supports non-Git `--files`, and hides code snippets by default.
 - **Native Zero-Dependency Rust Engine (`kintsugi-rs`, `std`-only, `MSRV 1.75.0`):** Fast `PreToolUse` security hook, 7-domain typed Obligation Prover (`PROVEN | VIOLATED | UNKNOWN | UNSUPPORTED`), multi-language Rust `RuleIR` architectural & import-boundary rules, staged git-diff hunk filtering, and signed Linux/macOS prebuilt binaries (keyless Sigstore Cosign + SLSA Build Provenance).
-- **FlowEngine 4.3 & Native `flow-guard` (`kintsugi flow`, `kintsugi-rs flow-guard`):** Deterministic 4-stage `init → gate → verify → deliver` (`M1..M8`) workflow, 5-language Test Weakening Guard (Python, Rust, JS/TS/TSX, Solidity, Go), monotonic Low-to-High model escalation, `speed_race` fast-lane bypass retaining leak & confinement checks, and Ed25519/HMAC cross-family audit receipts.
+- **FlowEngine 4.4 & Native `flow-guard` (`kintsugi flow`, `kintsugi-rs flow-guard`):** Deterministic 4-stage `init → gate → verify → deliver` (`M1..M8`) workflow, 5-language Test Weakening Guard (Python, Rust, JS/TS/TSX, Solidity, Go), monotonic Low-to-High model escalation, `speed_race` fast-lane bypass retaining leak & confinement checks, and Ed25519/HMAC cross-family audit receipts.
 - **Outbound Pre-Push DLP & Secret Firewall (`kintsugi pre-push-scan`):** Fail-closed scanner auditing tracked files, staged diffs, sensitive filenames, and unpushed commit history for PEM private keys, API/GitHub/JWT tokens, high-entropy secrets, RFC1918 private IPs, and local user paths, with `.git/hooks/pre-push` installation (`--install-hook`).
 - **Software Garden & Ed25519 `VerificationBundle/1` (`kintsugi garden-check`):** Enforces `<= 800`-line file-size ratchets on new files, SemVer parity across Rust/Python/manifests, Core/Runtime import boundaries, and out-of-workspace Ed25519-signed verification bundles.
 - **Zero-Dependency MCP Server & `KMI/1` Context Compression (`kintsugi mcp`, `kintsugi compile`):** Built-in JSON-RPC 2.0 `stdio` MCP server for Codex CLI, Claude Code, Cursor, Windsurf, Cline, and Zed (`default`, `v3`, `workflow`, `full` profiles), plus compact `KMI/1` JIT headers and signed token-delta reporting (`net_token_delta`, `compression_ratio`).
@@ -132,7 +132,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: tunguyen1993/kintsugi-harness@v4.3.0
+      - uses: tunguyen1993/kintsugi-harness@v4.4.0
         with:
           mode: review
           strict: 'false'
