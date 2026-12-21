@@ -50,7 +50,7 @@
     "src/kintsugi/evolution/__init__.py": "bfd61b92352ddd71ab761b45fe1e71a9b8ef7345d0d6ab377d2a7767e0cfeb90",
     "src/kintsugi/evolution/ast_delta_synth.py": "91b10e904358f90f933945dce273116f5ee8f70e2f65aacda552dbb5d8bbf544",
     "src/kintsugi/evolution/contract_ledger.py": "3048e259186a1fa1f4a037ded68408ec857d141b766fea5b66a46a3517f5997f",
-    "src/kintsugi/evolution/delivery_telemetry.py": "bda0e7bf8b9d9b6f7f6115acf31d681a734485984e75403eb11fc2581be57176",
+    "src/kintsugi/evolution/delivery_telemetry.py": "10186c887d15ca47180924b9631243670d24cf7322c5e590b87db35cabab920f",
     "src/kintsugi/evolution/delivery_telemetry_metrics.py": "a5975f3cdff48f569c85065d4489549a7155ce55547cd47f3dfe605e25a791b7",
     "src/kintsugi/evolution/evo_loop.py": "6bed2fb1fc2368baa371d6e5b8f11f5676fdce8e06239312110479c078f24bfd",
     "src/kintsugi/evolution/evolution_v3.py": "3b410d071e605fe0197c839b271956e77fb009c45bb905cbf393283044fe4c77",

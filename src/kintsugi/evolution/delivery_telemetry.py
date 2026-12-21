@@ -1,12 +1,6 @@
 #!/usr/bin/env python3
 """Delivery Gate Telemetry & Live 2-Strike / Dead-Scar Auto-Freeze Tracker (`DeliveryTelemetry/1`).
-
-Pure Python stdlib parity module for `rust/src/audit/delivery_telemetry.rs`.
-Tracks honest 3-stage receipts (`issued -> included_in_input -> patch_bound`) across
-`claude_code`, `antigravity`, `local_cli`, and `cloud_sandbox` with `O_NOFOLLOW` + atomic `0o600`
-persistence, ancestor symlink rejection, cross-process `<store>.lock` serialization,
-and 2-strike / dead-scar auto-freeze parity with `capsules.rs`.
-"""
+Pure Python stdlib parity module for `rust/src/audit/delivery_telemetry.rs`."""
 
 from __future__ import annotations
 
@@ -552,7 +546,7 @@ def record_telemetry_event(
 
 
 def build_telemetry_report(store_path: Path) -> Dict[str, Any]:
-    """Compute honest Delivery Gate #3 report across all 4 clients without dropping failed/unincluded sessions."""
+    """Compute honest Delivery Gate #3 report across all 4 clients."""
     store = _load_store(Path(store_path))
     envelopes, efficacy = store["envelopes"], store["efficacy"]
     clients_report: Dict[str, Dict[str, Any]] = {}
@@ -560,46 +554,19 @@ def build_telemetry_report(store_path: Path) -> Dict[str, Any]:
     for client in sorted(SUPPORTED_CLIENTS):
         metrics = client_metrics(env for env in envelopes.values() if env["client"] == client)
         total_sessions_all += metrics["total_sessions"]
-        clients_report[client] = {
-            "client": client, **metrics,
-            "gate_3_min_10_sessions_met": metrics["total_sessions"] >= GATE_3_MIN_SESSIONS,
-        }
+        clients_report[client] = {"client": client, **metrics, "gate_3_min_10_sessions_met": metrics["total_sessions"] >= GATE_3_MIN_SESSIONS}
     frozen_ids = sorted(k for k, v in efficacy.items() if _is_efficacy_frozen(v))
     efficacy_table = [
-        {
-            "id": item_id, "wins": int(r.get("wins", 0)), "losses": int(r.get("losses", 0)),
-            "trials": int(r.get("trials", 0)), "consecutive_losses": int(r.get("consecutive_losses", 0)),
-            "efficacy_pct": round((int(r.get("wins", 0)) * 100.0) / int(r.get("trials", 0)), 2) if int(r.get("trials", 0)) > 0 else 0.0,
-            "frozen": _is_efficacy_frozen(r), "freeze_reason": _effective_freeze_reason(r),
-        }
+        {"id": item_id, "wins": int(r.get("wins", 0)), "losses": int(r.get("losses", 0)), "trials": int(r.get("trials", 0)), "consecutive_losses": int(r.get("consecutive_losses", 0)), "efficacy_pct": round((int(r.get("wins", 0)) * 100.0) / int(r.get("trials", 0)), 2) if int(r.get("trials", 0)) > 0 else 0.0, "frozen": _is_efficacy_frozen(r), "freeze_reason": _effective_freeze_reason(r)}
         for item_id, r in sorted(efficacy.items())
     ]
-    return {
-        "ok": True, "schema": DELIVERY_TELEMETRY_SCHEMA, "schema_version": SCHEMA_VERSION,
-        "total_envelopes": len(envelopes), "total_sessions": total_sessions_all,
-        "clients": clients_report, "frozen_ids": frozen_ids,
-        "frozen_count": len(frozen_ids), "efficacy_table": efficacy_table,
-    }
-
-
-def render_telemetry_report_json(store_path: Path) -> str:
-    return json.dumps(build_telemetry_report(store_path), ensure_ascii=False, separators=(",", ":"))
-
-
-def try_load_frozen_ids(store_path: Path) -> Set[str]:
-    """Fail-closed loader for auto-frozen capsule/pitfall IDs (raises on 0-byte/corrupt/unreadable store)."""
-    store = _load_store(Path(store_path))
-    return {k for k, v in store["efficacy"].items() if _is_efficacy_frozen(v)}
-
-def load_frozen_ids_strict(store_path: Path) -> Set[str]:
-    """Fail-closed loader raising CORRUPT_EMPTY_TELEMETRY_STORE on 0-byte or corrupt JSON telemetry."""
-    return try_load_frozen_ids(store_path)
-
+    return {"ok": True, "schema": DELIVERY_TELEMETRY_SCHEMA, "schema_version": SCHEMA_VERSION, "total_envelopes": len(envelopes), "total_sessions": total_sessions_all, "clients": clients_report, "frozen_ids": frozen_ids, "frozen_count": len(frozen_ids), "efficacy_table": efficacy_table}
+def render_telemetry_report_json(store_path: Path) -> str: return json.dumps(build_telemetry_report(store_path), ensure_ascii=False, separators=(",", ":"))
+def try_load_frozen_ids(store_path: Path) -> Set[str]: return {k for k, v in _load_store(Path(store_path))["efficacy"].items() if _is_efficacy_frozen(v)}
+def load_frozen_ids_strict(store_path: Path) -> Set[str]: return try_load_frozen_ids(store_path)
 def load_frozen_ids(store_path: Path) -> Set[str]:
-    try:
-        return try_load_frozen_ids(store_path)
-    except (OSError, ValueError, PermissionError):
-        return set()
+    try: return try_load_frozen_ids(store_path)
+    except (OSError, ValueError, PermissionError): return set()
 
 @dataclass
 class DeliveryTelemetryTracker:
