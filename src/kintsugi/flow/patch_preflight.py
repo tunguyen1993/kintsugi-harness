@@ -12,6 +12,15 @@ from kintsugi.flow.guards import _validate_safe_rel_path, scan_bytes_leaks_chunk
 from kintsugi.outbound_dlp import scrub_sensitive_text
 
 PATCH_AUDIT_SCHEMA = "PatchAudit/1"
+_SECRET_CATEGORY_LABELS: Dict[str, str] = {
+    "PRIVATE_KEY": "SECRET_DETECTED:PRIVATE_KEY",
+    "API_KEY": "SECRET_DETECTED:API_KEY",
+    "TOKEN": "SECRET_DETECTED:TOKEN",
+    "AWS_KEY": "SECRET_DETECTED:AWS_KEY",
+    "GITHUB_TOKEN": "SECRET_DETECTED:GITHUB_TOKEN",
+    "PASSWORD": "SECRET_DETECTED:PASSWORD",
+    "SECRET": "SECRET_DETECTED:SECRET",
+}
 
 _LOCAL_PATH_RE = re.compile(r"(?:/Users/[A-Za-z0-9._-]+(?:/|$|[\"'`\s:,;])|/home/[A-Za-z0-9._-]+(?:/|$|[\"'`\s:,;])|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+(?:\\|$|[\"'`\s:,;])|/private/var/folders/)")
 _LAN_IP_RE = re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")
@@ -41,7 +50,8 @@ def audit_patch_bundle(patch_text: str, *, pr_body: str = "") -> Dict[str, Any]:
             _add("BINARY_PATCH_FORBIDDEN", label)
         _, categories = scrub_sensitive_text(text)
         for cat in sorted(set(categories)):
-            _add(f"SECRET_DETECTED:{cat}", label)
+            label_kind = _SECRET_CATEGORY_LABELS.get(str(cat).upper(), "SECRET_DETECTED:REDACTED")
+            _add(label_kind, label)
         for leak in scan_bytes_leaks_chunked(text.encode("utf-8", errors="ignore"), public_external=True):
             _add(f"OUTBOUND_LEAK:{leak}", label)
     return {

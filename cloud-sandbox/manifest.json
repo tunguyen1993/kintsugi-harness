@@ -76,7 +76,7 @@
     "src/kintsugi/flow/engine.py": "9eb8cc6765eb32be2023f4ce968780d63314dc50530529ded757ce62a2176627",
     "src/kintsugi/flow/guards.py": "415879b26cd481b44ef65cfafd5e92d9dcb9c6325b03d4742c7fd74b424edc07",
     "src/kintsugi/flow/manifest_summary.py": "b20e76d0dff9b638d39e398507b487cb6f3a502755f968da03fe5d201d2172ff",
-    "src/kintsugi/flow/patch_preflight.py": "c4410fb3e625cc14b65a90d266b1562eaa0de488a5a66fcc4feb4fe8e48b6e1f",
+    "src/kintsugi/flow/patch_preflight.py": "bd0e4577c2265b2b2963d9f4f15be044086040ebfd6cf9769c7505f9eb69ead3",
     "src/kintsugi/flow/red_and_coverage.py": "43373434b12d93d66b6d931c7f56577fb9d941c9274bb8a2269440a81cf38510",
     "src/kintsugi/flow/review_io.py": "fb03990af1b5f5d5f5e7ed82ad85c5d16d168e8e40a3369ce453dcd6c59a81d6",
     "src/kintsugi/flow/review_snapshot.py": "08de8f7111451c7701ee43dea39533fc5472b64f54236a1db7e18e8455223d73",
