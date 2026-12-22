@@ -2,6 +2,18 @@
 
 All notable changes to `kintsugi-harness` are documented in this file.
 
+## [4.6.0] - 2026-12-22
+
+### Added — Verified Harness Adaptation (`v4.6.0`)
+- **Deterministic Trial Planning & Two-Layer Accounting (`src/kintsugi/flow/trial_plan.py`, `trial_ledger.py`):**
+  - Added `HarnessTrialPlan/1` DAG planner (`parallel` / `sequential`, `baseline` / `inv` / `dom` / `compose` roles, bounded `1..8` trials) and `HarnessTrialLedger/1` separating logical node completion from physical retries, cache hits, tokens, and latency.
+- **Provenance-Bound Selection & Role-Scoped Views (`src/kintsugi/flow/candidate_evidence.py`, `candidate_selection.py`, `evidence_views.py`):**
+  - Added `CandidateEvidence/1` comparability and verification-bundle checks, deterministic blind `CandidateSelection/1` with `KEEP_BASE` retention and `ABSTAIN` fail-closed outcomes, and read-only `HarnessEvidenceView/1` rejecting evaluator/rubric leakage with control-token defanging and tier token caps.
+- **Bounded Harness Adaptation, Verified Memory & Offline Demo (`src/kintsugi/flow/experience_store.py`, `adaptation.py`, `adaptation_demo.py`, `cli_flow.py`):**
+  - Added SHADOW-only `VerifiedExperience/1` with explicit `NO_ENTRY`, strict domain isolation, future-task exclusion, and DLP/path/grader-marker rejection; `HarnessAdaptation/1` orthogonal `INV`/`DOM` variants, merge-conflict fail-closed composition, and confound tagging; offline deterministic `HarnessAdaptationDemo/1`; and 7 zero-LLM `kintsugi flow` subcommands (`trial-plan`, `trial-check`, `candidate-check`, `candidate-select`, `adapt`, `experience-select`, `adapt-demo`).
+- **Labs Causal Evaluation Bridge (`src/kintsugi/evolution/adaptation_bridge.py`):**
+  - Added `to_matched_trials` (summing baseline + candidate tokens/latency with comparability validation) and `evaluate_adaptation` delegating to `CausalAblationResult.from_trials(...)` without auto-promoting experiences to `ENFORCED`.
+
 ## [4.5.0] - 2026-12-22
 
 ### Added — Token-Safe Context RAG, Fast-Loop Diagnostics & Zero-LLM Risk Gates (`v4.5.0`)
