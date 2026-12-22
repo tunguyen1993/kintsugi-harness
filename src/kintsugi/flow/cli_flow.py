@@ -1,4 +1,4 @@
-"""CLI subcommands for `kintsugi flow ...` (`Kintsugi Harness v4.5.0`)."""
+"""CLI subcommands for `kintsugi flow ...` (`Kintsugi Harness v4.6.0`)."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from kintsugi.flow.guards import parse_exec_argv_spec, sign_cross_family_receipt
 
 
 def register_flow_parsers(sub: Any) -> None:
-    p_flow = sub.add_parser("flow", help="FlowEngine 4.5 deterministic workflow, RAG, focus, diagnostics & zero-LLM risk gates")
+    p_flow = sub.add_parser("flow", help="FlowEngine 4.6 deterministic workflow, RAG, focus, risk gates & verified adaptation")
     fsub = p_flow.add_subparsers(dest="flow_action", required=True)
 
     p_in = fsub.add_parser("init", help="Initialize a Code/PR workflow task")
@@ -161,6 +161,61 @@ def register_flow_parsers(sub: Any) -> None:
     p_pa.add_argument("--patch", required=True)
     p_pa.add_argument("--pr-body", default="")
 
+    p_tp = fsub.add_parser("trial-plan", help="Build a SHA-256-locked HarnessTrialPlan/1 DAG")
+    p_tp.add_argument("--spec", required=True)
+    p_tp.add_argument("--inv-patches", default="")
+    p_tp.add_argument("--dom-patches", default="")
+    p_tp.add_argument("--compose-patches", default="")
+
+    p_tc = fsub.add_parser("trial-check", help="Verify HarnessTrialLedger/1 against HarnessTrialPlan/1")
+    p_tc.add_argument("--plan", required=True)
+    p_tc.add_argument("--ledger", required=True)
+
+    p_cc = fsub.add_parser("candidate-check", help="Verify CandidateEvidence/1 against HarnessTrialPlan/1")
+    p_cc.add_argument("--evidence", required=True)
+    p_cc.add_argument("--plan", required=True)
+    p_cc.add_argument("--no-sandbox", action="store_true")
+    p_cc.add_argument("--expected-baseline-tree", default="")
+    p_cc.add_argument("--expected-criteria", default="")
+    p_cc.add_argument("--expected-coverage", default="")
+    p_cc.add_argument("--bundle", default="")
+    p_cc.add_argument("--workspace-root", default="")
+    p_cc.add_argument("--trust-dir", default="")
+
+    p_cs = fsub.add_parser("candidate-select", help="Select ADOPT, KEEP_BASE, or ABSTAIN from verified evidence")
+    p_cs.add_argument("--baseline", required=True)
+    p_cs.add_argument("--candidates", required=True)
+    p_cs.add_argument("--plan", required=True)
+    p_cs.add_argument("--no-sandbox", action="store_true")
+    p_cs.add_argument("--min-cost-savings-pct", type=float, default=5.0)
+    p_cs.add_argument("--mode", default=None)
+
+    p_ad = fsub.add_parser("adapt", help="Run zero-LLM bounded harness adaptation loop")
+    p_ad.add_argument("--spec", required=True)
+    p_ad.add_argument("--demo-adapter", action="store_true", help="Explicitly select offline DeterministicTrialAdapter")
+    p_ad.add_argument("--inv-proposals", default="")
+    p_ad.add_argument("--dom-proposals", default="")
+    p_ad.add_argument("--experience-store", default="")
+    p_ad.add_argument("--task-order", type=int, default=1)
+    p_ad.add_argument("--tier", default="T2")
+    p_ad.add_argument("--no-entry", action="store_true")
+    p_ad.add_argument("--min-cost-savings-pct", type=float, default=5.0)
+    p_ad.add_argument("--measurement-sha256", default="")
+    p_ad.add_argument("--coverage-plan-sha256", default="")
+    p_ad.add_argument("--ablation-verified", action="store_true")
+    p_ad.add_argument("--now-utc", default="")
+
+    p_es = fsub.add_parser("experience-select", help="Select domain-isolated SHADOW experiences")
+    p_es.add_argument("--store", required=True)
+    p_es.add_argument("--domain", required=True)
+    p_es.add_argument("--max-task-order", type=int, default=None)
+    p_es.add_argument("--tier", default="T2")
+    p_es.add_argument("--now-utc", default="")
+    p_es.add_argument("--exclude-confounded", action="store_true")
+
+    p_dm = fsub.add_parser("adapt-demo", help="Run offline deterministic two-task adaptation demo")
+    p_dm.add_argument("--work-dir", default="")
+
 
 def _split_csv(raw: str) -> List[str]:
     return [x.strip() for x in str(raw or "").split(",") if x.strip()]
@@ -233,11 +288,94 @@ def _handle_v45_cli(act: str, args: Any) -> Optional[dict]:
     return None
 
 
+def _handle_v46_cli(act: str, args: Any) -> Optional[dict]:
+    if act == "trial-plan":
+        from kintsugi.flow.trial_plan import build_trial_plan
+        spec_raw = json.loads(_read_text_regular(args.spec))
+        inv_p = json.loads(_read_text_regular(args.inv_patches)) if args.inv_patches else ()
+        dom_p = json.loads(_read_text_regular(args.dom_patches)) if args.dom_patches else ()
+        comp_p = json.loads(_read_text_regular(args.compose_patches)) if args.compose_patches else ()
+        plan_doc = build_trial_plan(spec_raw, inv_patches=inv_p, dom_patches=dom_p, compose_patches=comp_p)
+        return {"ok": True, **plan_doc}
+    if act == "trial-check":
+        from kintsugi.flow.trial_ledger import verify_trial_ledger
+        plan_doc = json.loads(_read_text_regular(args.plan))
+        ledger_doc = json.loads(_read_text_regular(args.ledger))
+        return verify_trial_ledger(plan_doc, ledger_doc)
+    if act == "candidate-check":
+        from kintsugi.flow.candidate_evidence import verify_candidate_evidence
+        ev_doc = json.loads(_read_text_regular(args.evidence))
+        plan_doc = json.loads(_read_text_regular(args.plan))
+        if bool(args.no_sandbox) and isinstance(plan_doc, dict) and (plan_doc.get("spec") or {}).get("sandbox_required") is True:
+            raise ValueError("SANDBOX_OVERRIDE_FORBIDDEN_BY_PLAN")
+        return verify_candidate_evidence(
+            ev_doc, plan=plan_doc,
+            expected_baseline_tree_sha256=args.expected_baseline_tree,
+            expected_criteria_sha256=args.expected_criteria,
+            expected_coverage_plan_sha256=args.expected_coverage,
+            bundle_path=args.bundle or None,
+            workspace_root=args.workspace_root or None,
+            trust_dir=args.trust_dir or None,
+            require_sandbox=not bool(args.no_sandbox),
+        )
+    if act == "candidate-select":
+        from kintsugi.flow.candidate_selection import select_candidate
+        base_doc = json.loads(_read_text_regular(args.baseline))
+        cands_raw = json.loads(_read_text_regular(args.candidates))
+        if not isinstance(cands_raw, list):
+            raise ValueError("INVALID_CANDIDATES_LIST")
+        plan_doc = json.loads(_read_text_regular(args.plan))
+        if bool(args.no_sandbox) and isinstance(plan_doc, dict) and (plan_doc.get("spec") or {}).get("sandbox_required") is True:
+            raise ValueError("SANDBOX_OVERRIDE_FORBIDDEN_BY_PLAN")
+        plan_mode = str(plan_doc.get("mode") or "parallel") if isinstance(plan_doc, dict) else "parallel"
+        if args.mode is not None and str(args.mode) != plan_mode:
+            raise ValueError("SELECTION_MODE_MISMATCH_WITH_PLAN")
+        return select_candidate(
+            base_doc, cands_raw, plan=plan_doc,
+            require_sandbox=not bool(args.no_sandbox),
+            min_cost_savings_pct=float(args.min_cost_savings_pct),
+            mode=plan_mode,
+        )
+    if act == "adapt":
+        from kintsugi.flow.adaptation import run_adaptation
+        from kintsugi.flow.adaptation_demo import DeterministicTrialAdapter
+        if not bool(args.demo_adapter):
+            raise ValueError("ADAPTER_REQUIRED:pass --demo-adapter for offline execution")
+        spec_raw = json.loads(_read_text_regular(args.spec))
+        inv_p = json.loads(_read_text_regular(args.inv_proposals)) if args.inv_proposals else ()
+        dom_p = json.loads(_read_text_regular(args.dom_proposals)) if args.dom_proposals else ()
+        res = run_adaptation(
+            spec_raw, DeterministicTrialAdapter(), inv_proposals=inv_p, dom_proposals=dom_p,
+            experience_store_path=args.experience_store or None, task_order=int(args.task_order),
+            risk_tier=str(args.tier), no_entry=bool(args.no_entry),
+            min_cost_savings_pct=float(args.min_cost_savings_pct),
+            measurement_sha256=args.measurement_sha256, coverage_plan_sha256=args.coverage_plan_sha256,
+            ablation_verified=bool(args.ablation_verified), now_utc=args.now_utc or None,
+        )
+        return {**res, "adapter_mode": "deterministic_demo"}
+    if act == "experience-select":
+        from kintsugi.flow.experience_store import select_experiences
+        items = select_experiences(
+            args.store, domain=args.domain, max_task_order=args.max_task_order,
+            risk_tier=str(args.tier), now_utc=args.now_utc or None,
+            include_confounded=not bool(args.exclude_confounded),
+        )
+        return {"ok": True, "domain": str(args.domain).strip().lower(), "count": len(items), "experiences": items}
+    if act == "adapt-demo":
+        from kintsugi.flow.adaptation_demo import run_adaptation_demo
+        return run_adaptation_demo(work_dir=args.work_dir or None)
+    return None
+
+
 def handle_flow_cli(args: Any) -> Optional[int]:
     if getattr(args, "command", None) != "flow":
         return None
     act = args.flow_action
     try:
+        v46_rep = _handle_v46_cli(act, args)
+        if v46_rep is not None:
+            print(json.dumps(v46_rep, indent=2, ensure_ascii=False))
+            return 0 if v46_rep.get("ok") else 1
         v45_rep = _handle_v45_cli(act, args)
         if v45_rep is not None:
             print(json.dumps(v45_rep, indent=2, ensure_ascii=False))

@@ -1,4 +1,4 @@
-"""Typed schemas and Two-Track / Monotonic Escalation types for `kintsugi.flow` (`4.5`)."""
+"""Typed schemas and Two-Track / Monotonic Escalation types for `kintsugi.flow` (`4.6`)."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ try:
 except ImportError:  # pragma: no cover - POSIX fallback
     _msvcrt = None
 
-FLOW_ENGINE_VERSION = "4.5"
+FLOW_ENGINE_VERSION = "4.6"
 FLOW_STATE_SCHEMA = "KintsugiFlowState/1"
 FLOW_HANDOFF_SCHEMA = "KintsugiFlowHandoff/1"
 FLOW_RECEIPT_SCHEMA = "KintsugiCrossFamilyReceipt/1"

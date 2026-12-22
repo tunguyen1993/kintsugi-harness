@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Universal Truth Gate for Kintsugi Harness — Cloud Sandbox Edition (v4.5.0).
+"""Universal Truth Gate for Kintsugi Harness — Cloud Sandbox Edition (v4.6.0).
 
 Fail-closed runtime verification gates using Python 3.9+ stdlib ONLY:
   1. `run_builtin_truth_gate(contract_name="all")` — verifies 4 built-in falsifiable contracts

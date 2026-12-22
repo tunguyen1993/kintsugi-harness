@@ -542,7 +542,7 @@ class TestBootstrapSupplyChainAdversarial(unittest.TestCase):
         self.assertEqual(security_io_mod.dlp_redact_output(safe_prose), safe_prose)
 
         vm_repo = bootstrap_mod.verify_manifest_tree(SANDBOX_DIR, src_root=REPO_ROOT)
-        self.assertEqual(vm_repo["cloud_sandbox_edition_version"], "4.5.0")
+        self.assertEqual(vm_repo["cloud_sandbox_edition_version"], "4.6.0")
 
     def test_12_v311_bootstrap_pin_self_sha_git_user_files_flat_zip_and_dir_fd(self) -> None:
         # (a) HIGH #4: security_io POSIX dir_fd enabled and atomic_write_bytes_secure overwrites cleanly

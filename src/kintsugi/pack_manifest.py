@@ -9,8 +9,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 GATE_ARCHITECTURE_VERSION = "4.0"
 EVOLUTION_ENGINE_VERSION = "4.1"
 VERIFICATION_ENGINE_VERSION = "4.2"
-FLOW_ENGINE_VERSION = "4.5"
-VERIFICATION_INTEGRITY_VERSION = "4.5"
+FLOW_ENGINE_VERSION = "4.6"
+VERIFICATION_INTEGRITY_VERSION = "4.6"
 
 CORE_MODULES: Tuple[str, ...] = (
     "models",
@@ -47,6 +47,14 @@ CORE_MODULES: Tuple[str, ...] = (
     "flow.red_and_coverage",
     "flow.patch_preflight",
     "flow.engine",
+    "flow.trial_plan",
+    "flow.trial_ledger",
+    "flow.candidate_evidence",
+    "flow.candidate_selection",
+    "flow.evidence_views",
+    "flow.experience_store",
+    "flow.adaptation",
+    "flow.adaptation_demo",
     "runtime.action_receipts",
     "runtime.verification_bundle",
     "runtime.workspace_broker",
@@ -77,6 +85,7 @@ PACK_MANIFEST: Dict[str, Tuple[str, ...]] = {
         "evolution_v2",
         "evolution.evolution_v3",
         "evolution.evolution_v4",
+        "evolution.adaptation_bridge",
     ),
 }
 
@@ -87,16 +96,54 @@ def _module_to_rel_path(module_name: str) -> str:
     return module_name.replace(".", "/") + ".py"
 
 
-def _top_level_kintsugi_imports(tree: ast.Module) -> List[str]:
+def _iter_module_level_stmts(stmts: Iterable[ast.stmt]) -> Iterable[ast.stmt]:
+    try_types = (ast.Try, getattr(ast, "TryStar")) if hasattr(ast, "TryStar") else (ast.Try,)
+    for node in stmts:
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if isinstance(node, ast.ClassDef):
+            yield from _iter_module_level_stmts(node.body)
+        elif isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+            yield from _iter_module_level_stmts(node.body)
+            yield from _iter_module_level_stmts(node.orelse)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            yield from _iter_module_level_stmts(node.body)
+        elif isinstance(node, try_types):
+            yield from _iter_module_level_stmts(node.body)
+            for handler in node.handlers:
+                yield from _iter_module_level_stmts(handler.body)
+            yield from _iter_module_level_stmts(node.orelse)
+            yield from _iter_module_level_stmts(node.finalbody)
+        elif hasattr(ast, "Match") and isinstance(node, ast.Match):
+            for case in node.cases:
+                yield from _iter_module_level_stmts(case.body)
+
+
+def _top_level_kintsugi_imports(tree: ast.Module, module_name: str = "") -> List[str]:
     imported: List[str] = []
-    for node in tree.body:
+    full_mod = f"kintsugi.{module_name}" if module_name else "kintsugi"
+    pkg_parts = full_mod.split(".")[:-1] if module_name else ["kintsugi"]
+    for node in _iter_module_level_stmts(tree.body):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "kintsugi" or alias.name.startswith("kintsugi."):
                     imported.append(alias.name)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            if node.module == "kintsugi" or node.module.startswith("kintsugi."):
-                imported.append(node.module)
+        elif isinstance(node, ast.ImportFrom):
+            base = ""
+            if node.level and node.level > 0:
+                ascend = node.level - 1
+                if ascend <= len(pkg_parts):
+                    anchor = pkg_parts[: len(pkg_parts) - ascend]
+                    base = ".".join(anchor + ([node.module] if node.module else []))
+            elif node.module:
+                base = node.module
+            if not base or not (base == "kintsugi" or base.startswith("kintsugi.")):
+                continue
+            imported.append(base)
+            for alias in node.names:
+                if alias.name and alias.name != "*":
+                    imported.append(f"{base}.{alias.name}")
     return imported
 
 
@@ -105,6 +152,10 @@ def _matches_pack_prefix(imported_mod: str, pack_prefixes: Iterable[str]) -> Opt
         full_prefix = f"kintsugi.{prefix}"
         if imported_mod == full_prefix or imported_mod.startswith(f"{full_prefix}."):
             return prefix
+        if "." in prefix:
+            parent_prefix = f"kintsugi.{prefix.rsplit('.', 1)[0]}"
+            if imported_mod == parent_prefix:
+                return prefix
     return None
 
 
@@ -132,7 +183,7 @@ def verify_core_import_boundary(
         core_total_loc += line_count
 
         tree = ast.parse(text, filename=str(file_path))
-        for imp in _top_level_kintsugi_imports(tree):
+        for imp in _top_level_kintsugi_imports(tree, mod_name):
             matched_pack = _matches_pack_prefix(imp, pack_prefixes)
             if matched_pack is not None:
                 violations.append(
