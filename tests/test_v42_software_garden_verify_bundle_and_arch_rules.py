@@ -1111,7 +1111,7 @@ def test_round5_software_garden_cli_and_verification_bundle_regressions(tmp_path
     # P2-1 detached child holding stdout pipe open marks OUTPUT_INCOMPLETE (non-POSIX/Unix only)
     if os.name == "posix":
         vb_inc_p = tmp_path / "vb_inc.json"
-        hold_cmd = "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(4.0)'], start_new_session=True)"
+        hold_cmd = "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8.0)'], start_new_session=True)"
         vb_inc = run_and_sign_verification_bundle(v_ws, trust_dir, [sys.executable, "-c", hold_cmd], out_path=vb_inc_p)
         assert vb_inc["ok"] is False and vb_inc["verdict"] == "OUTPUT_INCOMPLETE" and vb_inc["incomplete_output"] is True
         assert verify_and_replay_bundle(vb_inc_p, workspace_root=v_ws, trust_dir=trust_dir, re_execute=False)["ok"] is False
