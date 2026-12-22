@@ -90,10 +90,16 @@ class ScarLedger:
         corpus = get_full_crs_scars() if include_crs else get_starter_scars()
         added = 0
         for scar in corpus:
+            if scar.id in self._scars:
+                continue
+            existing_fp_id = self._fingerprints.get(scar.fingerprint)
+            if existing_fp_id and existing_fp_id in self._scars:
+                continue
             is_new, _ = self.upsert(scar)
             if is_new:
                 added += 1
-        self.save()
+        if added > 0 or not self.path.exists():
+            self.save()
         return added
 
     def next_id(self, prefix: str = "KS") -> str:

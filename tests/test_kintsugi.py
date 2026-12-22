@@ -3604,6 +3604,53 @@ class TestRound5IndependentRemediations(unittest.TestCase):
             self.assertEqual(next(s for s in ledger.all() if s.id == "KS-001").fingerprint, baseline.fingerprint)
             self.assertEqual(len(ledger.all()), 24)
 
+    def test_bootstrap_starter_pack_preserves_existing_kmi_compressed_ids(self) -> None:
+        import shutil
+        from kintsugi.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = Path(tmp) / ".kintsugi" / "scars.json"
+            ledger = ScarLedger(ledger_path)
+            starter_ks001 = next(s for s in get_starter_scars() if s.id == "KS-001")
+            compressed = GoldenScar.from_dict(starter_ks001.to_dict())
+            compressed.title = "@OP/1[ID:KS-001|SEV:CRITICAL|CAT:security|LANG:py|OP:secret!=literal->os.environ]"
+            compressed.hits = 3
+            self.assertNotEqual(compressed.fingerprint, starter_ks001.fingerprint)
+            ledger.upsert(compressed)
+            ledger.save()
+
+            added = ledger.bootstrap_starter_pack()
+            self.assertEqual(added, 23)
+            self.assertEqual(len(ledger.all()), 24)
+            kept = next(s for s in ledger.all() if s.id == "KS-001")
+            self.assertEqual(kept.title, compressed.title)
+            self.assertEqual(kept.fingerprint, compressed.fingerprint)
+            self.assertEqual(kept.hits, 3)
+
+            self.assertEqual(ledger.bootstrap_starter_pack(), 0)
+            self.assertEqual(next(s for s in ledger.all() if s.id == "KS-001").hits, 3)
+
+            # Direct upsert of a conflicting rule by existing ID must remain strict.
+            with self.assertRaisesRegex(ValueError, "SCAR_ID_CONFLICT"):
+                ledger.upsert(GoldenScar.from_dict(starter_ks001.to_dict()))
+
+        repo_scars = Path(__file__).resolve().parent.parent / ".kintsugi" / "scars.json"
+        if repo_scars.exists():
+            with tempfile.TemporaryDirectory() as tmp:
+                ws = Path(tmp)
+                (ws / ".kintsugi").mkdir(parents=True, exist_ok=True)
+                shutil.copy2(repo_scars, ws / ".kintsugi" / "scars.json")
+                before_count = len(ScarLedger(ws / ".kintsugi" / "scars.json").all())
+                self.assertGreaterEqual(before_count, 24)
+
+                rc_no_compile = cli_main(["init", "--workspace", str(ws), "--no-compile"])
+                self.assertEqual(rc_no_compile, 0)
+                self.assertEqual(len(ScarLedger(ws / ".kintsugi" / "scars.json").all()), before_count)
+
+                rc_compile = cli_main(["init", "--workspace", str(ws)])
+                self.assertEqual(rc_compile, 0)
+                self.assertEqual(len(ScarLedger(ws / ".kintsugi" / "scars.json").all()), before_count)
+
     def test_persistent_memory_rejects_external_symlink_targets(self) -> None:
         from kintsugi.council import PaidFrontierCouncilBYOKRegistry
         with tempfile.TemporaryDirectory() as tmp:
