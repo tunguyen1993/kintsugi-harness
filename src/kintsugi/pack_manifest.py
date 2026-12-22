@@ -9,8 +9,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 GATE_ARCHITECTURE_VERSION = "4.0"
 EVOLUTION_ENGINE_VERSION = "4.1"
 VERIFICATION_ENGINE_VERSION = "4.2"
-FLOW_ENGINE_VERSION = "4.4"
-VERIFICATION_INTEGRITY_VERSION = "4.4"
+FLOW_ENGINE_VERSION = "4.5"
+VERIFICATION_INTEGRITY_VERSION = "4.5"
 
 CORE_MODULES: Tuple[str, ...] = (
     "models",
@@ -39,6 +39,13 @@ CORE_MODULES: Tuple[str, ...] = (
     "flow.manifest_summary",
     "flow.audit_cache",
     "flow.context_pack",
+    "flow.document_rag",
+    "flow.zero_token_diag",
+    "flow.review_snapshot",
+    "flow.atomic_patch",
+    "flow.risk_gates",
+    "flow.red_and_coverage",
+    "flow.patch_preflight",
     "flow.engine",
     "runtime.action_receipts",
     "runtime.verification_bundle",

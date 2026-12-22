@@ -9,11 +9,11 @@ from __future__ import annotations
 import importlib
 from typing import Dict, Tuple
 
-__version__ = "4.4.0"
+__version__ = "4.5.0"
 GATE_ARCHITECTURE_VERSION = "4.0"
 EVOLUTION_ENGINE_VERSION = "4.1"
 VERIFICATION_ENGINE_VERSION = "4.2"
-FLOW_ENGINE_VERSION = "4.4"
+FLOW_ENGINE_VERSION = "4.5"
 
 _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     # Core models & scanning

@@ -263,6 +263,8 @@ def build_task_context_pack(
     memory_delta: Optional[Mapping[str, Any]] = None,
     run_dir: Optional[Path] = None,
     extra_untrusted: Optional[Mapping[str, Any]] = None,
+    document_pointers: Sequence[Mapping[str, Any]] = (),
+    tier_lesson_cap: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Compile a strictly bounded, sanitized, pointer-only `TaskContextPack/1`."""
     tier = str(risk_tier or "T2").upper()
@@ -275,12 +277,27 @@ def build_task_context_pack(
     kept_lessons, omitted_lessons = select_lessons_with_active_guards(
         lessons, active_guard_ids=active_guard_ids, current_scope=current_scope
     )
+    if tier_lesson_cap is not None and not isinstance(tier_lesson_cap, bool) and int(tier_lesson_cap) >= 0:
+        kept_lessons = kept_lessons[: int(tier_lesson_cap)]
     symbols = focus_python_symbols(target_dir, scope_files)
     valid_facts: List[Dict[str, Any]] = []
     invalidated_facts: List[Dict[str, Any]] = []
     if memory_delta:
         valid_facts, invalidated_facts = filter_valid_facts(memory_delta, target_dir)
     pointers = export_action_pointers(run_dir) if run_dir is not None else []
+    doc_cap = 3 if tier in ("T3", "T4") else 2
+    doc_ptrs = [
+        {
+            "doc_id": defang_control_tokens(str(d.get("doc_id") or ""))[:32],
+            "repo": defang_control_tokens(str(d.get("repo") or ""))[:64],
+            "rel_path": defang_control_tokens(str(d.get("rel_path") or ""))[:200],
+            "section": defang_control_tokens(str(d.get("section") or ""))[:100],
+            "line": int(d.get("line") or 1) if not isinstance(d.get("line"), bool) else 1,
+            "short_sha": defang_control_tokens(str(d.get("short_sha") or ""))[:12],
+            "untrusted_ref": True,
+        }
+        for d in document_pointers if isinstance(d, Mapping) and str(d.get("doc_id") or "").startswith("DOC-")
+    ][:doc_cap]
 
     pack: Dict[str, Any] = {
         "schema": TASK_CONTEXT_PACK_SCHEMA,
@@ -297,6 +314,8 @@ def build_task_context_pack(
         "invalidated_facts": invalidated_facts,
         "external_action_pointers": pointers,
     }
+    if doc_ptrs:
+        pack["document_pointers"] = doc_ptrs
     if extra_untrusted:
         pack["metadata"] = sanitize_review_bundle(extra_untrusted)
     sanitized = sanitize_review_bundle(pack)
@@ -306,6 +325,8 @@ def build_task_context_pack(
     while _pack_tokens(sanitized) > budget:
         if sanitized.get("invalidated_facts"):
             sanitized["invalidated_facts"].pop()
+        elif sanitized.get("document_pointers"):
+            sanitized["document_pointers"].pop()
         elif sanitized.get("symbol_focus"):
             sanitized["symbol_focus"].pop()
         elif sanitized.get("verified_facts"):

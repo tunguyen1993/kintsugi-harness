@@ -70,12 +70,13 @@ The demo runs four built-in examples in a temporary directory. Run the second co
 
 > Scope: Static AST diff only (Python unittest/pytest) · Tests not executed by Kintsugi
 
-![Kintsugi Harness v4.4.0 terminal output for the four shipping examples](assets/demo-terminal.svg)
+![Kintsugi Harness v4.5.0 terminal output for the four shipping examples](assets/demo-terminal.svg)
 
 ## Core Features
 
 - **Python AST Test-Change Review & Offline Demo (`kintsugi review`, `kintsugi demo`):** Static AST assertion diffing for `unittest` and `pytest` that flags `REMOVED_CHECK` and silent `EXPECTATION_CHANGED` (`0 → 5`), statically unrolls literal `for` loops and `@pytest.mark.parametrize`, emits advisory `NEEDS_REVIEW_INCONCLUSIVE` on dynamic refactors, supports non-Git `--files`, and hides code snippets by default.
 - **Native Zero-Dependency Rust Engine (`kintsugi-rs`, `std`-only, `MSRV 1.75.0`):** Fast `PreToolUse` security hook, 7-domain typed Obligation Prover (`PROVEN | VIOLATED | UNKNOWN | UNSUPPORTED`), multi-language Rust `RuleIR` architectural & import-boundary rules, staged git-diff hunk filtering, and signed Linux/macOS prebuilt binaries (keyless Sigstore Cosign + SLSA Build Provenance).
+- **FlowEngine 4.5 & Token-Safe Context RAG (`kintsugi flow`):** Adds pointer-only multi-repo `DocumentRAG/1` (`DOC-*`, stat-fingerprint cache, round-robin fairness, stale pruning), `ZeroTokenDiag/1` diagnostic compression (`<= 35` PASS / `<= 180` FAIL tokens), multi-language `CodeFocus/1` outlines, `--brief` CLI projections, `ReviewTaskSnapshot/1`, `AgentMemoryPack/1` (T1=3 / T2–T4=5 lesson caps), `SkillCard/1`, `AtomicPatchPlan/1` with byte-exact rollback and CPU/step leases, `BlindSpotScore/1`, 5-surface `CybersecurityDiffGate/1`, `LogHygieneGate/1`, `RedOnBase/1`, 13-class `RuntimeCaseCoverage/1`, `PatchAudit/1`, and `CatalogStatCache/1`.
 - **FlowEngine 4.4 & Native `flow-guard` (`kintsugi flow`, `kintsugi-rs flow-guard`):** Deterministic 4-stage `init → gate → verify → deliver` (`M1..M8`) workflow, 5-language Test Weakening Guard (Python, Rust, JS/TS/TSX, Solidity, Go), monotonic Low-to-High model escalation, `speed_race` fast-lane bypass retaining leak & confinement checks, and Ed25519/HMAC cross-family audit receipts.
 - **Outbound Pre-Push DLP & Secret Firewall (`kintsugi pre-push-scan`):** Fail-closed scanner auditing tracked files, staged diffs, sensitive filenames, and unpushed commit history for PEM private keys, API/GitHub/JWT tokens, high-entropy secrets, RFC1918 private IPs, and local user paths, with `.git/hooks/pre-push` installation (`--install-hook`).
 - **Software Garden & Ed25519 `VerificationBundle/1` (`kintsugi garden-check`):** Enforces `<= 800`-line file-size ratchets on new files, SemVer parity across Rust/Python/manifests, Core/Runtime import boundaries, and out-of-workspace Ed25519-signed verification bundles.
@@ -132,7 +133,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: tunguyen1993/kintsugi-harness@v4.4.0
+      - uses: tunguyen1993/kintsugi-harness@v4.5.0
         with:
           mode: review
           strict: 'false'
