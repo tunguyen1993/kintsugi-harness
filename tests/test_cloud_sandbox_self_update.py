@@ -160,7 +160,7 @@ class TestCloudSandboxSelfUpdateSecurity(unittest.TestCase):
         )
         j_boot = json.loads(p_boot.stdout)
         self.assertEqual(j_boot["layout"], "github_repo")
-        self.assertEqual(j_boot["kintsugi_version"], "4.4.0")
+        self.assertEqual(j_boot["kintsugi_version"], "4.5.0")
         self.assertEqual(j_boot["capsules_loaded"], 9)
         self.assertEqual(j_boot["pitfalls_loaded"], 80)
 

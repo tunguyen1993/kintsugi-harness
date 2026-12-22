@@ -2,6 +2,24 @@
 
 All notable changes to `kintsugi-harness` are documented in this file.
 
+## [4.5.0] - 2026-12-22
+
+### Added — Token-Safe Context RAG, Fast-Loop Diagnostics & Zero-LLM Risk Gates (`v4.5.0`)
+- **Pointer-Only Multi-Repo `DocumentRAG/1` (`src/kintsugi/flow/document_rag.py`):**
+  - Round-robin candidate selection across repos, `(mtime_ns, ctime_ns, inode, size)` stat-fingerprint caching catching same-size replacements, locked multi-agent repo-scoped merge with stale deleted-file pruning, pointer caps (`T1/T2 = 2`, `T3/T4 = 3`, zero inline snippets), and fail-closed `DOC-*` lookup verifying confinement, non-symlink check, live SHA-256 parity, and untrusted reference labeling.
+- **`ZeroTokenDiag/1`, Multi-Language `CodeFocus/1` & CLI `--brief` (`src/kintsugi/flow/zero_token_diag.py`, `cli_flow.py`):**
+  - Strips ANSI escapes, noise, and `node_modules` frames (`<= 35` tokens on PASS, `<= 180` tokens on FAIL), extracts Python/Rust/JS/TS/Go/Solidity symbol outlines with SHA-256 and line anchors, and adds `--brief` projections for `flow status` and `flow metrics`.
+- **`ReviewTaskSnapshot/1`, `AgentMemoryPack/1`, `SkillCard/1` & Explicit Catalog Routing (`src/kintsugi/flow/review_snapshot.py`, `context_pack.py`):**
+  - Projects review task objects to a strict allowlist (dropping planner bookkeeping), reuses fresh `TaskContextPack/1` pointers on matching SHA or rebuilds with tiered lesson caps (`T1 = 3`, `T2–T4 = 5`), distills compact skill cards within token budgets, and enforces `active_prompt_injection=False` for catalog skills.
+- **`AtomicPatchPlan/1` & Multi-Agent Resource Leases (`src/kintsugi/flow/atomic_patch.py`):**
+  - Enforces file-count, line-delta, confinement, symlink, and zero-leak checks before atomic writes with byte-exact rollback on failure, plus cross-platform `with_cpu_slot` and `with_step_lease` concurrency limiters.
+- **Zero-LLM Diff Risk Gates (`src/kintsugi/flow/risk_gates.py`):**
+  - Adds `BlindSpotScore/1` (`NONE|L2|L3|L3_DUAL` auto-routing), 5-surface `CybersecurityDiffGate/1` rejecting placeholder justifications on auth/supply chain, and `LogHygieneGate/1` catching operational boundaries, secret/PII log fields, and `DB_QUERY_LOGGING=true`.
+- **`RedOnBase/1` & `RuntimeCaseCoverage/1` (`src/kintsugi/flow/red_and_coverage.py`):**
+  - Proves new tests fail via genuine assertion failure on the base checkout (rejecting `PASS_ON_BASE`, syntax/import errors, collection errors, and timeouts) and locks 13 canonical edge classes mapped by tier and diff risk with SHA-256 plan verification.
+- **`PatchAudit/1` & `CatalogStatCache/1` (`src/kintsugi/flow/patch_preflight.py`):**
+  - Audits `.patch` and PR bodies for local workstation paths, private LAN IPs, binary patches, and secrets; adds root-keyed stat-fingerprint caching with SHA-256 fallback reload.
+
 ## [4.4.0] - 2026-12-22
 
 ### Added — Verifiable, Failure-Aware Execution & Forum Invariants (`v4.4.0`)
