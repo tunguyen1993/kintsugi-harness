@@ -104,7 +104,7 @@
     "src/kintsugi/grounding.py": "235270a102e7fd8904201e8c8273b247108ec488dfc291e051c04c6555b7312d",
     "src/kintsugi/hooks.py": "a0ed6d5299a864ab5cd3d037a8ca99c45342a6ca1e6fc604cb2beebd43ee8ca0",
     "src/kintsugi/integrator.py": "1bb0f622f5894cc24d197a381eb72041b428698c52380dd09ccc90173561528e",
-    "src/kintsugi/ledger.py": "ad3713bdf78bab8de9a485d78dfdc43a13bde93953dceecdb002868e86468c23",
+    "src/kintsugi/ledger.py": "b78a0138a9dbb12a336d0a01681285c3d1007b0f047de169b8b4e2db76511607",
     "src/kintsugi/logic.py": "be69c4defdd829f9505749f3de8bad5b47600a8263a46dc9c201eee51322515e",
     "src/kintsugi/mcp_nextgen.py": "9c33de4036d1e717fdc3b8dbbad8dc823692dae60ce189cc8727b46eb7ca61c7",
     "src/kintsugi/mcp_server.py": "d2b353a4bbbed720df27af9afaa32f45a1a13e52c539cc45a771953e4f259e8f",
